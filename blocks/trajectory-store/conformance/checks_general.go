@@ -98,20 +98,23 @@ func checkIDs(e *env) {
 	_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, Outcome: "done\x00"})
 	e.code(err, "FinishTrajectory with a NUL character in outcome", codes.InvalidArgument)
 	for what, t := range map[string]*pb.Turn{
-		"policy_version":         {PolicyVersion: "v\x00"},
-		"model":                  {Model: "\x00"},
-		"a message role":         {InputMessages: []*pb.Message{{Role: "user\x00"}}},
-		"a message name":         {Output: &pb.Message{Name: "n\x00"}},
-		"a message tool_call_id": {InputMessages: []*pb.Message{{Role: "tool"}, {ToolCallId: "c\x00"}}},
-		"a tool call id":         {Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Id: "\x00"}}}},
-		"a tool call name":       {Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Name: "ok"}, {Name: "bash\x00"}}}},
+		"policy_version": {PolicyVersion: "v\x00"},
+		"model":          {Model: "\x00"},
 	} {
 		_, err := e.append("a", token, t)
 		e.code(err, "AppendTurn with a NUL character in "+what, codes.InvalidArgument)
 	}
-	// Content may hold one.
-	e.mustAppend("a", token, &pb.Turn{Error: "e\x00", InputMessages: []*pb.Message{{Content: "\x00"}},
-		Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Arguments: "\x00"}}}, Extra: map[string][]byte{"k": {0}}})
+	// Every field of a message and of a tool call may hold one, and so may
+	// the error text and extra data. They come back as written.
+	nul := &pb.Turn{
+		InputMessages: []*pb.Message{{Role: "tool\x00", Name: "n\x00", Content: "\x00", ToolCallId: "c\x00"}},
+		Output:        &pb.Message{Role: "\x00", ToolCalls: []*pb.ToolCall{{Id: "\x00id", Name: "bash\x00", Arguments: "{\x00}"}}},
+		Error:         "e\x00",
+		Extra:         map[string][]byte{"k\x00": {0}},
+	}
+	e.mustAppend("a", token, nul)
+	stored := e.turns("a")
+	e.that(len(stored) == 1 && sameTurn(stored[0], nul), "a turn with NUL characters in its message fields did not come back as written")
 	// A label key must not be empty.
 	noKey := map[string]string{"": "v", "k": "v"}
 	_, err = e.register("a", &pb.RegisterTrajectoryRequest{Labels: noKey})

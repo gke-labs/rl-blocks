@@ -58,10 +58,10 @@ const (
 //
 // Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
 // The store never interprets messages, tokens or extra data. It saves them
-// and returns them. The content of a message, the arguments of a tool call,
-// the error of a turn and extra data may hold anything. The other strings a
-// caller sets must not hold a NUL character. "Strings" in the specification
-// lists them.
+// and returns them. Every field of a message and of a tool call, the error
+// of a turn and extra data may hold anything. The other strings a caller
+// sets must not hold a NUL character. "Strings" in the specification lists
+// them.
 type TrajectoryStoreClient interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
 	// creates it, with status PENDING, when it does not exist. It needs no
@@ -250,10 +250,10 @@ func (c *trajectoryStoreClient) ListTrajectories(ctx context.Context, in *ListTr
 //
 // Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
 // The store never interprets messages, tokens or extra data. It saves them
-// and returns them. The content of a message, the arguments of a tool call,
-// the error of a turn and extra data may hold anything. The other strings a
-// caller sets must not hold a NUL character. "Strings" in the specification
-// lists them.
+// and returns them. Every field of a message and of a tool call, the error
+// of a turn and extra data may hold anything. The other strings a caller
+// sets must not hold a NUL character. "Strings" in the specification lists
+// them.
 type TrajectoryStoreServer interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
 	// creates it, with status PENDING, when it does not exist. It needs no

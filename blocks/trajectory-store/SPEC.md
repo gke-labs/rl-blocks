@@ -58,7 +58,7 @@ This is why describing a trajectory and writing its turns are separate calls, an
 | TS-1 | Every call must reject an empty `run_id`, every call on one trajectory must reject an empty `trajectory_id`, and an empty label key must be rejected wherever a request carries one, all with `INVALID_ARGUMENT`. A NUL character must be rejected the same way in any of the strings listed under "Strings" below | yes |
 | TS-2 | A write that returned success must survive a restart of the implementation. That includes a restart it did not shut down cleanly for, and a restart of its storage | restart |
 | TS-3 | Reads and writes of one trajectory must be strongly consistent: a call that starts after a write returned success must see that write | yes |
-| TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. The store must not interpret messages, tokens or `extra` data. It reads them only as far as TS-1 and the limits need | yes |
+| TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. The store must not interpret messages, tokens or `extra` data. Of a turn it reads only `index`, `policy_version` and `model` | yes |
 | TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE`. The one exception is a request message too large to be received: it may give `RESOURCE_EXHAUSTED` before anything in it is checked | yes |
 | TS-6 | A call that fails must change nothing | yes |
 | TS-7 | A summary must carry the trajectory's `extra` data only in the response to a read that set `include_extra`. Responses to writes must never carry it | yes |
@@ -70,8 +70,8 @@ A request carries two kinds of strings.
 
 | Kind | Strings | Rule |
 |---|---|---|
-| Names | Run id, trajectory id, sample key, task id, group id, label key, label value, checkpoint reference, outcome, a turn's `policy_version` and `model`, and in a message its `role`, `name` and `tool_call_id` and the `id` and `name` of its tool calls | Must not hold a NUL character (TS-1) |
-| Content | The `content` of a message, the `arguments` of a tool call and the `error` of a turn | May hold any characters, NUL included. So may the bytes of `extra` data |
+| Names | Run id, trajectory id, sample key, task id, group id, label key, label value, checkpoint reference, outcome, and a turn's `policy_version` and `model` | Must not hold a NUL character (TS-1) |
+| Content | Every field of a message and of a tool call (`role`, `name`, `content`, `tool_call_id`, and a tool call's `id`, `name` and `arguments`), the `error` of a turn, and the bytes of `extra` data | May hold anything, NUL included, and is returned exactly (TS-4) |
 
 Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives.
 

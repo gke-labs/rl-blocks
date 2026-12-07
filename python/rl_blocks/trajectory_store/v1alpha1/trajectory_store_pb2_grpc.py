@@ -36,10 +36,10 @@ class TrajectoryStoreStub(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them. The content of a message, the arguments of a tool call,
-    the error of a turn and extra data may hold anything. The other strings a
-    caller sets must not hold a NUL character. "Strings" in the specification
-    lists them.
+    and returns them. Every field of a message and of a tool call, the error
+    of a turn and extra data may hold anything. The other strings a caller
+    sets must not hold a NUL character. "Strings" in the specification lists
+    them.
     """
 
     def __init__(self, channel):
@@ -106,10 +106,10 @@ class TrajectoryStoreServicer(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them. The content of a message, the arguments of a tool call,
-    the error of a turn and extra data may hold anything. The other strings a
-    caller sets must not hold a NUL character. "Strings" in the specification
-    lists them.
+    and returns them. Every field of a message and of a tool call, the error
+    of a turn and extra data may hold anything. The other strings a caller
+    sets must not hold a NUL character. "Strings" in the specification lists
+    them.
     """
 
     def RegisterTrajectory(self, request, context):
@@ -288,10 +288,10 @@ class TrajectoryStore(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them. The content of a message, the arguments of a tool call,
-    the error of a turn and extra data may hold anything. The other strings a
-    caller sets must not hold a NUL character. "Strings" in the specification
-    lists them.
+    and returns them. Every field of a message and of a tool call, the error
+    of a turn and extra data may hold anything. The other strings a caller
+    sets must not hold a NUL character. "Strings" in the specification lists
+    them.
     """
 
     @staticmethod

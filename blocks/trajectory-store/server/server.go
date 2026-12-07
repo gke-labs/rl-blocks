@@ -140,24 +140,15 @@ func (c *checker) name(field, value string) {
 	c.limited(field, value, maxNameBytes)
 }
 
-// turn checks the strings of a turn that TS-1 keeps free of NUL. The
-// content of messages, the arguments of tool calls and the error text may
-// hold anything, and are not looked at.
+// turn checks the three fields of a turn that the store reads. Messages,
+// tokens, the error text and extra data may hold anything, and are not
+// looked at (TS-4).
 func (c *checker) turn(turn *pb.Turn) {
 	if turn.GetIndex() < 0 {
 		c.invalidf("the turn index must not be negative")
 	}
 	c.name("the turn's policy_version", turn.GetPolicyVersion())
 	c.name("the turn's model", turn.GetModel())
-	for _, msg := range append(slices.Clip(turn.GetInputMessages()), turn.GetOutput()) {
-		c.noNUL("a message role", msg.GetRole())
-		c.noNUL("a message name", msg.GetName())
-		c.noNUL("a message tool_call_id", msg.GetToolCallId())
-		for _, call := range msg.GetToolCalls() {
-			c.noNUL("a tool call id", call.GetId())
-			c.noNUL("a tool call name", call.GetName())
-		}
-	}
 	if size := proto.Size(turn); size > maxTurnBytes {
 		c.exhaustedf("the turn is %d bytes: the limit is %d", size, maxTurnBytes)
 	}
