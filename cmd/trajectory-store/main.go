@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command trajectory-store serves the TrajectoryStore gRPC API on PostgreSQL.
+// Command trajectory-store serves the TrajectoryStore gRPC API. It is the
+// server core on one of the backends of this repository.
 package main
 
 import (
@@ -31,7 +32,9 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
-	"github.com/gke-labs/rl-blocks/internal/trajectorystore"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/memory"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/postgres"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/server"
 )
 
 func envOr(key, fallback string) string {
@@ -41,36 +44,21 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func main() {
-	var (
-		listen      = flag.String("listen", envOr("TRAJECTORY_STORE_LISTEN", ":9090"), "address to serve gRPC on")
-		postgresURL = flag.String("postgres-url", os.Getenv("TRAJECTORY_STORE_POSTGRES_URL"), "PostgreSQL connection URL (or TRAJECTORY_STORE_POSTGRES_URL)")
-		schema      = flag.String("postgres-schema", envOr("TRAJECTORY_STORE_POSTGRES_SCHEMA", trajectorystore.DefaultSchema), "PostgreSQL schema that holds the store's tables")
-		maxMsgMB    = flag.Int("max-message-mb", 64, "largest gRPC message accepted or sent, in MiB")
-		startupWait = flag.Duration("startup-timeout", 2*time.Minute, "how long to keep retrying the database at startup")
-	)
-	flag.Parse()
-	if *postgresURL == "" {
-		log.Fatal("a PostgreSQL URL is required: set --postgres-url or TRAJECTORY_STORE_POSTGRES_URL")
+// openPostgres connects to the database and sets up its schema. The database
+// may still be starting when the store starts, so it retries until wait is over.
+func openPostgres(ctx context.Context, url, schema string, wait time.Duration) server.Backend {
+	if url == "" {
+		log.Fatal("the postgres backend needs a PostgreSQL URL: set --postgres-url or TRAJECTORY_STORE_POSTGRES_URL")
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// The database may still be starting when the store starts.
-	var (
-		store *trajectorystore.Server
-		err   error
-	)
-	deadline := time.Now().Add(*startupWait)
+	deadline := time.Now().Add(wait)
 	for {
 		// Each attempt is bounded, so one connection or lock that hangs does
 		// not use up the whole startup timeout.
 		attemptCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		store, err = trajectorystore.New(attemptCtx, *postgresURL, *schema)
+		backend, err := postgres.Open(attemptCtx, url, schema)
 		cancel()
 		if err == nil {
-			break
+			return backend
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {
 			log.Fatalf("cannot set up the database: %v", err)
@@ -81,7 +69,32 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	defer store.Close()
+}
+
+func main() {
+	var (
+		listen      = flag.String("listen", envOr("TRAJECTORY_STORE_LISTEN", ":9090"), "address to serve gRPC on")
+		backendName = flag.String("backend", envOr("TRAJECTORY_STORE_BACKEND", "postgres"), "where trajectories are kept: postgres, or memory, which loses them when the process stops")
+		postgresURL = flag.String("postgres-url", os.Getenv("TRAJECTORY_STORE_POSTGRES_URL"), "PostgreSQL connection URL (or TRAJECTORY_STORE_POSTGRES_URL)")
+		schema      = flag.String("postgres-schema", envOr("TRAJECTORY_STORE_POSTGRES_SCHEMA", postgres.DefaultSchema), "PostgreSQL schema that holds the store's tables")
+		maxMsgMB    = flag.Int("max-message-mb", 64, "largest gRPC message accepted or sent, in MiB. The specification asks for at least 32")
+		startupWait = flag.Duration("startup-timeout", 2*time.Minute, "how long to keep retrying the database at startup")
+	)
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var backend server.Backend
+	switch *backendName {
+	case "postgres":
+		backend = openPostgres(ctx, *postgresURL, *schema, *startupWait)
+	case "memory":
+		backend = memory.New()
+	default:
+		log.Fatalf("unknown --backend %q: use postgres or memory", *backendName)
+	}
+	defer backend.Close()
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -89,22 +102,22 @@ func main() {
 	}
 	maxBytes := *maxMsgMB << 20
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxBytes), grpc.MaxSendMsgSize(maxBytes))
-	pb.RegisterTrajectoryStoreServer(srv, store)
+	pb.RegisterTrajectoryStoreServer(srv, server.New(backend))
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(srv, healthSrv)
 	reflection.Register(srv)
 	// "liveness" answers SERVING for as long as the process runs. The default
-	// service and the TrajectoryStore service follow the database, for readiness.
+	// service and the TrajectoryStore service follow the backend, for readiness.
 	healthSrv.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)
 
-	// Report the service as unhealthy while the database is unreachable.
+	// Report the service as unhealthy while the backend is unreachable.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			state := healthpb.HealthCheckResponse_SERVING
 			pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if err := store.Ping(pingCtx); err != nil {
+			if err := backend.Ping(pingCtx); err != nil {
 				state = healthpb.HealthCheckResponse_NOT_SERVING
 			}
 			cancel()
@@ -128,7 +141,7 @@ func main() {
 		srv.GracefulStop()
 	}()
 
-	log.Printf("trajectory store serving on %s (schema %q)", *listen, *schema)
+	log.Printf("trajectory store serving on %s (backend %s)", *listen, *backendName)
 	if err := srv.Serve(lis); err != nil {
 		log.Fatalf("serve: %v", err)
 	}

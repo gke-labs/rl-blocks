@@ -1,0 +1,155 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package server implements the rules of the Trajectory Store specification
+// on top of a Backend. A backend stores and returns data. Every rule of the
+// specification lives in this package.
+package server
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// Key identifies one trajectory.
+type Key struct {
+	RunID        string
+	TrajectoryID string
+}
+
+// Record is what a backend holds about a trajectory apart from its turns.
+type Record struct {
+	Key
+	// Indexed fields. The backend filters and orders on these.
+	SampleKey  string
+	TaskID     string
+	GroupID    string
+	Labels     map[string]string
+	Status     int32
+	CreateTime time.Time
+	// Blob is owned by the core. Store it and return it unchanged.
+	Blob []byte
+	// Extra is filled in only by reads that ask for it.
+	Extra []byte
+	// Checkpoints is filled in by every read, in order of NumTurns.
+	Checkpoints []Checkpoint
+}
+
+// Checkpoint is a reference to a snapshot that matches the state after
+// NumTurns turns.
+type Checkpoint struct {
+	NumTurns   int32
+	Reference  string
+	CreateTime time.Time
+}
+
+// Query selects records of one run for Find.
+type Query struct {
+	IDs        []string
+	SampleKeys []string
+	Statuses   []int32 // empty means any status
+	WithExtra  bool
+}
+
+// Filter selects records of one run for List. Every field that is set must match.
+type Filter struct {
+	TaskID   string
+	GroupID  string
+	Statuses []int32
+	Labels   map[string]string // every one of these must be on the record
+}
+
+// Backend stores trajectories for the server core.
+type Backend interface {
+	// Update applies fn to one trajectory. What fn changes through tx takes
+	// effect all together when Update returns nil, and is durable then.
+	// Updates of one trajectory are serializable: each sees the full effect
+	// of every Update that completed before it. A backend may run fn more
+	// than once, for example after a conflict, so fn has no effects outside tx.
+	// If fn returns an error, nothing is changed and Update returns it.
+	// If Update returns any other error, the changes may or may not have been applied.
+	Update(ctx context.Context, key Key, fn func(tx Tx) error) error
+
+	// Get returns one record, or ErrNotFound.
+	Get(ctx context.Context, key Key, withExtra bool) (*Record, error)
+
+	// Find returns the records of a run whose trajectory id is in q.IDs or
+	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses.
+	// Each record once, ordered by CreateTime and then by trajectory id.
+	Find(ctx context.Context, runID string, q Query) ([]*Record, error)
+
+	// List returns up to limit records of a run that match f, and a cursor
+	// for the records after them, or an empty cursor at the end. The order
+	// and the content of the cursor are the backend's choice. A cursor it
+	// did not issue gives ErrBadCursor.
+	List(ctx context.Context, runID string, f Filter, cursor string, limit int) (records []*Record, next string, err error)
+
+	// Turns returns stored turns in index order, starting at index from. It
+	// returns at most maxTurns, stops after the turn that takes the total
+	// past maxBytes, and returns at least one turn when any remain.
+	Turns(ctx context.Context, key Key, from int32, maxTurns int, maxBytes int64) ([][]byte, error)
+
+	// Ping reports whether the storage is reachable.
+	Ping(ctx context.Context) error
+	Close()
+}
+
+// Tx is one trajectory during Update.
+type Tx interface {
+	// Record returns the stored record with its checkpoints and without its
+	// extra data, or nil when the trajectory does not exist.
+	Record() *Record
+	// Put creates the record or replaces its indexed fields and blob.
+	Put(rec *Record)
+	SetExtra(extra []byte)
+	PutTurn(index int32, payload []byte)
+	// DeleteTurnsFrom drops every turn at or after index.
+	DeleteTurnsFrom(index int32)
+	PutCheckpoint(numTurns int32, reference string, createTime time.Time)
+	// DeleteCheckpointsFrom drops every checkpoint at or above numTurns.
+	DeleteCheckpointsFrom(numTurns int32)
+}
+
+var (
+	// ErrNotFound is what Get returns for a trajectory that does not exist.
+	ErrNotFound = errors.New("trajectory not found")
+	// ErrBadCursor is what List returns for a cursor it did not issue.
+	ErrBadCursor = errors.New("not a cursor of this backend")
+)
+
+// unavailableError marks a storage failure that a retry may get past.
+type unavailableError struct{ err error }
+
+func (e *unavailableError) Error() string { return e.err.Error() }
+func (e *unavailableError) Unwrap() error { return e.err }
+
+// GRPCStatus makes the error one that carries a status, which the core
+// passes on to the caller.
+func (e *unavailableError) GRPCStatus() *status.Status {
+	return status.New(codes.Unavailable, "storage: "+e.err.Error())
+}
+
+// Unavailable wraps a backend error that means the storage cannot be reached
+// right now, such as a lost connection or a timeout. The core reports it as
+// UNAVAILABLE, which tells callers to retry.
+func Unavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &unavailableError{err: err}
+}

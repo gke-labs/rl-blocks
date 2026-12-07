@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package trajectorystore
+package postgres
 
 import (
 	"context"
@@ -29,51 +29,39 @@ const schemaLockKey int64 = 0x726c626c6f636b73 // "rlblocks"
 // schemaStatements create the tables when they do not exist. Each statement
 // is safe to repeat.
 var schemaStatements = []string{
-	// One row per trajectory. write_token is the fencing counter: it grows by
-	// one on every OpenTrajectory, and turn writes must present its value.
-	// revision grows whenever stored turns are replaced or dropped.
+	// One row per trajectory: the fields that queries filter and order on,
+	// and two opaque values that belong to the server core.
 	`CREATE TABLE IF NOT EXISTS trajectories (
-		run_id              text NOT NULL,
-		trajectory_id       text NOT NULL,
-		sample_key          text NOT NULL DEFAULT '',
-		task_id             text NOT NULL DEFAULT '',
-		group_id            text NOT NULL DEFAULT '',
-		labels              jsonb NOT NULL DEFAULT '{}'::jsonb,
-		status              smallint NOT NULL DEFAULT 1,
-		score               double precision,
-		outcome             text NOT NULL DEFAULT '',
-		num_turns           integer NOT NULL DEFAULT 0,
-		first_policy_version  text NOT NULL DEFAULT '',
-		last_policy_version   text NOT NULL DEFAULT '',
-		mixed_policy_versions boolean NOT NULL DEFAULT false,
-		write_token         bigint NOT NULL DEFAULT 0,
-		revision            bigint NOT NULL DEFAULT 0,
-		extra               bytea,
-		create_time         timestamptz NOT NULL DEFAULT now(),
-		update_time         timestamptz NOT NULL DEFAULT now(),
-		finish_time         timestamptz,
+		run_id        text NOT NULL,
+		trajectory_id text NOT NULL,
+		sample_key    text NOT NULL,
+		task_id       text NOT NULL,
+		group_id      text NOT NULL,
+		labels        jsonb NOT NULL,
+		status        smallint NOT NULL,
+		create_time   timestamptz NOT NULL,
+		blob          bytea NOT NULL,
+		extra         bytea,
 		PRIMARY KEY (run_id, trajectory_id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS trajectories_sample_key ON trajectories (run_id, sample_key) WHERE sample_key <> ''`,
 	`CREATE INDEX IF NOT EXISTS trajectories_group ON trajectories (run_id, group_id) WHERE group_id <> ''`,
 	`CREATE INDEX IF NOT EXISTS trajectories_task ON trajectories (run_id, task_id) WHERE task_id <> ''`,
-	// One row per turn. payload is the serialized Turn message.
+	// One row per turn. payload is opaque.
 	`CREATE TABLE IF NOT EXISTS turns (
-		run_id         text NOT NULL,
-		trajectory_id  text NOT NULL,
-		turn_index     integer NOT NULL,
-		policy_version text NOT NULL DEFAULT '',
-		payload        bytea NOT NULL,
-		create_time    timestamptz NOT NULL DEFAULT now(),
+		run_id        text NOT NULL,
+		trajectory_id text NOT NULL,
+		turn_index    integer NOT NULL,
+		payload       bytea NOT NULL,
 		PRIMARY KEY (run_id, trajectory_id, turn_index)
 	)`,
-	// One row per sandbox snapshot reference.
+	// One row per snapshot reference.
 	`CREATE TABLE IF NOT EXISTS checkpoints (
 		run_id        text NOT NULL,
 		trajectory_id text NOT NULL,
 		num_turns     integer NOT NULL,
 		reference     text NOT NULL,
-		create_time   timestamptz NOT NULL DEFAULT now(),
+		create_time   timestamptz NOT NULL,
 		PRIMARY KEY (run_id, trajectory_id, num_turns)
 	)`,
 }
