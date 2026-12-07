@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The trajectory store: a stateless gRPC server in front of PostgreSQL.
+# Clients reach it at trajectory-store.rl-blocks.svc:9090.
+#
+# It reads the database URL from the "url" key of the
+# trajectory-store-postgres Secret. See postgres.yaml for how to create it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectory-store
+  namespace: rl-blocks
+  labels:
+    app.kubernetes.io/name: trajectory-store
+    app.kubernetes.io/part-of: rl-blocks
+spec:
+  selector:
+    app.kubernetes.io/name: trajectory-store
+  ports:
+    - name: grpc
+      port: 9090
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trajectory-store
+  namespace: rl-blocks
+  labels:
+    app.kubernetes.io/name: trajectory-store
+    app.kubernetes.io/part-of: rl-blocks
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: trajectory-store
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trajectory-store
+        app.kubernetes.io/part-of: rl-blocks
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: trajectory-store
+          # Replace with the image you built from images/trajectory-store/Dockerfile.
+          image: trajectory-store:latest
+          args: ["--listen=:9090"]
+          env:
+            - name: TRAJECTORY_STORE_POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: trajectory-store-postgres
+                  key: url
+          ports:
+            - name: grpc
+              containerPort: 9090
+          readinessProbe:
+            grpc:
+              port: 9090
+            periodSeconds: 5
+          livenessProbe:
+            grpc:
+              port: 9090
+              service: liveness
+            initialDelaySeconds: 150
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

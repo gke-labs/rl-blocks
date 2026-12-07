@@ -1,0 +1,101 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A single PostgreSQL instance for the trajectory store, for installs that do
+# not already have a database. To use an existing PostgreSQL, skip this file
+# and put its connection URL in the trajectory-store-postgres Secret.
+#
+# Create the Secret before applying (the store and PostgreSQL both read it):
+#
+#   PASSWORD=$(openssl rand -hex 16)
+#   kubectl -n rl-blocks create secret generic trajectory-store-postgres \
+#     --from-literal=password="$PASSWORD" \
+#     --from-literal=url="postgres://trajectory_store:$PASSWORD@trajectory-store-postgres:5432/trajectory_store"
+apiVersion: v1
+kind: Service
+metadata:
+  name: trajectory-store-postgres
+  namespace: rl-blocks
+  labels:
+    app.kubernetes.io/name: trajectory-store-postgres
+    app.kubernetes.io/part-of: rl-blocks
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: trajectory-store-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: trajectory-store-postgres
+  namespace: rl-blocks
+  labels:
+    app.kubernetes.io/name: trajectory-store-postgres
+    app.kubernetes.io/part-of: rl-blocks
+spec:
+  serviceName: trajectory-store-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: trajectory-store-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trajectory-store-postgres
+        app.kubernetes.io/part-of: rl-blocks
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: postgres:17
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: trajectory_store
+            - name: POSTGRES_DB
+              value: trajectory_store
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: trajectory-store-postgres
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "trajectory_store", "-d", "trajectory_store"]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi
