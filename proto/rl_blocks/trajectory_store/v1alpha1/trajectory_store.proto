@@ -20,119 +20,110 @@ import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1;trajectorystorev1alpha1";
 
-// TrajectoryStore is a durable record of agent episodes, saved turn by turn.
+// TrajectoryStore is a durable record of agent episodes, saved one model call
+// at a time.
 //
-// Vocabulary:
-//   run         one training or evaluation run. The id stays the same across
-//               restarts of the run.
-//   trajectory  one episode of one agent. Unique within a run.
-//   turn        one model call inside a trajectory: the messages the agent
-//               added since the previous call, the model's reply, and
-//               optionally the reply's tokens. It is not a training step.
-//   group       the sibling trajectories sampled from one task, which
-//               group-relative algorithms such as GRPO compare.
+// The specification, blocks/trajectory-store/SPEC.md, is the definition of
+// what an implementation must do. It defines the terms used here, the error
+// that each condition gives, the minimum limits, and what a retry of each
+// call does. The comments in this file summarize it.
 //
-// Writers and readers:
-//   The component that sees every model call (a session server or gateway)
-//   opens a trajectory and appends its turns. The component that knows which
-//   task an episode belongs to (a rollout manager) registers the descriptive
-//   fields and finishes the trajectory. One component may do both.
-//
-// The store never interprets messages or tokens. It saves them and returns
-// them.
+// Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
+// The store never interprets messages, tokens or extra data. It saves them
+// and returns them.
 service TrajectoryStore {
   // RegisterTrajectory sets the descriptive fields of a trajectory and
-  // creates the record when it does not exist yet. It needs no write token.
-  // Fields left empty keep their stored value. Repeating the call is safe.
-  // A finished trajectory is left unchanged.
+  // creates it, with status PENDING, when it does not exist. It needs no
+  // write token. A finished trajectory is left unchanged.
   rpc RegisterTrajectory(RegisterTrajectoryRequest) returns (RegisterTrajectoryResponse);
 
   // OpenTrajectory makes the caller the writer of a trajectory and creates
-  // the record when it does not exist yet. It returns a write token. Any
-  // token handed out earlier for this trajectory stops working, so a writer
-  // that was replaced cannot add turns. A restarted writer calls this again
-  // and reads num_turns to learn whether there is anything to rebuild.
-  // A finished trajectory is left unchanged and no token is returned.
+  // it when it does not exist. It returns a write token and sets the status
+  // to RUNNING. Every token returned earlier for the trajectory stops
+  // working. A finished trajectory is left unchanged and no token is
+  // returned.
   rpc OpenTrajectory(OpenTrajectoryRequest) returns (OpenTrajectoryResponse);
 
-  // AppendTurn saves one turn. The turn is durable when the call returns.
-  // The turn's index must be the number of turns stored, which appends it,
-  // or one less, which replaces the last turn so that a retry is safe.
+  // AppendTurn stores one turn. The turn's index must be the number of turns
+  // stored, which appends it, or the last stored index, which replaces that
+  // turn.
   //
-  // Errors:
+  // Errors, in the order they are checked:
   //   INVALID_ARGUMENT     no write token, or no turn.
+  //   RESOURCE_EXHAUSTED   the turn is larger than the store accepts.
   //   NOT_FOUND            the trajectory does not exist.
-  //   ABORTED              the write token is stale: another writer has taken
-  //                        the trajectory over. Stop writing to it.
   //   FAILED_PRECONDITION  the trajectory is finished.
+  //   ABORTED              the write token is not the current one.
   //   OUT_OF_RANGE         the index is neither the next turn nor the last.
   rpc AppendTurn(AppendTurnRequest) returns (AppendTurnResponse);
 
   // TruncateTrajectory drops every turn at or after num_turns_to_keep, and
-  // every checkpoint taken after more than num_turns_to_keep turns. Used when
-  // an agent restored from a snapshot takes a different path from the one
-  // recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
+  // every checkpoint recorded for more turns than are kept. Its errors are
+  // those of AppendTurn without OUT_OF_RANGE. A negative num_turns_to_keep
+  // gives INVALID_ARGUMENT.
   rpc TruncateTrajectory(TruncateTrajectoryRequest) returns (TruncateTrajectoryResponse);
 
-  // RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
-  // state after a given number of turns. The store keeps the reference only.
+  // RecordCheckpoint notes that a snapshot kept outside the store matches the
+  // state after a number of turns. Recording again for the same num_turns
+  // replaces the reference.
   //
-  // Recording again for the same num_turns replaces the reference.
-  //
-  // Errors:
-  //   INVALID_ARGUMENT     no reference, or a write token that is not one.
+  // Errors, in the order they are checked:
+  //   INVALID_ARGUMENT     no reference, or a negative num_turns.
   //   NOT_FOUND            the trajectory does not exist.
-  //   ABORTED              a write token was given and it is stale.
   //   FAILED_PRECONDITION  the trajectory is finished.
+  //   ABORTED              a write token was given and is not the current one.
   //   OUT_OF_RANGE         num_turns is above the number of turns stored.
   rpc RecordCheckpoint(RecordCheckpointRequest) returns (RecordCheckpointResponse);
 
-  // FinishTrajectory closes a trajectory with its final status and score.
-  // After it, the trajectory accepts no turns, checkpoints or changes.
+  // FinishTrajectory closes a trajectory with its final status, score,
+  // outcome and extra data. A finished trajectory accepts no further change.
   //
   // The first finish wins. Finishing again with the same status changes
-  // nothing and returns the stored result with already_finished set, without
-  // checking the write token. Finishing again with a different status fails
-  // with FAILED_PRECONDITION. A stale write token on the first finish fails
-  // with ABORTED.
+  // nothing and returns the stored summary with already_finished set. The
+  // write token is not checked in that case. Finishing again with another
+  // status gives FAILED_PRECONDITION.
   //
-  // The caller must finish a trajectory only after its writer has stored the
-  // last turn. A turn that arrives after the finish is rejected.
+  // Other errors:
+  //   INVALID_ARGUMENT  the status is not a finished status.
+  //   NOT_FOUND         the trajectory does not exist.
+  //   ABORTED           a write token was given and is not the current one.
   rpc FinishTrajectory(FinishTrajectoryRequest) returns (FinishTrajectoryResponse);
 
-  // GetTrajectory streams one trajectory: first its summary, then its turns
-  // in order. If turns are replaced or dropped while the stream is open, it
-  // ends with ABORTED and the caller reads again. Turns appended meanwhile
-  // may or may not be included.
+  // GetTrajectory streams one trajectory: its summary first, then its turns
+  // in ascending order. If turns are replaced or dropped while the stream is
+  // open it may end with ABORTED, and the caller reads again. Turns appended
+  // meanwhile may or may not be included.
   rpc GetTrajectory(GetTrajectoryRequest) returns (stream GetTrajectoryResponse);
 
-  // GetSummaries returns the summaries of specific trajectories, looked up by
-  // trajectory id or by sample key, oldest first. Used after a restart to
-  // learn which episodes already finished. At most 1000 ids and keys in
-  // total per call.
+  // GetSummaries returns the summaries of specific trajectories of a run,
+  // looked up by trajectory id or by sample key.
   rpc GetSummaries(GetSummariesRequest) returns (GetSummariesResponse);
 
-  // ListTrajectories returns summaries of a run's trajectories, filtered and
-  // paged. Meant for browsing.
+  // ListTrajectories returns the summaries of a run's trajectories that match
+  // every filter given, in pages.
   rpc ListTrajectories(ListTrajectoriesRequest) returns (ListTrajectoriesResponse);
 }
 
+// A trajectory is finished when its status is COMPLETED, TRUNCATED,
+// INFRA_FAILED or CANCELLED.
 enum TrajectoryStatus {
+  // Not a status. Rejected wherever a status is expected.
   TRAJECTORY_STATUS_UNSPECIFIED = 0;
-  // Registered, no writer has opened it yet.
+  // Created, and no write token has been issued for it.
   TRAJECTORY_STATUS_PENDING = 1;
-  // A writer has opened it and may be appending turns.
+  // A write token has been issued for it.
   TRAJECTORY_STATUS_RUNNING = 2;
   // The episode ended normally.
   TRAJECTORY_STATUS_COMPLETED = 3;
-  // The episode was cut short by a budget (turns, tokens or time). Usable.
+  // The episode was cut short by a budget of turns, tokens or time.
   TRAJECTORY_STATUS_TRUNCATED = 4;
-  // The episode was lost to an infrastructure failure. Not for training.
+  // The episode was lost to an infrastructure failure.
   TRAJECTORY_STATUS_INFRA_FAILED = 5;
   // The episode was cancelled by its owner.
   TRAJECTORY_STATUS_CANCELLED = 6;
 }
 
+// ToolCall is one tool call in a model reply.
 message ToolCall {
   string id = 1;
   string name = 2;
@@ -140,6 +131,7 @@ message ToolCall {
   string arguments = 3;
 }
 
+// Message is one chat message.
 message Message {
   // "system", "user", "assistant" or "tool".
   string role = 1;
@@ -150,6 +142,7 @@ message Message {
   string name = 5;
 }
 
+// Usage holds the cost of one model call.
 message Usage {
   int32 prompt_tokens = 1;
   int32 completion_tokens = 2;
@@ -171,89 +164,107 @@ message TokenRecord {
   repeated float output_logprobs = 4;
 }
 
+// Turn is one model call in a trajectory. Every field except index and
+// create_time is optional and is returned exactly as written.
 message Turn {
   // Position in the trajectory, starting at 0.
   int32 index = 1;
-  // Messages added by the agent since the previous turn: the task prompt on
-  // the first turn, tool outputs afterwards.
+  // Messages added since the previous turn.
   repeated Message input_messages = 2;
   // The model's reply.
   Message output = 3;
+  // Name of the model that was called.
   string model = 4;
   Usage usage = 5;
   // Set when the model call failed.
   string error = 6;
-  // Optional. Exact tokens for RL training.
+  // Exact tokens, for RL training.
   TokenRecord tokens = 7;
-  // Optional. The policy (weight) version that generated the reply. An empty
-  // value counts as a version of its own when turns are compared.
+  // The caller's name for the model weights that produced the reply. An
+  // empty value counts as a value when turns are compared.
   string policy_version = 8;
-  // Opaque data owned by the writer.
+  // Opaque data owned by the caller.
   map<string, bytes> extra = 9;
-  // Set by the store.
+  // The time the store last wrote this turn. Set by the store. A value sent
+  // by a caller is ignored.
   google.protobuf.Timestamp create_time = 10;
 }
 
+// Checkpoint is a caller's reference to a snapshot kept outside the store.
 message Checkpoint {
   // The snapshot matches the state after this many turns.
   int32 num_turns = 1;
-  // Where the snapshot lives, in whatever form the checkpoint system uses.
+  // Where the snapshot lives, in whatever form the caller uses.
   string reference = 2;
+  // The time the store recorded the reference.
   google.protobuf.Timestamp create_time = 3;
 }
 
+// TrajectorySummary is everything the store holds about a trajectory except
+// its turns.
 message TrajectorySummary {
   string run_id = 1;
   string trajectory_id = 2;
-  // Stable identity of the sample across restarts of the run, chosen by the
-  // caller, for example "r7_g12_s3". Several trajectories may share a sample
-  // key when an episode was dispatched more than once.
+  // A name for the sample that the caller can compute again after a restart.
+  // Several trajectories may share one.
   string sample_key = 3;
+  // The caller's name for the task the episode attempts.
   string task_id = 4;
+  // The caller's name for a set of sibling trajectories sampled from one
+  // task.
   string group_id = 5;
   map<string, string> labels = 6;
   TrajectoryStatus status = 7;
-  // Set when the trajectory was finished with a score.
+  // The final numeric result. Set when the trajectory was finished with one.
   optional double score = 8;
   // Free-form reason for the final status.
   string outcome = 9;
+  // Number of turns stored.
   int32 num_turns = 10;
-  // Policy version of the first turn and of the last turn.
+  // policy_version of the first and of the last stored turn. Empty when
+  // there are no turns.
   string first_policy_version = 11;
   string last_policy_version = 12;
-  // True when the turns were not all generated by one policy version, for
-  // example because a weight update landed during the episode.
+  // True when the stored turns carry more than one distinct policy_version.
   bool mixed_policy_versions = 13;
-  // How many times a writer took this trajectory over after the first open.
+  // How many times a write token was issued for this trajectory when it
+  // already had one.
   int32 takeovers = 14;
+  // In order of num_turns.
   repeated Checkpoint checkpoints = 15;
-  // Opaque data owned by the caller, for example a finished training sample.
-  // Returned only when a read asks for it with include_extra.
+  // Opaque data owned by the caller. Present only in the response to a read
+  // that set include_extra.
   map<string, bytes> extra = 16;
+  // Set by the store when the trajectory is created. Never changes.
   google.protobuf.Timestamp create_time = 17;
+  // Set by the store when the trajectory changes.
   google.protobuf.Timestamp update_time = 18;
+  // Set by the store when the trajectory is finished.
   google.protobuf.Timestamp finish_time = 19;
 }
 
 message RegisterTrajectoryRequest {
   string run_id = 1;
   string trajectory_id = 2;
+  // A non-empty sample_key, task_id or group_id replaces the stored value.
+  // An empty one leaves it.
   string sample_key = 3;
   string task_id = 4;
   string group_id = 5;
-  // Merged into the stored labels.
+  // Each label is set, replacing a stored label with the same key. Stored
+  // labels that are not named here stay.
   map<string, string> labels = 6;
 }
 
 message RegisterTrajectoryResponse {
+  // Without extra data.
   TrajectorySummary summary = 1;
 }
 
 message OpenTrajectoryRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  // Optional descriptive fields, for a caller that knows them. Same merge
-  // rule as RegisterTrajectory.
+  // Descriptive fields, applied as in RegisterTrajectoryRequest.
   string sample_key = 3;
   string task_id = 4;
   string group_id = 5;
@@ -261,42 +272,52 @@ message OpenTrajectoryRequest {
 }
 
 message OpenTrajectoryResponse {
-  // The token to present on every turn write. Not set when the trajectory is
-  // already finished, in which case it can only be read.
-  optional int64 write_token = 1;
+  // The token to present on every turn write. It is an opaque string. Empty
+  // when the trajectory is finished, in which case it can only be read.
+  string write_token = 1;
+  // Without extra data. num_turns tells a restarted writer how much is
+  // stored.
   TrajectorySummary summary = 2;
 }
 
 message AppendTurnRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  int64 write_token = 3;
+  // Required. The token that OpenTrajectory returned.
+  string write_token = 3;
+  // Required.
   Turn turn = 4;
 }
 
 message AppendTurnResponse {
+  // Number of turns stored after the call.
   int32 num_turns = 1;
 }
 
 message TruncateTrajectoryRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  int64 write_token = 3;
-  // Turns with index >= this value are dropped. A value at or above the
-  // number of turns stored changes nothing.
+  // Required. The token that OpenTrajectory returned.
+  string write_token = 3;
+  // Turns with an index at or above this value are dropped. A value at or
+  // above the number of turns stored changes nothing.
   int32 num_turns_to_keep = 4;
 }
 
 message TruncateTrajectoryResponse {
+  // Number of turns stored after the call.
   int32 num_turns = 1;
 }
 
 message RecordCheckpointRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  // Checked when set. Leave it out when the caller is not the writer.
-  optional int64 write_token = 3;
+  // Checked when not empty. Leave it empty when the caller is not the
+  // writer.
+  string write_token = 3;
+  // The snapshot matches the state after this many turns.
   int32 num_turns = 4;
+  // Required.
   string reference = 5;
 }
 
@@ -305,9 +326,9 @@ message RecordCheckpointResponse {}
 message FinishTrajectoryRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  // Checked when set. Leave it out when the caller is not the writer: the
-  // owner of an episode can finish it without being its writer.
-  optional int64 write_token = 3;
+  // Checked when not empty. Leave it empty when the caller is not the
+  // writer: the owner of an episode can finish it without being its writer.
+  string write_token = 3;
   // One of COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED.
   TrajectoryStatus status = 4;
   optional double score = 5;
@@ -317,21 +338,21 @@ message FinishTrajectoryRequest {
 }
 
 message FinishTrajectoryResponse {
-  // The stored result.
+  // The stored summary, without extra data.
   TrajectorySummary summary = 1;
-  // True when the trajectory was already finished and this call changed
-  // nothing.
+  // True when the trajectory was already finished with this status and the
+  // call changed nothing.
   bool already_finished = 2;
 }
 
 message GetTrajectoryRequest {
   string run_id = 1;
   string trajectory_id = 2;
-  // Turns with index below this value are skipped.
+  // Turns with an index below this value are skipped. Must not be negative.
   int32 from_turn = 3;
-  // Return the summary only.
+  // Return the summary alone.
   bool summary_only = 4;
-  // Include the summary's opaque extra data.
+  // Include the summary's extra data.
   bool include_extra = 5;
 }
 
@@ -344,38 +365,45 @@ message GetTrajectoryResponse {
 
 message GetSummariesRequest {
   string run_id = 1;
+  // Trajectories to look up by id. Empty strings are ignored.
   repeated string trajectory_ids = 2;
+  // Trajectories to look up by sample key. Empty strings are ignored.
   repeated string sample_keys = 3;
-  // When set, only trajectories in one of these statuses are returned.
+  // When not empty, only trajectories in one of these statuses are returned.
   repeated TrajectoryStatus statuses = 4;
-  // Include the opaque extra data, which can be large.
+  // Include the extra data, which can be large.
   bool include_extra = 5;
 }
 
 message GetSummariesResponse {
   // Every trajectory that matched an id or a sample key and the status
-  // filter, oldest first.
+  // filter, each once, ordered by create_time and then by trajectory id.
   repeated TrajectorySummary summaries = 1;
-  // Ids and keys from the request that matched nothing after the status
-  // filter. Empty strings are ignored.
+  // Ids and keys of the request that matched no returned trajectory, each
+  // once, in the order of the request.
   repeated string missing_trajectory_ids = 2;
   repeated string missing_sample_keys = 3;
 }
 
 message ListTrajectoriesRequest {
   string run_id = 1;
-  // Optional filters. All given filters must match.
+  // Filters. A trajectory is returned when it matches every filter given.
   string task_id = 2;
   string group_id = 3;
+  // The trajectory is in one of these statuses.
   repeated TrajectoryStatus statuses = 4;
+  // The trajectory carries all of these labels.
   map<string, string> labels = 5;
-  // Default 100, maximum 1000.
+  // Largest number of summaries to return. 0 means 100. Values above 1000
+  // mean 1000. Must not be negative.
   int32 page_size = 6;
+  // Empty for the first page, then next_page_token of the previous page.
   string page_token = 7;
 }
 
 message ListTrajectoriesResponse {
-  // Without the opaque extra data. Ordered by trajectory id.
+  // Without extra data. The order is the implementation's choice.
   repeated TrajectorySummary summaries = 1;
+  // An opaque string. Empty on the last page.
   string next_page_token = 2;
 }

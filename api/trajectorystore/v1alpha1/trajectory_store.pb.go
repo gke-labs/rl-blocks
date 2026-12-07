@@ -36,19 +36,22 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// A trajectory is finished when its status is COMPLETED, TRUNCATED,
+// INFRA_FAILED or CANCELLED.
 type TrajectoryStatus int32
 
 const (
+	// Not a status. Rejected wherever a status is expected.
 	TrajectoryStatus_TRAJECTORY_STATUS_UNSPECIFIED TrajectoryStatus = 0
-	// Registered, no writer has opened it yet.
+	// Created, and no write token has been issued for it.
 	TrajectoryStatus_TRAJECTORY_STATUS_PENDING TrajectoryStatus = 1
-	// A writer has opened it and may be appending turns.
+	// A write token has been issued for it.
 	TrajectoryStatus_TRAJECTORY_STATUS_RUNNING TrajectoryStatus = 2
 	// The episode ended normally.
 	TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED TrajectoryStatus = 3
-	// The episode was cut short by a budget (turns, tokens or time). Usable.
+	// The episode was cut short by a budget of turns, tokens or time.
 	TrajectoryStatus_TRAJECTORY_STATUS_TRUNCATED TrajectoryStatus = 4
-	// The episode was lost to an infrastructure failure. Not for training.
+	// The episode was lost to an infrastructure failure.
 	TrajectoryStatus_TRAJECTORY_STATUS_INFRA_FAILED TrajectoryStatus = 5
 	// The episode was cancelled by its owner.
 	TrajectoryStatus_TRAJECTORY_STATUS_CANCELLED TrajectoryStatus = 6
@@ -103,6 +106,7 @@ func (TrajectoryStatus) EnumDescriptor() ([]byte, []int) {
 	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{0}
 }
 
+// ToolCall is one tool call in a model reply.
 type ToolCall struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -164,6 +168,7 @@ func (x *ToolCall) GetArguments() string {
 	return ""
 }
 
+// Message is one chat message.
 type Message struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// "system", "user", "assistant" or "tool".
@@ -242,6 +247,7 @@ func (x *Message) GetName() string {
 	return ""
 }
 
+// Usage holds the cost of one model call.
 type Usage struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	PromptTokens     int32                  `protobuf:"varint,1,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
@@ -378,27 +384,30 @@ func (x *TokenRecord) GetOutputLogprobs() []float32 {
 	return nil
 }
 
+// Turn is one model call in a trajectory. Every field except index and
+// create_time is optional and is returned exactly as written.
 type Turn struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Position in the trajectory, starting at 0.
 	Index int32 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
-	// Messages added by the agent since the previous turn: the task prompt on
-	// the first turn, tool outputs afterwards.
+	// Messages added since the previous turn.
 	InputMessages []*Message `protobuf:"bytes,2,rep,name=input_messages,json=inputMessages,proto3" json:"input_messages,omitempty"`
 	// The model's reply.
 	Output *Message `protobuf:"bytes,3,opt,name=output,proto3" json:"output,omitempty"`
-	Model  string   `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	Usage  *Usage   `protobuf:"bytes,5,opt,name=usage,proto3" json:"usage,omitempty"`
+	// Name of the model that was called.
+	Model string `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
+	Usage *Usage `protobuf:"bytes,5,opt,name=usage,proto3" json:"usage,omitempty"`
 	// Set when the model call failed.
 	Error string `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
-	// Optional. Exact tokens for RL training.
+	// Exact tokens, for RL training.
 	Tokens *TokenRecord `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
-	// Optional. The policy (weight) version that generated the reply. An empty
-	// value counts as a version of its own when turns are compared.
+	// The caller's name for the model weights that produced the reply. An
+	// empty value counts as a value when turns are compared.
 	PolicyVersion string `protobuf:"bytes,8,opt,name=policy_version,json=policyVersion,proto3" json:"policy_version,omitempty"`
-	// Opaque data owned by the writer.
+	// Opaque data owned by the caller.
 	Extra map[string][]byte `protobuf:"bytes,9,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Set by the store.
+	// The time the store last wrote this turn. Set by the store. A value sent
+	// by a caller is ignored.
 	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -504,12 +513,14 @@ func (x *Turn) GetCreateTime() *timestamppb.Timestamp {
 	return nil
 }
 
+// Checkpoint is a caller's reference to a snapshot kept outside the store.
 type Checkpoint struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The snapshot matches the state after this many turns.
 	NumTurns int32 `protobuf:"varint,1,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
-	// Where the snapshot lives, in whatever form the checkpoint system uses.
-	Reference     string                 `protobuf:"bytes,2,opt,name=reference,proto3" json:"reference,omitempty"`
+	// Where the snapshot lives, in whatever form the caller uses.
+	Reference string `protobuf:"bytes,2,opt,name=reference,proto3" json:"reference,omitempty"`
+	// The time the store recorded the reference.
 	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -566,37 +577,47 @@ func (x *Checkpoint) GetCreateTime() *timestamppb.Timestamp {
 	return nil
 }
 
+// TrajectorySummary is everything the store holds about a trajectory except
+// its turns.
 type TrajectorySummary struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Stable identity of the sample across restarts of the run, chosen by the
-	// caller, for example "r7_g12_s3". Several trajectories may share a sample
-	// key when an episode was dispatched more than once.
-	SampleKey string            `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
-	TaskId    string            `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	GroupId   string            `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	Labels    map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Status    TrajectoryStatus  `protobuf:"varint,7,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
-	// Set when the trajectory was finished with a score.
+	// A name for the sample that the caller can compute again after a restart.
+	// Several trajectories may share one.
+	SampleKey string `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
+	// The caller's name for the task the episode attempts.
+	TaskId string `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	// The caller's name for a set of sibling trajectories sampled from one
+	// task.
+	GroupId string            `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Labels  map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Status  TrajectoryStatus  `protobuf:"varint,7,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
+	// The final numeric result. Set when the trajectory was finished with one.
 	Score *float64 `protobuf:"fixed64,8,opt,name=score,proto3,oneof" json:"score,omitempty"`
 	// Free-form reason for the final status.
-	Outcome  string `protobuf:"bytes,9,opt,name=outcome,proto3" json:"outcome,omitempty"`
-	NumTurns int32  `protobuf:"varint,10,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
-	// Policy version of the first turn and of the last turn.
+	Outcome string `protobuf:"bytes,9,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	// Number of turns stored.
+	NumTurns int32 `protobuf:"varint,10,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	// policy_version of the first and of the last stored turn. Empty when
+	// there are no turns.
 	FirstPolicyVersion string `protobuf:"bytes,11,opt,name=first_policy_version,json=firstPolicyVersion,proto3" json:"first_policy_version,omitempty"`
 	LastPolicyVersion  string `protobuf:"bytes,12,opt,name=last_policy_version,json=lastPolicyVersion,proto3" json:"last_policy_version,omitempty"`
-	// True when the turns were not all generated by one policy version, for
-	// example because a weight update landed during the episode.
+	// True when the stored turns carry more than one distinct policy_version.
 	MixedPolicyVersions bool `protobuf:"varint,13,opt,name=mixed_policy_versions,json=mixedPolicyVersions,proto3" json:"mixed_policy_versions,omitempty"`
-	// How many times a writer took this trajectory over after the first open.
-	Takeovers   int32         `protobuf:"varint,14,opt,name=takeovers,proto3" json:"takeovers,omitempty"`
+	// How many times a write token was issued for this trajectory when it
+	// already had one.
+	Takeovers int32 `protobuf:"varint,14,opt,name=takeovers,proto3" json:"takeovers,omitempty"`
+	// In order of num_turns.
 	Checkpoints []*Checkpoint `protobuf:"bytes,15,rep,name=checkpoints,proto3" json:"checkpoints,omitempty"`
-	// Opaque data owned by the caller, for example a finished training sample.
-	// Returned only when a read asks for it with include_extra.
-	Extra         map[string][]byte      `protobuf:"bytes,16,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
-	UpdateTime    *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
+	// Opaque data owned by the caller. Present only in the response to a read
+	// that set include_extra.
+	Extra map[string][]byte `protobuf:"bytes,16,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Set by the store when the trajectory is created. Never changes.
+	CreateTime *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
+	// Set by the store when the trajectory changes.
+	UpdateTime *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
+	// Set by the store when the trajectory is finished.
 	FinishTime    *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -769,10 +790,13 @@ type RegisterTrajectoryRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	SampleKey    string                 `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
-	TaskId       string                 `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	GroupId      string                 `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	// Merged into the stored labels.
+	// A non-empty sample_key, task_id or group_id replaces the stored value.
+	// An empty one leaves it.
+	SampleKey string `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
+	TaskId    string `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	GroupId   string `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// Each label is set, replacing a stored label with the same key. Stored
+	// labels that are not named here stay.
 	Labels        map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -851,8 +875,9 @@ func (x *RegisterTrajectoryRequest) GetLabels() map[string]string {
 }
 
 type RegisterTrajectoryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Summary       *TrajectorySummary     `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Without extra data.
+	Summary       *TrajectorySummary `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -898,8 +923,7 @@ type OpenTrajectoryRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Optional descriptive fields, for a caller that knows them. Same merge
-	// rule as RegisterTrajectory.
+	// Descriptive fields, applied as in RegisterTrajectoryRequest.
 	SampleKey     string            `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
 	TaskId        string            `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
 	GroupId       string            `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
@@ -982,9 +1006,11 @@ func (x *OpenTrajectoryRequest) GetLabels() map[string]string {
 
 type OpenTrajectoryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The token to present on every turn write. Not set when the trajectory is
-	// already finished, in which case it can only be read.
-	WriteToken    *int64             `protobuf:"varint,1,opt,name=write_token,json=writeToken,proto3,oneof" json:"write_token,omitempty"`
+	// The token to present on every turn write. It is an opaque string. Empty
+	// when the trajectory is finished, in which case it can only be read.
+	WriteToken string `protobuf:"bytes,1,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	// Without extra data. num_turns tells a restarted writer how much is
+	// stored.
 	Summary       *TrajectorySummary `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1020,11 +1046,11 @@ func (*OpenTrajectoryResponse) Descriptor() ([]byte, []int) {
 	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{10}
 }
 
-func (x *OpenTrajectoryResponse) GetWriteToken() int64 {
-	if x != nil && x.WriteToken != nil {
-		return *x.WriteToken
+func (x *OpenTrajectoryResponse) GetWriteToken() string {
+	if x != nil {
+		return x.WriteToken
 	}
-	return 0
+	return ""
 }
 
 func (x *OpenTrajectoryResponse) GetSummary() *TrajectorySummary {
@@ -1035,11 +1061,13 @@ func (x *OpenTrajectoryResponse) GetSummary() *TrajectorySummary {
 }
 
 type AppendTurnRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	TrajectoryId  string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	WriteToken    int64                  `protobuf:"varint,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
-	Turn          *Turn                  `protobuf:"bytes,4,opt,name=turn,proto3" json:"turn,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
+	// Required. The token that OpenTrajectory returned.
+	WriteToken string `protobuf:"bytes,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	// Required.
+	Turn          *Turn `protobuf:"bytes,4,opt,name=turn,proto3" json:"turn,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1088,11 +1116,11 @@ func (x *AppendTurnRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *AppendTurnRequest) GetWriteToken() int64 {
+func (x *AppendTurnRequest) GetWriteToken() string {
 	if x != nil {
 		return x.WriteToken
 	}
-	return 0
+	return ""
 }
 
 func (x *AppendTurnRequest) GetTurn() *Turn {
@@ -1103,8 +1131,9 @@ func (x *AppendTurnRequest) GetTurn() *Turn {
 }
 
 type AppendTurnResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NumTurns      int32                  `protobuf:"varint,1,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Number of turns stored after the call.
+	NumTurns      int32 `protobuf:"varint,1,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1150,9 +1179,10 @@ type TruncateTrajectoryRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	WriteToken   int64                  `protobuf:"varint,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
-	// Turns with index >= this value are dropped. A value at or above the
-	// number of turns stored changes nothing.
+	// Required. The token that OpenTrajectory returned.
+	WriteToken string `protobuf:"bytes,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	// Turns with an index at or above this value are dropped. A value at or
+	// above the number of turns stored changes nothing.
 	NumTurnsToKeep int32 `protobuf:"varint,4,opt,name=num_turns_to_keep,json=numTurnsToKeep,proto3" json:"num_turns_to_keep,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -1202,11 +1232,11 @@ func (x *TruncateTrajectoryRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *TruncateTrajectoryRequest) GetWriteToken() int64 {
+func (x *TruncateTrajectoryRequest) GetWriteToken() string {
 	if x != nil {
 		return x.WriteToken
 	}
-	return 0
+	return ""
 }
 
 func (x *TruncateTrajectoryRequest) GetNumTurnsToKeep() int32 {
@@ -1217,8 +1247,9 @@ func (x *TruncateTrajectoryRequest) GetNumTurnsToKeep() int32 {
 }
 
 type TruncateTrajectoryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NumTurns      int32                  `protobuf:"varint,1,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Number of turns stored after the call.
+	NumTurns      int32 `protobuf:"varint,1,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1264,9 +1295,12 @@ type RecordCheckpointRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Checked when set. Leave it out when the caller is not the writer.
-	WriteToken    *int64 `protobuf:"varint,3,opt,name=write_token,json=writeToken,proto3,oneof" json:"write_token,omitempty"`
-	NumTurns      int32  `protobuf:"varint,4,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	// Checked when not empty. Leave it empty when the caller is not the
+	// writer.
+	WriteToken string `protobuf:"bytes,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
+	// The snapshot matches the state after this many turns.
+	NumTurns int32 `protobuf:"varint,4,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	// Required.
 	Reference     string `protobuf:"bytes,5,opt,name=reference,proto3" json:"reference,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1316,11 +1350,11 @@ func (x *RecordCheckpointRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *RecordCheckpointRequest) GetWriteToken() int64 {
-	if x != nil && x.WriteToken != nil {
-		return *x.WriteToken
+func (x *RecordCheckpointRequest) GetWriteToken() string {
+	if x != nil {
+		return x.WriteToken
 	}
-	return 0
+	return ""
 }
 
 func (x *RecordCheckpointRequest) GetNumTurns() int32 {
@@ -1377,9 +1411,9 @@ type FinishTrajectoryRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Checked when set. Leave it out when the caller is not the writer: the
-	// owner of an episode can finish it without being its writer.
-	WriteToken *int64 `protobuf:"varint,3,opt,name=write_token,json=writeToken,proto3,oneof" json:"write_token,omitempty"`
+	// Checked when not empty. Leave it empty when the caller is not the
+	// writer: the owner of an episode can finish it without being its writer.
+	WriteToken string `protobuf:"bytes,3,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
 	// One of COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED.
 	Status  TrajectoryStatus `protobuf:"varint,4,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
 	Score   *float64         `protobuf:"fixed64,5,opt,name=score,proto3,oneof" json:"score,omitempty"`
@@ -1434,11 +1468,11 @@ func (x *FinishTrajectoryRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *FinishTrajectoryRequest) GetWriteToken() int64 {
-	if x != nil && x.WriteToken != nil {
-		return *x.WriteToken
+func (x *FinishTrajectoryRequest) GetWriteToken() string {
+	if x != nil {
+		return x.WriteToken
 	}
-	return 0
+	return ""
 }
 
 func (x *FinishTrajectoryRequest) GetStatus() TrajectoryStatus {
@@ -1471,10 +1505,10 @@ func (x *FinishTrajectoryRequest) GetExtra() map[string][]byte {
 
 type FinishTrajectoryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The stored result.
+	// The stored summary, without extra data.
 	Summary *TrajectorySummary `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
-	// True when the trajectory was already finished and this call changed
-	// nothing.
+	// True when the trajectory was already finished with this status and the
+	// call changed nothing.
 	AlreadyFinished bool `protobuf:"varint,2,opt,name=already_finished,json=alreadyFinished,proto3" json:"already_finished,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -1528,11 +1562,11 @@ type GetTrajectoryRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	RunId        string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	TrajectoryId string                 `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Turns with index below this value are skipped.
+	// Turns with an index below this value are skipped. Must not be negative.
 	FromTurn int32 `protobuf:"varint,3,opt,name=from_turn,json=fromTurn,proto3" json:"from_turn,omitempty"`
-	// Return the summary only.
+	// Return the summary alone.
 	SummaryOnly bool `protobuf:"varint,4,opt,name=summary_only,json=summaryOnly,proto3" json:"summary_only,omitempty"`
-	// Include the summary's opaque extra data.
+	// Include the summary's extra data.
 	IncludeExtra  bool `protobuf:"varint,5,opt,name=include_extra,json=includeExtra,proto3" json:"include_extra,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1686,13 +1720,15 @@ func (*GetTrajectoryResponse_Summary) isGetTrajectoryResponse_Item() {}
 func (*GetTrajectoryResponse_Turn) isGetTrajectoryResponse_Item() {}
 
 type GetSummariesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	TrajectoryIds []string               `protobuf:"bytes,2,rep,name=trajectory_ids,json=trajectoryIds,proto3" json:"trajectory_ids,omitempty"`
-	SampleKeys    []string               `protobuf:"bytes,3,rep,name=sample_keys,json=sampleKeys,proto3" json:"sample_keys,omitempty"`
-	// When set, only trajectories in one of these statuses are returned.
+	state protoimpl.MessageState `protogen:"open.v1"`
+	RunId string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Trajectories to look up by id. Empty strings are ignored.
+	TrajectoryIds []string `protobuf:"bytes,2,rep,name=trajectory_ids,json=trajectoryIds,proto3" json:"trajectory_ids,omitempty"`
+	// Trajectories to look up by sample key. Empty strings are ignored.
+	SampleKeys []string `protobuf:"bytes,3,rep,name=sample_keys,json=sampleKeys,proto3" json:"sample_keys,omitempty"`
+	// When not empty, only trajectories in one of these statuses are returned.
 	Statuses []TrajectoryStatus `protobuf:"varint,4,rep,packed,name=statuses,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"statuses,omitempty"`
-	// Include the opaque extra data, which can be large.
+	// Include the extra data, which can be large.
 	IncludeExtra  bool `protobuf:"varint,5,opt,name=include_extra,json=includeExtra,proto3" json:"include_extra,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1766,10 +1802,10 @@ func (x *GetSummariesRequest) GetIncludeExtra() bool {
 type GetSummariesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Every trajectory that matched an id or a sample key and the status
-	// filter, oldest first.
+	// filter, each once, ordered by create_time and then by trajectory id.
 	Summaries []*TrajectorySummary `protobuf:"bytes,1,rep,name=summaries,proto3" json:"summaries,omitempty"`
-	// Ids and keys from the request that matched nothing after the status
-	// filter. Empty strings are ignored.
+	// Ids and keys of the request that matched no returned trajectory, each
+	// once, in the order of the request.
 	MissingTrajectoryIds []string `protobuf:"bytes,2,rep,name=missing_trajectory_ids,json=missingTrajectoryIds,proto3" json:"missing_trajectory_ids,omitempty"`
 	MissingSampleKeys    []string `protobuf:"bytes,3,rep,name=missing_sample_keys,json=missingSampleKeys,proto3" json:"missing_sample_keys,omitempty"`
 	unknownFields        protoimpl.UnknownFields
@@ -1830,13 +1866,17 @@ func (x *GetSummariesResponse) GetMissingSampleKeys() []string {
 type ListTrajectoriesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	RunId string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	// Optional filters. All given filters must match.
-	TaskId   string             `protobuf:"bytes,2,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	GroupId  string             `protobuf:"bytes,3,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// Filters. A trajectory is returned when it matches every filter given.
+	TaskId  string `protobuf:"bytes,2,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	GroupId string `protobuf:"bytes,3,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// The trajectory is in one of these statuses.
 	Statuses []TrajectoryStatus `protobuf:"varint,4,rep,packed,name=statuses,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"statuses,omitempty"`
-	Labels   map[string]string  `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Default 100, maximum 1000.
-	PageSize      int32  `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// The trajectory carries all of these labels.
+	Labels map[string]string `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Largest number of summaries to return. 0 means 100. Values above 1000
+	// mean 1000. Must not be negative.
+	PageSize int32 `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Empty for the first page, then next_page_token of the previous page.
 	PageToken     string `protobuf:"bytes,7,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1923,9 +1963,10 @@ func (x *ListTrajectoriesRequest) GetPageToken() string {
 
 type ListTrajectoriesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Without the opaque extra data. Ordered by trajectory id.
-	Summaries     []*TrajectorySummary `protobuf:"bytes,1,rep,name=summaries,proto3" json:"summaries,omitempty"`
-	NextPageToken string               `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	// Without extra data. The order is the implementation's choice.
+	Summaries []*TrajectorySummary `protobuf:"bytes,1,rep,name=summaries,proto3" json:"summaries,omitempty"`
+	// An opaque string. Empty on the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2080,16 +2121,15 @@ const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = 
 	"\x06labels\x18\x06 \x03(\v2F.rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa0\x01\n" +
-	"\x16OpenTrajectoryResponse\x12$\n" +
-	"\vwrite_token\x18\x01 \x01(\x03H\x00R\n" +
-	"writeToken\x88\x01\x01\x12P\n" +
-	"\asummary\x18\x02 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummaryB\x0e\n" +
-	"\f_write_token\"\xaf\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8b\x01\n" +
+	"\x16OpenTrajectoryResponse\x12\x1f\n" +
+	"\vwrite_token\x18\x01 \x01(\tR\n" +
+	"writeToken\x12P\n" +
+	"\asummary\x18\x02 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\"\xaf\x01\n" +
 	"\x11AppendTurnRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
 	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1f\n" +
-	"\vwrite_token\x18\x03 \x01(\x03R\n" +
+	"\vwrite_token\x18\x03 \x01(\tR\n" +
 	"writeToken\x12=\n" +
 	"\x04turn\x18\x04 \x01(\v2).rl_blocks.trajectory_store.v1alpha1.TurnR\x04turn\"1\n" +
 	"\x12AppendTurnResponse\x12\x1b\n" +
@@ -2097,34 +2137,32 @@ const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = 
 	"\x19TruncateTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
 	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1f\n" +
-	"\vwrite_token\x18\x03 \x01(\x03R\n" +
+	"\vwrite_token\x18\x03 \x01(\tR\n" +
 	"writeToken\x12)\n" +
 	"\x11num_turns_to_keep\x18\x04 \x01(\x05R\x0enumTurnsToKeep\"9\n" +
 	"\x1aTruncateTrajectoryResponse\x12\x1b\n" +
-	"\tnum_turns\x18\x01 \x01(\x05R\bnumTurns\"\xc6\x01\n" +
+	"\tnum_turns\x18\x01 \x01(\x05R\bnumTurns\"\xb1\x01\n" +
 	"\x17RecordCheckpointRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
-	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12$\n" +
-	"\vwrite_token\x18\x03 \x01(\x03H\x00R\n" +
-	"writeToken\x88\x01\x01\x12\x1b\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1f\n" +
+	"\vwrite_token\x18\x03 \x01(\tR\n" +
+	"writeToken\x12\x1b\n" +
 	"\tnum_turns\x18\x04 \x01(\x05R\bnumTurns\x12\x1c\n" +
-	"\treference\x18\x05 \x01(\tR\treferenceB\x0e\n" +
-	"\f_write_token\"\x1a\n" +
-	"\x18RecordCheckpointResponse\"\xb2\x03\n" +
+	"\treference\x18\x05 \x01(\tR\treference\"\x1a\n" +
+	"\x18RecordCheckpointResponse\"\x9d\x03\n" +
 	"\x17FinishTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
-	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12$\n" +
-	"\vwrite_token\x18\x03 \x01(\x03H\x00R\n" +
-	"writeToken\x88\x01\x01\x12M\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1f\n" +
+	"\vwrite_token\x18\x03 \x01(\tR\n" +
+	"writeToken\x12M\n" +
 	"\x06status\x18\x04 \x01(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\x06status\x12\x19\n" +
-	"\x05score\x18\x05 \x01(\x01H\x01R\x05score\x88\x01\x01\x12\x18\n" +
+	"\x05score\x18\x05 \x01(\x01H\x00R\x05score\x88\x01\x01\x12\x18\n" +
 	"\aoutcome\x18\x06 \x01(\tR\aoutcome\x12]\n" +
 	"\x05extra\x18\a \x03(\v2G.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.ExtraEntryR\x05extra\x1a8\n" +
 	"\n" +
 	"ExtraEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01B\x0e\n" +
-	"\f_write_tokenB\b\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01B\b\n" +
 	"\x06_score\"\x97\x01\n" +
 	"\x18FinishTrajectoryResponse\x12P\n" +
 	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\x12)\n" +
@@ -2298,8 +2336,6 @@ func file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_init() {
 		return
 	}
 	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6].OneofWrappers = []any{}
-	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[10].OneofWrappers = []any{}
-	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[15].OneofWrappers = []any{}
 	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17].OneofWrappers = []any{}
 	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20].OneofWrappers = []any{
 		(*GetTrajectoryResponse_Summary)(nil),

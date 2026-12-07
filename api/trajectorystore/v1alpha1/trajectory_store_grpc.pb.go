@@ -48,94 +48,79 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// TrajectoryStore is a durable record of agent episodes, saved turn by turn.
+// TrajectoryStore is a durable record of agent episodes, saved one model call
+// at a time.
 //
-// Vocabulary:
+// The specification, blocks/trajectory-store/SPEC.md, is the definition of
+// what an implementation must do. It defines the terms used here, the error
+// that each condition gives, the minimum limits, and what a retry of each
+// call does. The comments in this file summarize it.
 //
-//	run         one training or evaluation run. The id stays the same across
-//	            restarts of the run.
-//	trajectory  one episode of one agent. Unique within a run.
-//	turn        one model call inside a trajectory: the messages the agent
-//	            added since the previous call, the model's reply, and
-//	            optionally the reply's tokens. It is not a training step.
-//	group       the sibling trajectories sampled from one task, which
-//	            group-relative algorithms such as GRPO compare.
-//
-// Writers and readers:
-//
-//	The component that sees every model call (a session server or gateway)
-//	opens a trajectory and appends its turns. The component that knows which
-//	task an episode belongs to (a rollout manager) registers the descriptive
-//	fields and finishes the trajectory. One component may do both.
-//
-// The store never interprets messages or tokens. It saves them and returns
-// them.
+// Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
+// The store never interprets messages, tokens or extra data. It saves them
+// and returns them.
 type TrajectoryStoreClient interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
-	// creates the record when it does not exist yet. It needs no write token.
-	// Fields left empty keep their stored value. Repeating the call is safe.
-	// A finished trajectory is left unchanged.
+	// creates it, with status PENDING, when it does not exist. It needs no
+	// write token. A finished trajectory is left unchanged.
 	RegisterTrajectory(ctx context.Context, in *RegisterTrajectoryRequest, opts ...grpc.CallOption) (*RegisterTrajectoryResponse, error)
 	// OpenTrajectory makes the caller the writer of a trajectory and creates
-	// the record when it does not exist yet. It returns a write token. Any
-	// token handed out earlier for this trajectory stops working, so a writer
-	// that was replaced cannot add turns. A restarted writer calls this again
-	// and reads num_turns to learn whether there is anything to rebuild.
-	// A finished trajectory is left unchanged and no token is returned.
+	// it when it does not exist. It returns a write token and sets the status
+	// to RUNNING. Every token returned earlier for the trajectory stops
+	// working. A finished trajectory is left unchanged and no token is
+	// returned.
 	OpenTrajectory(ctx context.Context, in *OpenTrajectoryRequest, opts ...grpc.CallOption) (*OpenTrajectoryResponse, error)
-	// AppendTurn saves one turn. The turn is durable when the call returns.
-	// The turn's index must be the number of turns stored, which appends it,
-	// or one less, which replaces the last turn so that a retry is safe.
+	// AppendTurn stores one turn. The turn's index must be the number of turns
+	// stored, which appends it, or the last stored index, which replaces that
+	// turn.
 	//
-	// Errors:
+	// Errors, in the order they are checked:
 	//   INVALID_ARGUMENT     no write token, or no turn.
+	//   RESOURCE_EXHAUSTED   the turn is larger than the store accepts.
 	//   NOT_FOUND            the trajectory does not exist.
-	//   ABORTED              the write token is stale: another writer has taken
-	//                        the trajectory over. Stop writing to it.
 	//   FAILED_PRECONDITION  the trajectory is finished.
+	//   ABORTED              the write token is not the current one.
 	//   OUT_OF_RANGE         the index is neither the next turn nor the last.
 	AppendTurn(ctx context.Context, in *AppendTurnRequest, opts ...grpc.CallOption) (*AppendTurnResponse, error)
 	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
-	// every checkpoint taken after more than num_turns_to_keep turns. Used when
-	// an agent restored from a snapshot takes a different path from the one
-	// recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
+	// every checkpoint recorded for more turns than are kept. Its errors are
+	// those of AppendTurn without OUT_OF_RANGE. A negative num_turns_to_keep
+	// gives INVALID_ARGUMENT.
 	TruncateTrajectory(ctx context.Context, in *TruncateTrajectoryRequest, opts ...grpc.CallOption) (*TruncateTrajectoryResponse, error)
-	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
-	// state after a given number of turns. The store keeps the reference only.
+	// RecordCheckpoint notes that a snapshot kept outside the store matches the
+	// state after a number of turns. Recording again for the same num_turns
+	// replaces the reference.
 	//
-	// Recording again for the same num_turns replaces the reference.
-	//
-	// Errors:
-	//   INVALID_ARGUMENT     no reference, or a write token that is not one.
+	// Errors, in the order they are checked:
+	//   INVALID_ARGUMENT     no reference, or a negative num_turns.
 	//   NOT_FOUND            the trajectory does not exist.
-	//   ABORTED              a write token was given and it is stale.
 	//   FAILED_PRECONDITION  the trajectory is finished.
+	//   ABORTED              a write token was given and is not the current one.
 	//   OUT_OF_RANGE         num_turns is above the number of turns stored.
 	RecordCheckpoint(ctx context.Context, in *RecordCheckpointRequest, opts ...grpc.CallOption) (*RecordCheckpointResponse, error)
-	// FinishTrajectory closes a trajectory with its final status and score.
-	// After it, the trajectory accepts no turns, checkpoints or changes.
+	// FinishTrajectory closes a trajectory with its final status, score,
+	// outcome and extra data. A finished trajectory accepts no further change.
 	//
 	// The first finish wins. Finishing again with the same status changes
-	// nothing and returns the stored result with already_finished set, without
-	// checking the write token. Finishing again with a different status fails
-	// with FAILED_PRECONDITION. A stale write token on the first finish fails
-	// with ABORTED.
+	// nothing and returns the stored summary with already_finished set. The
+	// write token is not checked in that case. Finishing again with another
+	// status gives FAILED_PRECONDITION.
 	//
-	// The caller must finish a trajectory only after its writer has stored the
-	// last turn. A turn that arrives after the finish is rejected.
+	// Other errors:
+	//   INVALID_ARGUMENT  the status is not a finished status.
+	//   NOT_FOUND         the trajectory does not exist.
+	//   ABORTED           a write token was given and is not the current one.
 	FinishTrajectory(ctx context.Context, in *FinishTrajectoryRequest, opts ...grpc.CallOption) (*FinishTrajectoryResponse, error)
-	// GetTrajectory streams one trajectory: first its summary, then its turns
-	// in order. If turns are replaced or dropped while the stream is open, it
-	// ends with ABORTED and the caller reads again. Turns appended meanwhile
-	// may or may not be included.
+	// GetTrajectory streams one trajectory: its summary first, then its turns
+	// in ascending order. If turns are replaced or dropped while the stream is
+	// open it may end with ABORTED, and the caller reads again. Turns appended
+	// meanwhile may or may not be included.
 	GetTrajectory(ctx context.Context, in *GetTrajectoryRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetTrajectoryResponse], error)
-	// GetSummaries returns the summaries of specific trajectories, looked up by
-	// trajectory id or by sample key, oldest first. Used after a restart to
-	// learn which episodes already finished. At most 1000 ids and keys in
-	// total per call.
+	// GetSummaries returns the summaries of specific trajectories of a run,
+	// looked up by trajectory id or by sample key.
 	GetSummaries(ctx context.Context, in *GetSummariesRequest, opts ...grpc.CallOption) (*GetSummariesResponse, error)
-	// ListTrajectories returns summaries of a run's trajectories, filtered and
-	// paged. Meant for browsing.
+	// ListTrajectories returns the summaries of a run's trajectories that match
+	// every filter given, in pages.
 	ListTrajectories(ctx context.Context, in *ListTrajectoriesRequest, opts ...grpc.CallOption) (*ListTrajectoriesResponse, error)
 }
 
@@ -250,94 +235,79 @@ func (c *trajectoryStoreClient) ListTrajectories(ctx context.Context, in *ListTr
 // All implementations must embed UnimplementedTrajectoryStoreServer
 // for forward compatibility.
 //
-// TrajectoryStore is a durable record of agent episodes, saved turn by turn.
+// TrajectoryStore is a durable record of agent episodes, saved one model call
+// at a time.
 //
-// Vocabulary:
+// The specification, blocks/trajectory-store/SPEC.md, is the definition of
+// what an implementation must do. It defines the terms used here, the error
+// that each condition gives, the minimum limits, and what a retry of each
+// call does. The comments in this file summarize it.
 //
-//	run         one training or evaluation run. The id stays the same across
-//	            restarts of the run.
-//	trajectory  one episode of one agent. Unique within a run.
-//	turn        one model call inside a trajectory: the messages the agent
-//	            added since the previous call, the model's reply, and
-//	            optionally the reply's tokens. It is not a training step.
-//	group       the sibling trajectories sampled from one task, which
-//	            group-relative algorithms such as GRPO compare.
-//
-// Writers and readers:
-//
-//	The component that sees every model call (a session server or gateway)
-//	opens a trajectory and appends its turns. The component that knows which
-//	task an episode belongs to (a rollout manager) registers the descriptive
-//	fields and finishes the trajectory. One component may do both.
-//
-// The store never interprets messages or tokens. It saves them and returns
-// them.
+// Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
+// The store never interprets messages, tokens or extra data. It saves them
+// and returns them.
 type TrajectoryStoreServer interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
-	// creates the record when it does not exist yet. It needs no write token.
-	// Fields left empty keep their stored value. Repeating the call is safe.
-	// A finished trajectory is left unchanged.
+	// creates it, with status PENDING, when it does not exist. It needs no
+	// write token. A finished trajectory is left unchanged.
 	RegisterTrajectory(context.Context, *RegisterTrajectoryRequest) (*RegisterTrajectoryResponse, error)
 	// OpenTrajectory makes the caller the writer of a trajectory and creates
-	// the record when it does not exist yet. It returns a write token. Any
-	// token handed out earlier for this trajectory stops working, so a writer
-	// that was replaced cannot add turns. A restarted writer calls this again
-	// and reads num_turns to learn whether there is anything to rebuild.
-	// A finished trajectory is left unchanged and no token is returned.
+	// it when it does not exist. It returns a write token and sets the status
+	// to RUNNING. Every token returned earlier for the trajectory stops
+	// working. A finished trajectory is left unchanged and no token is
+	// returned.
 	OpenTrajectory(context.Context, *OpenTrajectoryRequest) (*OpenTrajectoryResponse, error)
-	// AppendTurn saves one turn. The turn is durable when the call returns.
-	// The turn's index must be the number of turns stored, which appends it,
-	// or one less, which replaces the last turn so that a retry is safe.
+	// AppendTurn stores one turn. The turn's index must be the number of turns
+	// stored, which appends it, or the last stored index, which replaces that
+	// turn.
 	//
-	// Errors:
+	// Errors, in the order they are checked:
 	//   INVALID_ARGUMENT     no write token, or no turn.
+	//   RESOURCE_EXHAUSTED   the turn is larger than the store accepts.
 	//   NOT_FOUND            the trajectory does not exist.
-	//   ABORTED              the write token is stale: another writer has taken
-	//                        the trajectory over. Stop writing to it.
 	//   FAILED_PRECONDITION  the trajectory is finished.
+	//   ABORTED              the write token is not the current one.
 	//   OUT_OF_RANGE         the index is neither the next turn nor the last.
 	AppendTurn(context.Context, *AppendTurnRequest) (*AppendTurnResponse, error)
 	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
-	// every checkpoint taken after more than num_turns_to_keep turns. Used when
-	// an agent restored from a snapshot takes a different path from the one
-	// recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
+	// every checkpoint recorded for more turns than are kept. Its errors are
+	// those of AppendTurn without OUT_OF_RANGE. A negative num_turns_to_keep
+	// gives INVALID_ARGUMENT.
 	TruncateTrajectory(context.Context, *TruncateTrajectoryRequest) (*TruncateTrajectoryResponse, error)
-	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
-	// state after a given number of turns. The store keeps the reference only.
+	// RecordCheckpoint notes that a snapshot kept outside the store matches the
+	// state after a number of turns. Recording again for the same num_turns
+	// replaces the reference.
 	//
-	// Recording again for the same num_turns replaces the reference.
-	//
-	// Errors:
-	//   INVALID_ARGUMENT     no reference, or a write token that is not one.
+	// Errors, in the order they are checked:
+	//   INVALID_ARGUMENT     no reference, or a negative num_turns.
 	//   NOT_FOUND            the trajectory does not exist.
-	//   ABORTED              a write token was given and it is stale.
 	//   FAILED_PRECONDITION  the trajectory is finished.
+	//   ABORTED              a write token was given and is not the current one.
 	//   OUT_OF_RANGE         num_turns is above the number of turns stored.
 	RecordCheckpoint(context.Context, *RecordCheckpointRequest) (*RecordCheckpointResponse, error)
-	// FinishTrajectory closes a trajectory with its final status and score.
-	// After it, the trajectory accepts no turns, checkpoints or changes.
+	// FinishTrajectory closes a trajectory with its final status, score,
+	// outcome and extra data. A finished trajectory accepts no further change.
 	//
 	// The first finish wins. Finishing again with the same status changes
-	// nothing and returns the stored result with already_finished set, without
-	// checking the write token. Finishing again with a different status fails
-	// with FAILED_PRECONDITION. A stale write token on the first finish fails
-	// with ABORTED.
+	// nothing and returns the stored summary with already_finished set. The
+	// write token is not checked in that case. Finishing again with another
+	// status gives FAILED_PRECONDITION.
 	//
-	// The caller must finish a trajectory only after its writer has stored the
-	// last turn. A turn that arrives after the finish is rejected.
+	// Other errors:
+	//   INVALID_ARGUMENT  the status is not a finished status.
+	//   NOT_FOUND         the trajectory does not exist.
+	//   ABORTED           a write token was given and is not the current one.
 	FinishTrajectory(context.Context, *FinishTrajectoryRequest) (*FinishTrajectoryResponse, error)
-	// GetTrajectory streams one trajectory: first its summary, then its turns
-	// in order. If turns are replaced or dropped while the stream is open, it
-	// ends with ABORTED and the caller reads again. Turns appended meanwhile
-	// may or may not be included.
+	// GetTrajectory streams one trajectory: its summary first, then its turns
+	// in ascending order. If turns are replaced or dropped while the stream is
+	// open it may end with ABORTED, and the caller reads again. Turns appended
+	// meanwhile may or may not be included.
 	GetTrajectory(*GetTrajectoryRequest, grpc.ServerStreamingServer[GetTrajectoryResponse]) error
-	// GetSummaries returns the summaries of specific trajectories, looked up by
-	// trajectory id or by sample key, oldest first. Used after a restart to
-	// learn which episodes already finished. At most 1000 ids and keys in
-	// total per call.
+	// GetSummaries returns the summaries of specific trajectories of a run,
+	// looked up by trajectory id or by sample key.
 	GetSummaries(context.Context, *GetSummariesRequest) (*GetSummariesResponse, error)
-	// ListTrajectories returns summaries of a run's trajectories, filtered and
-	// paged. Meant for browsing.
+	// ListTrajectories returns the summaries of a run's trajectories that match
+	// every filter given, in pages.
 	ListTrajectories(context.Context, *ListTrajectoriesRequest) (*ListTrajectoriesResponse, error)
 	mustEmbedUnimplementedTrajectoryStoreServer()
 }
