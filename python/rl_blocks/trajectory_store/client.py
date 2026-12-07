@@ -35,6 +35,10 @@ class StaleWriterError(Exception):
     """Another writer has taken the trajectory over, or the trajectory is finished."""
 
 
+class FinishedError(StaleWriterError):
+    """The trajectory is finished and can only be read."""
+
+
 def _translate(err: grpc.RpcError) -> Exception:
     if err.code() == grpc.StatusCode.FAILED_PRECONDITION:
         return StaleWriterError(err.details())
@@ -206,8 +210,13 @@ class TrajectoryWriter:
         """True when the trajectory was already finished at open. It can only be read."""
         return self.write_token == 0
 
+    def _require_open(self) -> None:
+        if self.finished:
+            raise FinishedError(f"trajectory {self.trajectory_id!r} is finished and can only be read")
+
     def append(self, turn: pb.Turn) -> int:
         """Saves one turn and returns the number of turns stored. Durable on return."""
+        self._require_open()
         req = pb.AppendTurnRequest(
             run_id=self.run_id, trajectory_id=self.trajectory_id, write_token=self.write_token, turn=turn
         )
@@ -218,6 +227,7 @@ class TrajectoryWriter:
 
     def truncate(self, num_turns_to_keep: int) -> int:
         """Drops every turn at or after ``num_turns_to_keep``."""
+        self._require_open()
         req = pb.TruncateTrajectoryRequest(
             run_id=self.run_id, trajectory_id=self.trajectory_id, write_token=self.write_token,
             num_turns_to_keep=num_turns_to_keep,
@@ -228,11 +238,15 @@ class TrajectoryWriter:
             raise _translate(err) from err
 
     def record_checkpoint(self, num_turns: int, reference: str) -> None:
+        self._require_open()
         self._client.record_checkpoint(
             self.run_id, self.trajectory_id, num_turns, reference, write_token=self.write_token
         )
 
     def finish(self, status, *, score: float | None = None, outcome: str = "", extra: Mapping[str, bytes] | None = None):
+        # Without this check the call would go out with no write token, which
+        # the store does not verify, and would replace the finished result.
+        self._require_open()
         return self._client.finish(
             self.run_id, self.trajectory_id, status, score=score, outcome=outcome, extra=extra,
             write_token=self.write_token,

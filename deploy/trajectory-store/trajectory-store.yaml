@@ -55,6 +55,8 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: trajectory-store
           # Replace with the image you built from images/trajectory-store/Dockerfile.
@@ -73,11 +75,18 @@ spec:
             grpc:
               port: 9090
             periodSeconds: 5
+          # The store retries the database for up to --startup-timeout (2m)
+          # before it serves. The startup probe allows for that.
+          startupProbe:
+            grpc:
+              port: 9090
+              service: liveness
+            periodSeconds: 5
+            failureThreshold: 36
           livenessProbe:
             grpc:
               port: 9090
               service: liveness
-            initialDelaySeconds: 150
             periodSeconds: 10
             failureThreshold: 6
           resources:

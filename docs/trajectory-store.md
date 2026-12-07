@@ -42,10 +42,12 @@ The full definition with field comments is [`trajectory_store.proto`](../proto/r
 
 ### Rules
 
-- **A replaced writer cannot write.** Each `OpenTrajectory` issues a new write token. `AppendTurn` and `TruncateTrajectory` with an older token fail with `FAILED_PRECONDITION`. The token is kept in the database, so the rule holds across a store restart.
+- **A replaced writer cannot write.** Each `OpenTrajectory` issues a new write token. `AppendTurn` and `TruncateTrajectory` with an older token fail with `FAILED_PRECONDITION`, and without a token they fail with `INVALID_ARGUMENT`. The token is kept in the database, so the rule holds across a store restart.
 - **Turns are contiguous.** A turn's index must be at most the number of turns stored. A larger index fails with `OUT_OF_RANGE`.
-- **Repeating a write is safe.** Appending an index that is already stored replaces that turn. Registering or finishing twice gives the same result.
-- **A finished trajectory is read-only.** `AppendTurn` fails with `FAILED_PRECONDITION`, and `OpenTrajectory` returns write token 0.
+- **Repeating a write is safe.** Appending an index that is already stored replaces that turn. Repeating the same `RegisterTrajectory` or `FinishTrajectory` call gives the same result.
+- **A finished trajectory accepts no turns and no checkpoints.** `AppendTurn`, `TruncateTrajectory` and `RecordCheckpoint` fail with `FAILED_PRECONDITION`. `OpenTrajectory` returns write token 0, and neither it nor `RegisterTrajectory` changes the record. Only `FinishTrajectory` can change it: a second call replaces the status, score and outcome.
+- **Truncating also drops checkpoints** taken after more turns than are kept, since they no longer match the record.
+- **Reading is not a snapshot.** A trajectory that is written while `GetTrajectory` streams it can return turns newer than its summary.
 - **The store does not interpret content.** Messages, tokens and the `extra` fields are saved and returned unchanged.
 
 ### What a turn holds
@@ -53,7 +55,7 @@ The full definition with field comments is [`trajectory_store.proto`](../proto/r
 | Field | Required | For |
 |---|---|---|
 | `index` | yes | everyone |
-| `input_messages`, `output` | yes | everyone |
+| `input_messages`, `output` | expected, not checked | everyone |
 | `model`, `usage`, `error` | no | everyone |
 | `tokens`: input token ids after the shared prefix, output token ids and their log-probs | no | RL training |
 | `policy_version` | no | RL training |
@@ -142,6 +144,10 @@ kubectl -n rl-blocks run check-verify --rm -i --restart=Never --image=REGISTRY/t
 | `--listen` | `TRAJECTORY_STORE_LISTEN` | `:9090` | Address to serve gRPC on |
 | `--max-message-mb` | | `64` | Largest gRPC message, in MiB |
 | `--startup-timeout` | | `2m` | How long to keep retrying the database at startup |
+
+Errors: `INVALID_ARGUMENT` means the request can never succeed, including data PostgreSQL cannot store such as a NUL character in a string. `UNAVAILABLE` means the database could not be reached and the call can be retried.
+
+Message size: turns and `extra` payloads can be large. The server accepts messages up to `--max-message-mb`. gRPC clients default to 4 MiB on receive, so raise the client limit to read large turns. The Python client in this repository does this. `GetSummaries` returns `extra` unless `omit_extra` is set, so set it when looking up many trajectories that carry large payloads.
 
 The store serves the standard gRPC health service. The default service reports whether the database is reachable. The service named `liveness` reports that the process is running.
 

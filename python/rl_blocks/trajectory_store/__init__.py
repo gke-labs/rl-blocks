@@ -14,7 +14,7 @@
 
 """Python client for the rl-blocks Trajectory Store."""
 
-from rl_blocks.trajectory_store.client import StaleWriterError, TrajectoryStoreClient, TrajectoryWriter
+from rl_blocks.trajectory_store.client import FinishedError, StaleWriterError, TrajectoryStoreClient, TrajectoryWriter
 from rl_blocks.trajectory_store.v1alpha1.trajectory_store_pb2 import (
     Checkpoint,
     Message,
@@ -37,6 +37,7 @@ __all__ = [
     "CANCELLED",
     "COMPLETED",
     "Checkpoint",
+    "FinishedError",
     "INFRA_FAILED",
     "Message",
     "PENDING",

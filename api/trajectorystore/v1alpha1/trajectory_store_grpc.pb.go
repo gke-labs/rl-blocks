@@ -74,6 +74,7 @@ type TrajectoryStoreClient interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
 	// creates the record when it does not exist yet. It needs no write token.
 	// Fields left empty keep their stored value. Repeating the call is safe.
+	// A finished trajectory is left unchanged.
 	RegisterTrajectory(ctx context.Context, in *RegisterTrajectoryRequest, opts ...grpc.CallOption) (*RegisterTrajectoryResponse, error)
 	// OpenTrajectory makes the caller the writer of a trajectory and creates
 	// the record when it does not exist yet. It returns a write token. Any
@@ -84,21 +85,27 @@ type TrajectoryStoreClient interface {
 	// AppendTurn saves one turn. The turn is durable when the call returns.
 	// A turn whose index is already stored replaces the stored turn. An index
 	// that would leave a gap is rejected with OUT_OF_RANGE. A stale write token
-	// or a finished trajectory is rejected with FAILED_PRECONDITION.
+	// or a finished trajectory is rejected with FAILED_PRECONDITION. A request
+	// without a write token is rejected with INVALID_ARGUMENT.
 	AppendTurn(ctx context.Context, in *AppendTurnRequest, opts ...grpc.CallOption) (*AppendTurnResponse, error)
-	// TruncateTrajectory drops every turn at or after num_turns_to_keep. Used
-	// when an agent restored from a snapshot takes a different path from the
-	// one recorded.
+	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
+	// every checkpoint taken after more than num_turns_to_keep turns. Used when
+	// an agent restored from a snapshot takes a different path from the one
+	// recorded. The write token is checked as in AppendTurn.
 	TruncateTrajectory(ctx context.Context, in *TruncateTrajectoryRequest, opts ...grpc.CallOption) (*TruncateTrajectoryResponse, error)
 	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
 	// state after a given number of turns. The store keeps the reference only.
+	// num_turns above the number of turns stored is rejected with OUT_OF_RANGE.
+	// A finished trajectory is rejected with FAILED_PRECONDITION.
 	RecordCheckpoint(ctx context.Context, in *RecordCheckpointRequest, opts ...grpc.CallOption) (*RecordCheckpointResponse, error)
 	// FinishTrajectory closes a trajectory with its final status and score.
-	// Turns can no longer be appended. Repeating the call replaces the stored
-	// result.
+	// Turns can no longer be appended. Calling it again replaces the stored
+	// status, score and outcome, and merges extra. An omitted score clears the
+	// stored one.
 	FinishTrajectory(ctx context.Context, in *FinishTrajectoryRequest, opts ...grpc.CallOption) (*FinishTrajectoryResponse, error)
 	// GetTrajectory streams one trajectory: first its summary, then its turns
-	// in order.
+	// in order. It is not a snapshot: if the trajectory is written while it is
+	// being read, the turns can be newer than the summary.
 	GetTrajectory(ctx context.Context, in *GetTrajectoryRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetTrajectoryResponse], error)
 	// GetSummaries returns the summaries of specific trajectories, looked up by
 	// trajectory id or by sample key. Used after a restart to learn which
@@ -246,6 +253,7 @@ type TrajectoryStoreServer interface {
 	// RegisterTrajectory sets the descriptive fields of a trajectory and
 	// creates the record when it does not exist yet. It needs no write token.
 	// Fields left empty keep their stored value. Repeating the call is safe.
+	// A finished trajectory is left unchanged.
 	RegisterTrajectory(context.Context, *RegisterTrajectoryRequest) (*RegisterTrajectoryResponse, error)
 	// OpenTrajectory makes the caller the writer of a trajectory and creates
 	// the record when it does not exist yet. It returns a write token. Any
@@ -256,21 +264,27 @@ type TrajectoryStoreServer interface {
 	// AppendTurn saves one turn. The turn is durable when the call returns.
 	// A turn whose index is already stored replaces the stored turn. An index
 	// that would leave a gap is rejected with OUT_OF_RANGE. A stale write token
-	// or a finished trajectory is rejected with FAILED_PRECONDITION.
+	// or a finished trajectory is rejected with FAILED_PRECONDITION. A request
+	// without a write token is rejected with INVALID_ARGUMENT.
 	AppendTurn(context.Context, *AppendTurnRequest) (*AppendTurnResponse, error)
-	// TruncateTrajectory drops every turn at or after num_turns_to_keep. Used
-	// when an agent restored from a snapshot takes a different path from the
-	// one recorded.
+	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
+	// every checkpoint taken after more than num_turns_to_keep turns. Used when
+	// an agent restored from a snapshot takes a different path from the one
+	// recorded. The write token is checked as in AppendTurn.
 	TruncateTrajectory(context.Context, *TruncateTrajectoryRequest) (*TruncateTrajectoryResponse, error)
 	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
 	// state after a given number of turns. The store keeps the reference only.
+	// num_turns above the number of turns stored is rejected with OUT_OF_RANGE.
+	// A finished trajectory is rejected with FAILED_PRECONDITION.
 	RecordCheckpoint(context.Context, *RecordCheckpointRequest) (*RecordCheckpointResponse, error)
 	// FinishTrajectory closes a trajectory with its final status and score.
-	// Turns can no longer be appended. Repeating the call replaces the stored
-	// result.
+	// Turns can no longer be appended. Calling it again replaces the stored
+	// status, score and outcome, and merges extra. An omitted score clears the
+	// stored one.
 	FinishTrajectory(context.Context, *FinishTrajectoryRequest) (*FinishTrajectoryResponse, error)
 	// GetTrajectory streams one trajectory: first its summary, then its turns
-	// in order.
+	// in order. It is not a snapshot: if the trajectory is written while it is
+	// being read, the turns can be newer than the summary.
 	GetTrajectory(*GetTrajectoryRequest, grpc.ServerStreamingServer[GetTrajectoryResponse]) error
 	// GetSummaries returns the summaries of specific trajectories, looked up by
 	// trajectory id or by sample key. Used after a restart to learn which

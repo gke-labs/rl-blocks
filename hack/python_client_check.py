@@ -72,7 +72,17 @@ def main() -> None:
 
         done = second.finish(ts.COMPLETED, score=1.0, outcome="tests passed", extra={"sample": b"opaque"})
         assert done.status == ts.COMPLETED and done.score == 1.0 and done.extra["sample"] == b"opaque"
-        assert store.open(run_id, "a").finished
+        reopened = store.open(run_id, "a")
+        assert reopened.finished
+        # A handle on a finished trajectory cannot change the result.
+        try:
+            reopened.finish(ts.INFRA_FAILED)
+        except ts.FinishedError:
+            pass
+        else:
+            raise AssertionError("a finished trajectory was finished again through a writer")
+        summary, _ = store.get(run_id, "a", summary_only=True)
+        assert summary.status == ts.COMPLETED and summary.score == 1.0
 
         found = store.get_summaries(run_id, sample_keys=["r0_g0_s0", "missing"])
         assert len(found.summaries) == 1 and list(found.missing_sample_keys) == ["missing"]
