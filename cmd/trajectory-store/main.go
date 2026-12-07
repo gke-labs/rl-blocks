@@ -64,9 +64,9 @@ func main() {
 	)
 	deadline := time.Now().Add(*startupWait)
 	for {
-		// Each attempt is bounded, so a connection or a lock that hangs does
-		// not outlast the startup timeout.
-		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		// Each attempt is bounded, so one connection or lock that hangs does
+		// not use up the whole startup timeout.
+		attemptCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		store, err = trajectorystore.New(attemptCtx, *postgresURL, *schema)
 		cancel()
 		if err == nil {

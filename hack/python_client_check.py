@@ -71,7 +71,16 @@ def main() -> None:
         assert summary.takeovers == 1 and summary.checkpoints[0].reference == "snapshot://a/3"
 
         done = second.finish(ts.COMPLETED, score=1.0, outcome="tests passed", extra={"sample": b"opaque"})
-        assert done.status == ts.COMPLETED and done.score == 1.0 and done.extra["sample"] == b"opaque"
+        assert not done.already_finished and done.summary.status == ts.COMPLETED and done.summary.score == 1.0
+        # The first finish wins: the same status again changes nothing, another status is refused.
+        again = store.finish(run_id, "a", ts.COMPLETED, score=0.0)
+        assert again.already_finished and again.summary.score == 1.0
+        try:
+            store.finish(run_id, "a", ts.INFRA_FAILED)
+        except ts.FinishedError:
+            pass
+        else:
+            raise AssertionError("a finished trajectory was finished with another status")
         reopened = store.open(run_id, "a")
         assert reopened.finished
         # A handle on a finished trajectory cannot change the result.
@@ -81,10 +90,11 @@ def main() -> None:
             pass
         else:
             raise AssertionError("a finished trajectory was finished again through a writer")
-        summary, _ = store.get(run_id, "a", summary_only=True)
-        assert summary.status == ts.COMPLETED and summary.score == 1.0
+        summary, _ = store.get(run_id, "a", summary_only=True, include_extra=True)
+        assert summary.status == ts.COMPLETED and summary.score == 1.0 and summary.extra["sample"] == b"opaque"
+        assert not store.get(run_id, "a", summary_only=True)[0].extra
 
-        found = store.get_summaries(run_id, sample_keys=["r0_g0_s0", "missing"])
+        found = store.get_summaries(run_id, sample_keys=["r0_g0_s0", "missing"], statuses=[ts.COMPLETED])
         assert len(found.summaries) == 1 and list(found.missing_sample_keys) == ["missing"]
         listed = list(store.list(run_id, statuses=[ts.COMPLETED], labels={"training_step": "0"}))
         assert [s.trajectory_id for s in listed] == ["a"]

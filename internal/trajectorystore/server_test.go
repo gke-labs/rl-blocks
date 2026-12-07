@@ -16,6 +16,7 @@ package trajectorystore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,10 +25,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 )
@@ -130,7 +133,7 @@ func TestLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if open.WriteToken != 1 || open.Summary.Status != pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING {
+	if open.GetWriteToken() != 1 || open.Summary.Status != pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING {
 		t.Fatalf("open: %v", open)
 	}
 	reg, err := c.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: run, TrajectoryId: "a",
@@ -151,7 +154,7 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	for i := 0; i < 3; i++ {
-		resp, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(i, "v1")})
+		resp, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, "v1")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,15 +162,17 @@ func TestLifecycle(t *testing.T) {
 			t.Fatalf("num_turns = %d after turn %d", resp.NumTurns, i)
 		}
 	}
-	// Repeating a turn index replaces the turn and does not add one.
-	replaced := turn(1, "v2")
+	// Sending the last turn again replaces it and does not add one.
+	replaced := turn(2, "v2")
 	replaced.Output.Content = "replaced"
-	resp, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: replaced})
+	resp, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: replaced})
 	if err != nil || resp.NumTurns != 3 {
 		t.Fatalf("overwrite: %v %v", resp, err)
 	}
-	// A gap is rejected.
-	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(7, "v1")})
+	// A gap is rejected, and so is rewriting a turn before the last one.
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(7, "v1")})
+	wantCode(t, err, codes.OutOfRange)
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(0, "v1")})
 	wantCode(t, err, codes.OutOfRange)
 
 	if _, err := c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", NumTurns: 2, Reference: "snap-2"}); err != nil {
@@ -175,10 +180,10 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	sum, turns := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a"})
-	if len(turns) != 3 || turns[1].Output.Content != "replaced" || turns[2].Tokens.OutputTokenIds[0] != 2 || turns[0].CreateTime == nil {
+	if len(turns) != 3 || turns[2].Output.Content != "replaced" || turns[1].Tokens.OutputTokenIds[0] != 1 || turns[0].CreateTime == nil {
 		t.Fatalf("turns: %v", turns)
 	}
-	if sum.NumTurns != 3 || sum.LastPolicyVersion != "v1" || len(sum.Checkpoints) != 1 {
+	if sum.NumTurns != 3 || sum.FirstPolicyVersion != "v1" || sum.LastPolicyVersion != "v2" || !sum.MixedPolicyVersions || len(sum.Checkpoints) != 1 {
 		t.Fatalf("summary: %v", sum)
 	}
 	_, turns = readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", FromTurn: 2})
@@ -196,14 +201,23 @@ func TestLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fin.Summary.GetScore() != 0.5 || fin.Summary.FinishTime == nil || string(fin.Summary.Extra["sample"]) != "x" {
-		t.Fatalf("finish: %v", fin.Summary)
+	if fin.AlreadyFinished || fin.Summary.GetScore() != 0.5 || fin.Summary.FinishTime == nil || len(fin.Summary.Extra) != 0 {
+		t.Fatalf("finish: %v", fin)
+	}
+	// The opaque payload comes back only when a read asks for it.
+	sum, _ = readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", SummaryOnly: true})
+	if len(sum.Extra) != 0 {
+		t.Fatalf("extra returned without include_extra")
+	}
+	sum, _ = readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
+	if string(sum.Extra["sample"]) != "x" {
+		t.Fatalf("extra: %v", sum.Extra)
 	}
 	// A finished trajectory accepts no turns and hands out no token.
-	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(3, "v1")})
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(3, "v1")})
 	wantCode(t, err, codes.FailedPrecondition)
 	reopen, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
-	if err != nil || reopen.WriteToken != 0 || reopen.Summary.Status != pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED {
+	if err != nil || reopen.WriteToken != nil || reopen.Summary.Status != pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED {
 		t.Fatalf("reopen finished: %v %v", reopen, err)
 	}
 	_, err = c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING})
@@ -222,7 +236,7 @@ func TestStaleWriterIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.WriteToken, Turn: turn(0, "v1")}); err != nil {
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.GetWriteToken(), Turn: turn(0, "v1")}); err != nil {
 		t.Fatal(err)
 	}
 	// A second writer takes over, as a restarted session server would.
@@ -230,24 +244,24 @@ func TestStaleWriterIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.WriteToken <= first.WriteToken || second.Summary.NumTurns != 1 || second.Summary.Takeovers != 1 {
+	if second.GetWriteToken() <= first.GetWriteToken() || second.Summary.NumTurns != 1 || second.Summary.Takeovers != 1 {
 		t.Fatalf("take over: %v", second)
 	}
-	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.WriteToken, Turn: turn(1, "v1")})
-	wantCode(t, err, codes.FailedPrecondition)
-	_, err = c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: first.WriteToken})
-	wantCode(t, err, codes.FailedPrecondition)
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.GetWriteToken(), Turn: turn(1, "v1")})
+	wantCode(t, err, codes.Aborted)
+	_, err = c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: first.GetWriteToken()})
+	wantCode(t, err, codes.Aborted)
 	_, err = c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", WriteToken: first.WriteToken, NumTurns: 1, Reference: "s"})
-	wantCode(t, err, codes.FailedPrecondition)
-	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: second.WriteToken, Turn: turn(1, "v1")}); err != nil {
+	wantCode(t, err, codes.Aborted)
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: second.GetWriteToken(), Turn: turn(1, "v1")}); err != nil {
 		t.Fatalf("current writer rejected: %v", err)
 	}
 
 	// A new store instance on the same database keeps the same rule.
 	c2 := startStore(t)
-	_, err = c2.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.WriteToken, Turn: turn(2, "v1")})
-	wantCode(t, err, codes.FailedPrecondition)
-	if _, err := c2.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: second.WriteToken, Turn: turn(2, "v1")}); err != nil {
+	_, err = c2.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: first.GetWriteToken(), Turn: turn(2, "v1")})
+	wantCode(t, err, codes.Aborted)
+	if _, err := c2.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: second.GetWriteToken(), Turn: turn(2, "v1")}); err != nil {
 		t.Fatalf("current writer rejected by a new instance: %v", err)
 	}
 }
@@ -262,7 +276,7 @@ func TestTruncate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
-		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(i, fmt.Sprintf("v%d", i))}); err != nil {
+		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, fmt.Sprintf("v%d", i))}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -271,19 +285,19 @@ func TestTruncate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tr, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, NumTurnsToKeep: 3})
+	tr, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 3})
 	if err != nil || tr.NumTurns != 3 {
 		t.Fatalf("truncate: %v %v", tr, err)
 	}
 	sum, turns := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a"})
-	if len(turns) != 3 || sum.NumTurns != 3 || sum.LastPolicyVersion != "v2" {
+	if len(turns) != 3 || sum.NumTurns != 3 || sum.FirstPolicyVersion != "v0" || sum.LastPolicyVersion != "v2" || !sum.MixedPolicyVersions {
 		t.Fatalf("after truncate: %d turns, summary %v", len(turns), sum)
 	}
 	if len(sum.Checkpoints) != 1 || sum.Checkpoints[0].NumTurns != 2 {
 		t.Fatalf("checkpoints after truncate: %v", sum.Checkpoints)
 	}
 	// The trajectory continues from the kept turns.
-	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(3, "v9")}); err != nil {
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(3, "v9")}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -310,7 +324,7 @@ func TestSummariesAndList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sums, err := c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: []string{"t1", "nope"}, SampleKeys: []string{"r0_g0_s0", "r9"}, OmitExtra: true})
+	sums, err := c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: []string{"t1", "nope"}, SampleKeys: []string{"r0_g0_s0", "r9"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,9 +333,24 @@ func TestSummariesAndList(t *testing.T) {
 	}
 	for _, s := range sums.Summaries {
 		if len(s.Extra) != 0 {
-			t.Fatalf("omit_extra returned extra for %s", s.TrajectoryId)
+			t.Fatalf("extra returned without include_extra for %s", s.TrajectoryId)
 		}
 	}
+	// With a status filter and include_extra, only the failed one comes back, with its payload.
+	sums, err = c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: []string{"t0", "t1", "t1"}, SampleKeys: []string{"", "r0_g0_s0"},
+		Statuses: []pb.TrajectoryStatus{pb.TrajectoryStatus_TRAJECTORY_STATUS_INFRA_FAILED}, IncludeExtra: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sums.Summaries) != 1 || sums.Summaries[0].TrajectoryId != "t1" || len(sums.Summaries[0].Extra["big"]) != 1024 {
+		t.Fatalf("GetSummaries with status filter: %v", sums.Summaries)
+	}
+	if len(sums.MissingTrajectoryIds) != 1 || sums.MissingTrajectoryIds[0] != "t0" || len(sums.MissingSampleKeys) != 1 {
+		t.Fatalf("missing lists: %v %v", sums.MissingTrajectoryIds, sums.MissingSampleKeys)
+	}
+	tooMany := make([]string, maxSummaryLookups+1)
+	_, err = c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: tooMany})
+	wantCode(t, err, codes.InvalidArgument)
 
 	list, err := c.ListTrajectories(ctx, &pb.ListTrajectoriesRequest{RunId: run, GroupId: "g0"})
 	if err != nil || len(list.Summaries) != 3 {
@@ -364,6 +393,10 @@ func TestTurnWritesNeedAToken(t *testing.T) {
 	ctx := context.Background()
 	run := newRun(t)
 
+	// A turn write without a token is invalid whatever the state of the record.
+	_, err0 := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "missing", Turn: turn(0, "v1")})
+	wantCode(t, err0, codes.InvalidArgument)
+
 	// Registered and never opened: there is no writer, so nothing can be appended.
 	if _, err := c.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: run, TrajectoryId: "a", SampleKey: "k"}); err != nil {
 		t.Fatal(err)
@@ -375,7 +408,7 @@ func TestTurnWritesNeedAToken(t *testing.T) {
 
 	// Opening after registering keeps the registered fields and issues token 1.
 	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
-	if err != nil || open.WriteToken != 1 || open.Summary.SampleKey != "k" {
+	if err != nil || open.GetWriteToken() != 1 || open.Summary.SampleKey != "k" {
 		t.Fatalf("open after register: %v %v", open, err)
 	}
 	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", Turn: turn(0, "v1")})
@@ -383,14 +416,22 @@ func TestTurnWritesNeedAToken(t *testing.T) {
 	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: 1, Turn: turn(0, "v1")}); err != nil {
 		t.Fatal(err)
 	}
-	// A checkpoint cannot be ahead of the turns stored.
+	// A token that was never issued is stale.
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: 5, Turn: turn(1, "v1")})
+	wantCode(t, err, codes.Aborted)
+	// A checkpoint cannot be ahead of the turns stored, and may be level with them.
 	_, err = c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", NumTurns: 9, Reference: "s"})
 	wantCode(t, err, codes.OutOfRange)
+	if _, err := c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", NumTurns: 1, Reference: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", WriteToken: proto.Int64(0), NumTurns: 1, Reference: "s"})
+	wantCode(t, err, codes.InvalidArgument)
 
 	_, err = c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "missing", Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED})
 	wantCode(t, err, codes.NotFound)
-	_, err = c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: 7, Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED})
-	wantCode(t, err, codes.FailedPrecondition)
+	_, err = c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: proto.Int64(7), Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED})
+	wantCode(t, err, codes.Aborted)
 }
 
 func TestFinishedTrajectoryIsNotChanged(t *testing.T) {
@@ -402,7 +443,7 @@ func TestFinishedTrajectoryIsNotChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(0, "v1")}); err != nil {
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(0, "v1")}); err != nil {
 		t.Fatal(err)
 	}
 	score := 1.0
@@ -419,19 +460,24 @@ func TestFinishedTrajectoryIsNotChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopen.WriteToken != 0 || reopen.Summary.SampleKey != "k" || len(reopen.Summary.Labels) != 1 || reopen.Summary.GetScore() != 1.0 {
+	if reopen.WriteToken != nil || reopen.Summary.SampleKey != "k" || len(reopen.Summary.Labels) != 1 || reopen.Summary.GetScore() != 1.0 {
 		t.Fatalf("finished trajectory was changed: %v", reopen)
 	}
 	_, err = c.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: "a", NumTurns: 1, Reference: "s"})
 	wantCode(t, err, codes.FailedPrecondition)
-	_, err = c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken})
+	_, err = c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken()})
 	wantCode(t, err, codes.FailedPrecondition)
 
-	// Finishing again with the same request keeps the first finish time.
-	again, err := c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Score: &score})
-	if err != nil || !again.Summary.FinishTime.AsTime().Equal(fin.Summary.FinishTime.AsTime()) {
+	// The first finish wins. The same status again changes nothing, even with
+	// another score. A different status is refused.
+	other := 0.0
+	again, err := c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Score: &other, Outcome: "late"})
+	if err != nil || !again.AlreadyFinished || again.Summary.GetScore() != 1.0 || again.Summary.Outcome != "" ||
+		!again.Summary.FinishTime.AsTime().Equal(fin.Summary.FinishTime.AsTime()) {
 		t.Fatalf("second finish: %v %v", again, err)
 	}
+	_, err = c.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: "a", Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_INFRA_FAILED})
+	wantCode(t, err, codes.FailedPrecondition)
 }
 
 // Many writers open the same trajectory and append at once. Only writes that
@@ -459,20 +505,20 @@ func TestConcurrentWriters(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			if tokens[open.WriteToken] {
-				t.Errorf("token %d was issued twice", open.WriteToken)
+			if tokens[open.GetWriteToken()] {
+				t.Errorf("token %d was issued twice", open.GetWriteToken())
 			}
-			tokens[open.WriteToken] = true
+			tokens[open.GetWriteToken()] = true
 			mu.Unlock()
 			for i := 0; i < 20; i++ {
-				_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken,
-					Turn: turn(int(open.Summary.NumTurns)+i, fmt.Sprintf("w%d", open.WriteToken))})
+				_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(),
+					Turn: turn(int(open.Summary.NumTurns)+i, fmt.Sprintf("w%d", open.GetWriteToken()))})
 				switch status.Code(err) {
 				case codes.OK:
 					mu.Lock()
 					accepted++
 					mu.Unlock()
-				case codes.FailedPrecondition, codes.OutOfRange:
+				case codes.Aborted, codes.OutOfRange:
 					// Replaced by a later writer, or behind the record.
 				default:
 					t.Errorf("append: %v", err)
@@ -507,13 +553,20 @@ func TestConcurrentWriters(t *testing.T) {
 			t.Fatalf("current writer rejected: %v", err)
 		}
 		if tok != last {
-			wantCode(t, err, codes.FailedPrecondition)
+			wantCode(t, err, codes.Aborted)
 		}
 	}
-	t.Logf("%d of %d appends accepted", accepted, writers*20)
+	if accepted == 0 || accepted != len(turns) {
+		// Every accepted append either added a turn or replaced the last one.
+		t.Logf("%d appends accepted for %d stored turns", accepted, len(turns))
+	}
+	if accepted < len(turns) {
+		t.Fatalf("%d turns stored from only %d accepted appends", len(turns), accepted)
+	}
 }
 
-// Large turns are read back across several batches.
+// A long trajectory is read back across several batches, including one that
+// ends exactly on a batch boundary.
 func TestManyTurnsAreReadInOrder(t *testing.T) {
 	c := startStore(t)
 	ctx := context.Background()
@@ -525,9 +578,13 @@ func TestManyTurnsAreReadInOrder(t *testing.T) {
 	}
 	const n = 3*turnBatchSize + 5
 	for i := 0; i < n; i++ {
-		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.WriteToken, Turn: turn(i, "v1")}); err != nil {
+		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, "v1")}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	_, exact := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", FromTurn: n - 2*turnBatchSize})
+	if len(exact) != 2*turnBatchSize {
+		t.Fatalf("read %d turns, want %d", len(exact), 2*turnBatchSize)
 	}
 	_, turns := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", FromTurn: 3})
 	if len(turns) != n-3 {
@@ -546,4 +603,31 @@ func TestBadDataIsNotRetryable(t *testing.T) {
 	// PostgreSQL cannot store a NUL character in text.
 	_, err := c.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: newRun(t), TrajectoryId: "a\x00b"})
 	wantCode(t, err, codes.InvalidArgument)
+}
+
+// Database errors are mapped by kind, so that a client can tell what to retry.
+func TestErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"bad data", &pgconn.PgError{Code: "22021"}, codes.InvalidArgument},
+		{"constraint", &pgconn.PgError{Code: "23505"}, codes.InvalidArgument},
+		{"connection lost", &pgconn.PgError{Code: "08006"}, codes.Unavailable},
+		{"out of resources", &pgconn.PgError{Code: "53300"}, codes.Unavailable},
+		{"shutting down", &pgconn.PgError{Code: "57P01"}, codes.Unavailable},
+		{"other database error", &pgconn.PgError{Code: "42P01"}, codes.Internal},
+		{"cannot connect", errors.New("dial tcp: connection refused"), codes.Unavailable},
+		{"cancelled", context.Canceled, codes.Canceled},
+		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded},
+		{"already a status", status.Error(codes.NotFound, "x"), codes.NotFound},
+	} {
+		if got := status.Code(toStatus(tc.err)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if toStatus(nil) != nil {
+		t.Error("nil error was mapped to a status")
+	}
 }

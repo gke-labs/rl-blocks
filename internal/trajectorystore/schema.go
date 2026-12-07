@@ -31,6 +31,7 @@ const schemaLockKey int64 = 0x726c626c6f636b73 // "rlblocks"
 var schemaStatements = []string{
 	// One row per trajectory. write_token is the fencing counter: it grows by
 	// one on every OpenTrajectory, and turn writes must present its value.
+	// revision grows whenever stored turns are replaced or dropped.
 	`CREATE TABLE IF NOT EXISTS trajectories (
 		run_id              text NOT NULL,
 		trajectory_id       text NOT NULL,
@@ -42,8 +43,11 @@ var schemaStatements = []string{
 		score               double precision,
 		outcome             text NOT NULL DEFAULT '',
 		num_turns           integer NOT NULL DEFAULT 0,
-		last_policy_version text NOT NULL DEFAULT '',
+		first_policy_version  text NOT NULL DEFAULT '',
+		last_policy_version   text NOT NULL DEFAULT '',
+		mixed_policy_versions boolean NOT NULL DEFAULT false,
 		write_token         bigint NOT NULL DEFAULT 0,
+		revision            bigint NOT NULL DEFAULT 0,
 		extra               bytea,
 		create_time         timestamptz NOT NULL DEFAULT now(),
 		update_time         timestamptz NOT NULL DEFAULT now(),

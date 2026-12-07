@@ -32,16 +32,18 @@ _MAX_MESSAGE_BYTES = 64 << 20
 
 
 class StaleWriterError(Exception):
-    """Another writer has taken the trajectory over, or the trajectory is finished."""
+    """Another writer has taken the trajectory over. Stop writing to it."""
 
 
-class FinishedError(StaleWriterError):
+class FinishedError(Exception):
     """The trajectory is finished and can only be read."""
 
 
 def _translate(err: grpc.RpcError) -> Exception:
-    if err.code() == grpc.StatusCode.FAILED_PRECONDITION:
+    if err.code() == grpc.StatusCode.ABORTED:
         return StaleWriterError(err.details())
+    if err.code() == grpc.StatusCode.FAILED_PRECONDITION:
+        return FinishedError(err.details())
     return err
 
 
@@ -101,7 +103,8 @@ class TrajectoryStoreClient:
             run_id=run_id, trajectory_id=trajectory_id, sample_key=sample_key, task_id=task_id, group_id=group_id, labels=labels
         )
         resp = self._stub.OpenTrajectory(req, timeout=self._timeout)
-        return TrajectoryWriter(self, run_id, trajectory_id, resp.write_token, resp.summary)
+        token = resp.write_token if resp.HasField("write_token") else None
+        return TrajectoryWriter(self, run_id, trajectory_id, token, resp.summary)
 
     def finish(
         self,
@@ -112,26 +115,35 @@ class TrajectoryStoreClient:
         score: float | None = None,
         outcome: str = "",
         extra: Mapping[str, bytes] | None = None,
-        write_token: int = 0,
-    ) -> pb.TrajectorySummary:
-        """Closes a trajectory. The owner of an episode can do this without a write token."""
+        write_token: int | None = None,
+    ) -> pb.FinishTrajectoryResponse:
+        """Closes a trajectory. The owner of an episode can do this without a write token.
+
+        The first finish wins. The response's ``already_finished`` is true when the
+        trajectory was already finished with this status and nothing changed. A
+        different status raises ``FinishedError``.
+        """
         req = pb.FinishTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, write_token=write_token, status=status, outcome=outcome, extra=extra
+            run_id=run_id, trajectory_id=trajectory_id, status=status, outcome=outcome, extra=extra
         )
+        if write_token is not None:
+            req.write_token = write_token
         if score is not None:
             req.score = score
         try:
-            return self._stub.FinishTrajectory(req, timeout=self._timeout).summary
+            return self._stub.FinishTrajectory(req, timeout=self._timeout)
         except grpc.RpcError as err:
             raise _translate(err) from err
 
     def record_checkpoint(
-        self, run_id: str, trajectory_id: str, num_turns: int, reference: str, *, write_token: int = 0
+        self, run_id: str, trajectory_id: str, num_turns: int, reference: str, *, write_token: int | None = None
     ) -> None:
         """Notes that a sandbox snapshot matches the state after ``num_turns`` turns."""
         req = pb.RecordCheckpointRequest(
-            run_id=run_id, trajectory_id=trajectory_id, write_token=write_token, num_turns=num_turns, reference=reference
+            run_id=run_id, trajectory_id=trajectory_id, num_turns=num_turns, reference=reference
         )
+        if write_token is not None:
+            req.write_token = write_token
         try:
             self._stub.RecordCheckpoint(req, timeout=self._timeout)
         except grpc.RpcError as err:
@@ -140,11 +152,22 @@ class TrajectoryStoreClient:
     # Reading.
 
     def get(
-        self, run_id: str, trajectory_id: str, *, from_turn: int = 0, summary_only: bool = False
+        self,
+        run_id: str,
+        trajectory_id: str,
+        *,
+        from_turn: int = 0,
+        summary_only: bool = False,
+        include_extra: bool = False,
     ) -> tuple[pb.TrajectorySummary, list[pb.Turn]]:
-        """Returns the summary and the turns of one trajectory, in order."""
+        """Returns the summary and the turns of one trajectory, in order.
+
+        Raises ``grpc.RpcError`` with code ABORTED when turns were replaced or dropped
+        while reading. Read again in that case.
+        """
         req = pb.GetTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, from_turn=from_turn, summary_only=summary_only
+            run_id=run_id, trajectory_id=trajectory_id, from_turn=from_turn, summary_only=summary_only,
+            include_extra=include_extra,
         )
         summary = None
         turns: list[pb.Turn] = []
@@ -161,11 +184,13 @@ class TrajectoryStoreClient:
         *,
         trajectory_ids: Sequence[str] = (),
         sample_keys: Sequence[str] = (),
-        omit_extra: bool = False,
+        statuses: Iterable["pb.TrajectoryStatus"] = (),
+        include_extra: bool = False,
     ) -> pb.GetSummariesResponse:
-        """Looks up specific trajectories by id or by sample key."""
+        """Looks up specific trajectories by id or by sample key, oldest first."""
         req = pb.GetSummariesRequest(
-            run_id=run_id, trajectory_ids=trajectory_ids, sample_keys=sample_keys, omit_extra=omit_extra
+            run_id=run_id, trajectory_ids=trajectory_ids, sample_keys=sample_keys, statuses=list(statuses),
+            include_extra=include_extra,
         )
         return self._stub.GetSummaries(req, timeout=self._timeout)
 
@@ -196,7 +221,7 @@ class TrajectoryStoreClient:
 class TrajectoryWriter:
     """The writer of one trajectory, as returned by ``TrajectoryStoreClient.open``."""
 
-    def __init__(self, client: TrajectoryStoreClient, run_id: str, trajectory_id: str, write_token: int, summary):
+    def __init__(self, client: TrajectoryStoreClient, run_id: str, trajectory_id: str, write_token: int | None, summary):
         self._client = client
         self.run_id = run_id
         self.trajectory_id = trajectory_id
@@ -208,7 +233,7 @@ class TrajectoryWriter:
     @property
     def finished(self) -> bool:
         """True when the trajectory was already finished at open. It can only be read."""
-        return self.write_token == 0
+        return self.write_token is None
 
     def _require_open(self) -> None:
         if self.finished:
@@ -244,8 +269,6 @@ class TrajectoryWriter:
         )
 
     def finish(self, status, *, score: float | None = None, outcome: str = "", extra: Mapping[str, bytes] | None = None):
-        # Without this check the call would go out with no write token, which
-        # the store does not verify, and would replace the finished result.
         self._require_open()
         return self._client.finish(
             self.run_id, self.trajectory_id, status, score=score, outcome=outcome, extra=extra,

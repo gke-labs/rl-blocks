@@ -42,9 +42,14 @@ const (
 	defaultPageSize = 100
 	maxPageSize     = 1000
 
-	// turnBatchSize is how many turns GetTrajectory reads from the database
-	// at a time.
-	turnBatchSize = 32
+	// GetTrajectory reads turns from the database in batches of at most
+	// turnBatchSize turns and about turnBatchBytes bytes, so that one reader
+	// holds neither a connection nor much memory for long.
+	turnBatchSize  = 32
+	turnBatchBytes = 8 << 20
+
+	// maxSummaryLookups bounds the ids and sample keys in one GetSummaries call.
+	maxSummaryLookups = 1000
 )
 
 // Server implements pb.TrajectoryStoreServer.
@@ -92,80 +97,90 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-const summaryColumns = `run_id, trajectory_id, sample_key, task_id, group_id, labels::text, status, score,
-	outcome, num_turns, last_policy_version, write_token, extra, create_time, update_time, finish_time`
+// terminalStatuses are the statuses a finished trajectory can have.
+var terminalStatuses = []int16{
+	int16(pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED),
+	int16(pb.TrajectoryStatus_TRAJECTORY_STATUS_TRUNCATED),
+	int16(pb.TrajectoryStatus_TRAJECTORY_STATUS_INFRA_FAILED),
+	int16(pb.TrajectoryStatus_TRAJECTORY_STATUS_CANCELLED),
+}
+
+func isTerminal(st pb.TrajectoryStatus) bool {
+	for _, t := range terminalStatuses {
+		if int16(st) == t {
+			return true
+		}
+	}
+	return false
+}
+
+// summaryColumns lists the columns scanRecord reads. The opaque extra data
+// can be large, so it is read only when the caller asked for it.
+func summaryColumns(withExtra bool) string {
+	extra := "NULL::bytea"
+	if withExtra {
+		extra = "extra"
+	}
+	return `run_id, trajectory_id, sample_key, task_id, group_id, labels::text, status, score, outcome, num_turns,
+		first_policy_version, last_policy_version, mixed_policy_versions, write_token, revision, ` + extra + `,
+		create_time, update_time, finish_time`
+}
 
 // record is one row of the trajectories table.
 type record struct {
-	summary    *pb.TrajectorySummary
+	summary *pb.TrajectorySummary
+	// writeToken is the token of the current writer. 0 until the first open.
 	writeToken int64
+	// revision grows whenever stored turns are replaced or dropped.
+	revision int64
 }
 
-func scanRecord(row scanner, withExtra bool) (*record, error) {
+func scanRecord(row scanner) (*record, error) {
 	var (
 		labels     string
 		st         int16
 		score      *float64
-		token      int64
 		extra      []byte
 		createTime time.Time
 		updateTime time.Time
 		finishTime *time.Time
 	)
-	sum := &pb.TrajectorySummary{}
+	rec := &record{summary: &pb.TrajectorySummary{}}
+	sum := rec.summary
 	if err := row.Scan(&sum.RunId, &sum.TrajectoryId, &sum.SampleKey, &sum.TaskId, &sum.GroupId, &labels, &st, &score,
-		&sum.Outcome, &sum.NumTurns, &sum.LastPolicyVersion, &token, &extra, &createTime, &updateTime, &finishTime); err != nil {
+		&sum.Outcome, &sum.NumTurns, &sum.FirstPolicyVersion, &sum.LastPolicyVersion, &sum.MixedPolicyVersions,
+		&rec.writeToken, &rec.revision, &extra, &createTime, &updateTime, &finishTime); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(labels), &sum.Labels); err != nil {
-		return nil, fmt.Errorf("decode labels: %w", err)
+		return nil, status.Errorf(codes.DataLoss, "stored labels cannot be decoded: %v", err)
 	}
 	sum.Status = pb.TrajectoryStatus(st)
 	sum.Score = score
-	if token > 1 {
-		sum.Takeovers = int32(token - 1)
+	if rec.writeToken > 1 {
+		sum.Takeovers = int32(rec.writeToken - 1)
 	}
-	if withExtra && len(extra) > 0 {
-		m, err := decodeExtra(extra)
-		if err != nil {
-			return nil, err
+	if len(extra) > 0 {
+		// Stored as a TrajectorySummary that has only its extra field set.
+		var w pb.TrajectorySummary
+		if err := proto.Unmarshal(extra, &w); err != nil {
+			return nil, status.Errorf(codes.DataLoss, "stored extra data cannot be decoded: %v", err)
 		}
-		sum.Extra = m
+		sum.Extra = w.Extra
 	}
 	sum.CreateTime = timestamppb.New(createTime)
 	sum.UpdateTime = timestamppb.New(updateTime)
 	if finishTime != nil {
 		sum.FinishTime = timestamppb.New(*finishTime)
 	}
-	return &record{summary: sum, writeToken: token}, nil
+	return rec, nil
 }
 
-// The opaque extra map is stored as a serialized TrajectorySummary that has
-// only its extra field set.
 func encodeExtra(m map[string][]byte) ([]byte, error) {
 	if len(m) == 0 {
 		return nil, nil
 	}
 	return proto.Marshal(&pb.TrajectorySummary{Extra: m})
-}
-
-func decodeExtra(b []byte) (map[string][]byte, error) {
-	var w pb.TrajectorySummary
-	if err := proto.Unmarshal(b, &w); err != nil {
-		return nil, fmt.Errorf("decode extra: %w", err)
-	}
-	return w.Extra, nil
-}
-
-func isTerminal(st pb.TrajectoryStatus) bool {
-	switch st {
-	case pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED,
-		pb.TrajectoryStatus_TRAJECTORY_STATUS_TRUNCATED,
-		pb.TrajectoryStatus_TRAJECTORY_STATUS_INFRA_FAILED,
-		pb.TrajectoryStatus_TRAJECTORY_STATUS_CANCELLED:
-		return true
-	}
-	return false
 }
 
 func checkIDs(runID, trajectoryID string) error {
@@ -200,15 +215,14 @@ func toStatus(err error) error {
 			// The database rejected the data itself, for example a NUL
 			// character in a string. Retrying cannot help.
 			return status.Errorf(codes.InvalidArgument, "storage rejected the request: %s", pgErr.Message)
-		case strings.HasPrefix(pgErr.Code, "08"), strings.HasPrefix(pgErr.Code, "57"), strings.HasPrefix(pgErr.Code, "53"):
-			// Connection loss, shutdown, or out of resources.
+		case strings.HasPrefix(pgErr.Code, "08"), strings.HasPrefix(pgErr.Code, "53"), strings.HasPrefix(pgErr.Code, "57"):
+			// Connection loss, out of resources, or shutdown.
 			return status.Errorf(codes.Unavailable, "storage: %s", pgErr.Message)
-		case pgErr.Code == "40001", pgErr.Code == "40P01":
-			return status.Errorf(codes.Aborted, "storage: %s", pgErr.Message)
 		default:
 			return status.Errorf(codes.Internal, "storage: %s (%s)", pgErr.Message, pgErr.Code)
 		}
 	}
+	// Anything else is a failure to reach the database.
 	return status.Errorf(codes.Unavailable, "storage: %v", err)
 }
 
@@ -217,27 +231,42 @@ func (s *Server) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	return toStatus(pgx.BeginFunc(ctx, s.pool, fn))
 }
 
+func notFound(runID, trajectoryID string) error {
+	return status.Errorf(codes.NotFound, "trajectory %q not found in run %q", trajectoryID, runID)
+}
+
 // lockRecord reads a trajectory row and locks it until the transaction ends.
 func lockRecord(ctx context.Context, tx pgx.Tx, runID, trajectoryID string) (*record, error) {
 	rec, err := scanRecord(tx.QueryRow(ctx,
-		`SELECT `+summaryColumns+` FROM trajectories WHERE run_id = $1 AND trajectory_id = $2 FOR UPDATE`,
-		runID, trajectoryID), true)
+		`SELECT `+summaryColumns(false)+` FROM trajectories WHERE run_id = $1 AND trajectory_id = $2 FOR UPDATE`,
+		runID, trajectoryID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, status.Errorf(codes.NotFound, "trajectory %q not found in run %q", trajectoryID, runID)
+		return nil, notFound(runID, trajectoryID)
 	}
 	return rec, err
 }
 
-// checkToken rejects a writer that has been replaced. Tokens start at 1, so a
-// request without one never matches, including on a trajectory that was
-// registered and never opened.
-func checkToken(rec *record, token int64) error {
-	if token <= 0 {
-		return status.Error(codes.InvalidArgument, "write_token is required: call OpenTrajectory first")
+// checkWritable rejects a write to a finished trajectory or by a writer that
+// has been replaced.
+func checkWritable(rec *record, token int64) error {
+	if isTerminal(rec.summary.Status) {
+		return status.Errorf(codes.FailedPrecondition, "trajectory %q is finished", rec.summary.TrajectoryId)
 	}
+	return checkToken(rec, token)
+}
+
+func checkToken(rec *record, token int64) error {
 	if token != rec.writeToken {
-		return status.Errorf(codes.FailedPrecondition,
+		return status.Errorf(codes.Aborted,
 			"stale write token for trajectory %q: another writer has taken it over", rec.summary.TrajectoryId)
+	}
+	return nil
+}
+
+// checkOptionalToken validates a token that the request may leave out.
+func checkOptionalToken(token *int64) error {
+	if token != nil && *token <= 0 {
+		return status.Error(codes.InvalidArgument, "write_token, when set, must be a token returned by OpenTrajectory")
 	}
 	return nil
 }
@@ -262,8 +291,27 @@ func upsertDescription(ctx context.Context, tx pgx.Tx, runID, trajectoryID, samp
 			group_id   = CASE WHEN EXCLUDED.group_id <> '' THEN EXCLUDED.group_id ELSE trajectories.group_id END,
 			labels     = trajectories.labels || EXCLUDED.labels,
 			update_time = now()
-		WHERE trajectories.status NOT IN (3, 4, 5, 6)`,
-		runID, trajectoryID, sampleKey, taskID, groupID, string(labelJSON))
+		WHERE NOT (trajectories.status = ANY($7::smallint[]))`,
+		runID, trajectoryID, sampleKey, taskID, groupID, string(labelJSON), terminalStatuses)
+	return err
+}
+
+// refreshTurnFacts recomputes what the trajectory row records about its
+// turns, after turns were replaced or dropped, and bumps the revision so
+// that open readers notice.
+func refreshTurnFacts(ctx context.Context, tx pgx.Tx, runID, trajectoryID string) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE trajectories SET
+			num_turns = (SELECT count(*) FROM turns WHERE run_id = $1 AND trajectory_id = $2),
+			first_policy_version = COALESCE((SELECT policy_version FROM turns
+				WHERE run_id = $1 AND trajectory_id = $2 ORDER BY turn_index LIMIT 1), ''),
+			last_policy_version = COALESCE((SELECT policy_version FROM turns
+				WHERE run_id = $1 AND trajectory_id = $2 ORDER BY turn_index DESC LIMIT 1), ''),
+			mixed_policy_versions = (SELECT count(DISTINCT policy_version) > 1 FROM turns
+				WHERE run_id = $1 AND trajectory_id = $2),
+			revision = revision + 1,
+			update_time = now()
+		WHERE run_id = $1 AND trajectory_id = $2`, runID, trajectoryID)
 	return err
 }
 
@@ -302,6 +350,20 @@ func loadCheckpoints(ctx context.Context, q querier, runID string, sums []*pb.Tr
 	return rows.Err()
 }
 
+// readSummary reads one trajectory's summary with its checkpoints.
+func readSummary(ctx context.Context, q querier, runID, trajectoryID string, withExtra bool) (*record, error) {
+	rec, err := scanRecord(q.QueryRow(ctx,
+		`SELECT `+summaryColumns(withExtra)+` FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
+		runID, trajectoryID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, notFound(runID, trajectoryID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rec, loadCheckpoints(ctx, q, runID, []*pb.TrajectorySummary{rec.summary})
+}
+
 // RegisterTrajectory implements pb.TrajectoryStoreServer.
 func (s *Server) RegisterTrajectory(ctx context.Context, req *pb.RegisterTrajectoryRequest) (*pb.RegisterTrajectoryResponse, error) {
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
@@ -313,10 +375,8 @@ func (s *Server) RegisterTrajectory(ctx context.Context, req *pb.RegisterTraject
 			return err
 		}
 		var err error
-		if rec, err = lockRecord(ctx, tx, req.GetRunId(), req.GetTrajectoryId()); err != nil {
-			return err
-		}
-		return loadCheckpoints(ctx, tx, req.GetRunId(), []*pb.TrajectorySummary{rec.summary})
+		rec, err = readSummary(ctx, tx, req.GetRunId(), req.GetTrajectoryId(), false)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -329,38 +389,36 @@ func (s *Server) OpenTrajectory(ctx context.Context, req *pb.OpenTrajectoryReque
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
 		return nil, err
 	}
-	var (
-		rec   *record
-		token int64
-	)
+	resp := &pb.OpenTrajectoryResponse{}
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		if err := upsertDescription(ctx, tx, req.GetRunId(), req.GetTrajectoryId(), req.GetSampleKey(), req.GetTaskId(), req.GetGroupId(), req.GetLabels()); err != nil {
 			return err
 		}
-		var err error
-		if rec, err = lockRecord(ctx, tx, req.GetRunId(), req.GetTrajectoryId()); err != nil {
+		rec, err := lockRecord(ctx, tx, req.GetRunId(), req.GetTrajectoryId())
+		if err != nil {
 			return err
 		}
 		if !isTerminal(rec.summary.Status) {
 			// Hand out the next token. Every earlier token stops working.
-			token = rec.writeToken + 1
+			token := rec.writeToken + 1
 			if _, err := tx.Exec(ctx, `
 				UPDATE trajectories SET write_token = $3, status = $4, update_time = now()
 				WHERE run_id = $1 AND trajectory_id = $2`,
 				req.GetRunId(), req.GetTrajectoryId(), token, int16(pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING)); err != nil {
 				return err
 			}
-			rec.summary.Status = pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING
-			if token > 1 {
-				rec.summary.Takeovers = int32(token - 1)
-			}
+			resp.WriteToken = &token
 		}
-		return loadCheckpoints(ctx, tx, req.GetRunId(), []*pb.TrajectorySummary{rec.summary})
+		if rec, err = readSummary(ctx, tx, req.GetRunId(), req.GetTrajectoryId(), false); err != nil {
+			return err
+		}
+		resp.Summary = rec.summary
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &pb.OpenTrajectoryResponse{WriteToken: token, Summary: rec.summary}, nil
+	return resp, nil
 }
 
 // AppendTurn implements pb.TrajectoryStoreServer.
@@ -368,12 +426,12 @@ func (s *Server) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
 		return nil, err
 	}
+	if req.GetWriteToken() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "write_token is required: call OpenTrajectory first")
+	}
 	turn := req.GetTurn()
 	if turn == nil {
 		return nil, status.Error(codes.InvalidArgument, "turn is required")
-	}
-	if turn.GetIndex() < 0 {
-		return nil, status.Error(codes.InvalidArgument, "turn.index must not be negative")
 	}
 	var numTurns int32
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
@@ -381,15 +439,16 @@ func (s *Server) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb
 		if err != nil {
 			return err
 		}
-		if isTerminal(rec.summary.Status) {
-			return status.Errorf(codes.FailedPrecondition, "trajectory %q is finished", req.GetTrajectoryId())
-		}
-		if err := checkToken(rec, req.GetWriteToken()); err != nil {
+		if err := checkWritable(rec, req.GetWriteToken()); err != nil {
 			return err
 		}
-		if turn.GetIndex() > rec.summary.NumTurns {
-			return status.Errorf(codes.OutOfRange, "turn index %d would leave a gap: trajectory %q has %d turns",
-				turn.GetIndex(), req.GetTrajectoryId(), rec.summary.NumTurns)
+		numTurns = rec.summary.NumTurns
+		appending := turn.GetIndex() == numTurns
+		replacingLast := numTurns > 0 && turn.GetIndex() == numTurns-1
+		if !appending && !replacingLast {
+			return status.Errorf(codes.OutOfRange,
+				"turn index %d is neither the next turn (%d) nor the last one: trajectory %q has %d turns",
+				turn.GetIndex(), numTurns, req.GetTrajectoryId(), numTurns)
 		}
 		stored := proto.Clone(turn).(*pb.Turn)
 		stored.CreateTime = timestamppb.Now()
@@ -405,18 +464,22 @@ func (s *Server) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb
 			req.GetRunId(), req.GetTrajectoryId(), turn.GetIndex(), turn.GetPolicyVersion(), payload); err != nil {
 			return err
 		}
-		numTurns = rec.summary.NumTurns
-		lastVersion := rec.summary.LastPolicyVersion
-		if turn.GetIndex() == numTurns {
-			numTurns++
+		if replacingLast {
+			return refreshTurnFacts(ctx, tx, req.GetRunId(), req.GetTrajectoryId())
 		}
-		if turn.GetIndex() == numTurns-1 {
-			lastVersion = turn.GetPolicyVersion()
+		numTurns++
+		first := rec.summary.FirstPolicyVersion
+		mixed := rec.summary.MixedPolicyVersions
+		if turn.GetIndex() == 0 {
+			first = turn.GetPolicyVersion()
+		} else if turn.GetPolicyVersion() != rec.summary.LastPolicyVersion {
+			mixed = true
 		}
 		_, err = tx.Exec(ctx, `
-			UPDATE trajectories SET num_turns = $3, last_policy_version = $4, update_time = now()
+			UPDATE trajectories SET num_turns = $3, first_policy_version = $4, last_policy_version = $5,
+				mixed_policy_versions = $6, update_time = now()
 			WHERE run_id = $1 AND trajectory_id = $2`,
-			req.GetRunId(), req.GetTrajectoryId(), numTurns, lastVersion)
+			req.GetRunId(), req.GetTrajectoryId(), numTurns, first, turn.GetPolicyVersion(), mixed)
 		return err
 	})
 	if err != nil {
@@ -430,6 +493,9 @@ func (s *Server) TruncateTrajectory(ctx context.Context, req *pb.TruncateTraject
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
 		return nil, err
 	}
+	if req.GetWriteToken() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "write_token is required: call OpenTrajectory first")
+	}
 	keep := req.GetNumTurnsToKeep()
 	if keep < 0 {
 		return nil, status.Error(codes.InvalidArgument, "num_turns_to_keep must not be negative")
@@ -440,10 +506,7 @@ func (s *Server) TruncateTrajectory(ctx context.Context, req *pb.TruncateTraject
 		if err != nil {
 			return err
 		}
-		if isTerminal(rec.summary.Status) {
-			return status.Errorf(codes.FailedPrecondition, "trajectory %q is finished", req.GetTrajectoryId())
-		}
-		if err := checkToken(rec, req.GetWriteToken()); err != nil {
+		if err := checkWritable(rec, req.GetWriteToken()); err != nil {
 			return err
 		}
 		numTurns = rec.summary.NumTurns
@@ -460,13 +523,7 @@ func (s *Server) TruncateTrajectory(ctx context.Context, req *pb.TruncateTraject
 			req.GetRunId(), req.GetTrajectoryId(), keep); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `
-			UPDATE trajectories SET num_turns = $3, update_time = now(),
-				last_policy_version = COALESCE((SELECT policy_version FROM turns
-					WHERE run_id = $1 AND trajectory_id = $2 AND turn_index = $3 - 1), '')
-			WHERE run_id = $1 AND trajectory_id = $2`,
-			req.GetRunId(), req.GetTrajectoryId(), keep)
-		return err
+		return refreshTurnFacts(ctx, tx, req.GetRunId(), req.GetTrajectoryId())
 	})
 	if err != nil {
 		return nil, err
@@ -477,6 +534,9 @@ func (s *Server) TruncateTrajectory(ctx context.Context, req *pb.TruncateTraject
 // RecordCheckpoint implements pb.TrajectoryStoreServer.
 func (s *Server) RecordCheckpoint(ctx context.Context, req *pb.RecordCheckpointRequest) (*pb.RecordCheckpointResponse, error) {
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
+		return nil, err
+	}
+	if err := checkOptionalToken(req.WriteToken); err != nil {
 		return nil, err
 	}
 	if req.GetReference() == "" {
@@ -493,7 +553,7 @@ func (s *Server) RecordCheckpoint(ctx context.Context, req *pb.RecordCheckpointR
 		if isTerminal(rec.summary.Status) {
 			return status.Errorf(codes.FailedPrecondition, "trajectory %q is finished", req.GetTrajectoryId())
 		}
-		if req.GetWriteToken() != 0 {
+		if req.WriteToken != nil {
 			if err := checkToken(rec, req.GetWriteToken()); err != nil {
 				return err
 			}
@@ -520,47 +580,53 @@ func (s *Server) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryR
 	if err := checkIDs(req.GetRunId(), req.GetTrajectoryId()); err != nil {
 		return nil, err
 	}
+	if err := checkOptionalToken(req.WriteToken); err != nil {
+		return nil, err
+	}
 	if !isTerminal(req.GetStatus()) {
 		return nil, status.Error(codes.InvalidArgument, "status must be COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED")
 	}
-	var rec *record
-	err := s.inTx(ctx, func(tx pgx.Tx) error {
-		var err error
-		if rec, err = lockRecord(ctx, tx, req.GetRunId(), req.GetTrajectoryId()); err != nil {
+	extraBytes, err := encodeExtra(req.GetExtra())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "extra: %v", err)
+	}
+	resp := &pb.FinishTrajectoryResponse{}
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		rec, err := lockRecord(ctx, tx, req.GetRunId(), req.GetTrajectoryId())
+		if err != nil {
 			return err
 		}
-		if req.GetWriteToken() != 0 {
-			if err := checkToken(rec, req.GetWriteToken()); err != nil {
+		switch {
+		case rec.summary.Status == req.GetStatus():
+			// The first finish wins. A repeat changes nothing.
+			resp.AlreadyFinished = true
+		case isTerminal(rec.summary.Status):
+			return status.Errorf(codes.FailedPrecondition, "trajectory %q is already finished as %s",
+				req.GetTrajectoryId(), rec.summary.Status)
+		default:
+			if req.WriteToken != nil {
+				if err := checkToken(rec, req.GetWriteToken()); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE trajectories SET status = $3, score = $4, outcome = $5, extra = $6,
+					update_time = now(), finish_time = now()
+				WHERE run_id = $1 AND trajectory_id = $2`,
+				req.GetRunId(), req.GetTrajectoryId(), int16(req.GetStatus()), req.Score, req.GetOutcome(), extraBytes); err != nil {
 				return err
 			}
 		}
-		extra := rec.summary.Extra
-		if len(req.GetExtra()) > 0 {
-			if extra == nil {
-				extra = map[string][]byte{}
-			}
-			for k, v := range req.GetExtra() {
-				extra[k] = v
-			}
-		}
-		extraBytes, err := encodeExtra(extra)
-		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "extra: %v", err)
-		}
-		if rec, err = scanRecord(tx.QueryRow(ctx, `
-			UPDATE trajectories SET status = $3, score = $4, outcome = $5, extra = $6,
-				update_time = now(), finish_time = COALESCE(finish_time, now())
-			WHERE run_id = $1 AND trajectory_id = $2
-			RETURNING `+summaryColumns,
-			req.GetRunId(), req.GetTrajectoryId(), int16(req.GetStatus()), req.Score, req.GetOutcome(), extraBytes), true); err != nil {
+		if rec, err = readSummary(ctx, tx, req.GetRunId(), req.GetTrajectoryId(), false); err != nil {
 			return err
 		}
-		return loadCheckpoints(ctx, tx, req.GetRunId(), []*pb.TrajectorySummary{rec.summary})
+		resp.Summary = rec.summary
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &pb.FinishTrajectoryResponse{Summary: rec.summary}, nil
+	return resp, nil
 }
 
 // GetTrajectory implements pb.TrajectoryStoreServer.
@@ -569,16 +635,8 @@ func (s *Server) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.Trajector
 		return err
 	}
 	ctx := stream.Context()
-	rec, err := scanRecord(s.pool.QueryRow(ctx,
-		`SELECT `+summaryColumns+` FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
-		req.GetRunId(), req.GetTrajectoryId()), true)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return status.Errorf(codes.NotFound, "trajectory %q not found in run %q", req.GetTrajectoryId(), req.GetRunId())
-	}
+	rec, err := readSummary(ctx, s.pool, req.GetRunId(), req.GetTrajectoryId(), req.GetIncludeExtra())
 	if err != nil {
-		return toStatus(err)
-	}
-	if err := loadCheckpoints(ctx, s.pool, req.GetRunId(), []*pb.TrajectorySummary{rec.summary}); err != nil {
 		return toStatus(err)
 	}
 	if err := stream.Send(&pb.GetTrajectoryResponse{Item: &pb.GetTrajectoryResponse_Summary{Summary: rec.summary}}); err != nil {
@@ -591,9 +649,12 @@ func (s *Server) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.Trajector
 	// sent, so a slow reader never holds a database connection.
 	next := req.GetFromTurn()
 	for {
-		turns, err := s.readTurns(ctx, req.GetRunId(), req.GetTrajectoryId(), next, turnBatchSize)
+		turns, err := s.readTurns(ctx, req.GetRunId(), req.GetTrajectoryId(), next)
 		if err != nil {
 			return err
+		}
+		if len(turns) == 0 {
+			break
 		}
 		for _, turn := range turns {
 			if err := stream.Send(&pb.GetTrajectoryResponse{Item: &pb.GetTrajectoryResponse_Turn{Turn: turn}}); err != nil {
@@ -601,17 +662,32 @@ func (s *Server) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.Trajector
 			}
 			next = turn.GetIndex() + 1
 		}
-		if len(turns) < turnBatchSize {
-			return nil
-		}
 	}
+	// The batches are separate reads. If turns were replaced or dropped in
+	// between, what was sent may be a mix of two histories.
+	var revision int64
+	err = s.pool.QueryRow(ctx, `SELECT revision FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
+		req.GetRunId(), req.GetTrajectoryId()).Scan(&revision)
+	if err != nil {
+		return toStatus(err)
+	}
+	if revision != rec.revision {
+		return status.Errorf(codes.Aborted, "trajectory %q changed while it was being read: read it again", req.GetTrajectoryId())
+	}
+	return nil
 }
 
-// readTurns returns up to limit turns starting at index from, in order.
-func (s *Server) readTurns(ctx context.Context, runID, trajectoryID string, from int32, limit int) ([]*pb.Turn, error) {
+// readTurns returns the next batch of turns starting at index from, in order.
+// A batch always holds at least one turn when any remain.
+func (s *Server) readTurns(ctx context.Context, runID, trajectoryID string, from int32) ([]*pb.Turn, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT payload FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index >= $3
-		ORDER BY turn_index LIMIT $4`, runID, trajectoryID, from, limit)
+		SELECT payload FROM (
+			SELECT turn_index, payload,
+				sum(octet_length(payload)) OVER (ORDER BY turn_index) - octet_length(payload) AS bytes_before
+			FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index >= $3
+			ORDER BY turn_index LIMIT $4
+		) batch WHERE bytes_before < $5 ORDER BY turn_index`,
+		runID, trajectoryID, from, turnBatchSize, int64(turnBatchBytes))
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -638,17 +714,25 @@ func (s *Server) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) 
 	}
 	ids := req.GetTrajectoryIds()
 	keys := req.GetSampleKeys()
+	if len(ids)+len(keys) > maxSummaryLookups {
+		return nil, status.Errorf(codes.InvalidArgument, "at most %d trajectory ids and sample keys per call", maxSummaryLookups)
+	}
 	if ids == nil {
 		ids = []string{}
 	}
 	if keys == nil {
 		keys = []string{}
 	}
+	statuses := make([]int16, 0, len(req.GetStatuses()))
+	for _, st := range req.GetStatuses() {
+		statuses = append(statuses, int16(st))
+	}
 	resp := &pb.GetSummariesResponse{}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+summaryColumns+` FROM trajectories
+		SELECT `+summaryColumns(req.GetIncludeExtra())+` FROM trajectories
 		WHERE run_id = $1 AND (trajectory_id = ANY($2::text[]) OR (sample_key <> '' AND sample_key = ANY($3::text[])))
-		ORDER BY create_time, trajectory_id`, req.GetRunId(), ids, keys)
+			AND (cardinality($4::smallint[]) = 0 OR status = ANY($4::smallint[]))
+		ORDER BY create_time, trajectory_id`, req.GetRunId(), ids, keys, statuses)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -656,7 +740,7 @@ func (s *Server) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) 
 	foundIDs := map[string]bool{}
 	foundKeys := map[string]bool{}
 	for rows.Next() {
-		rec, err := scanRecord(rows, !req.GetOmitExtra())
+		rec, err := scanRecord(rows)
 		if err != nil {
 			return nil, toStatus(err)
 		}
@@ -670,6 +754,7 @@ func (s *Server) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) 
 	if err := loadCheckpoints(ctx, s.pool, req.GetRunId(), resp.Summaries); err != nil {
 		return nil, toStatus(err)
 	}
+	// Each id or key that matched nothing is reported once.
 	for _, id := range ids {
 		if !foundIDs[id] {
 			foundIDs[id] = true
@@ -729,7 +814,7 @@ func (s *Server) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesR
 		add("trajectory_id > $%d", req.GetPageToken())
 	}
 	args = append(args, pageSize+1)
-	query := `SELECT ` + summaryColumns + ` FROM trajectories WHERE ` + strings.Join(where, " AND ") +
+	query := `SELECT ` + summaryColumns(false) + ` FROM trajectories WHERE ` + strings.Join(where, " AND ") +
 		fmt.Sprintf(" ORDER BY trajectory_id LIMIT $%d", len(args))
 
 	rows, err := s.pool.Query(ctx, query, args...)
@@ -739,7 +824,7 @@ func (s *Server) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesR
 	defer rows.Close()
 	resp := &pb.ListTrajectoriesResponse{}
 	for rows.Next() {
-		rec, err := scanRecord(rows, false)
+		rec, err := scanRecord(rows)
 		if err != nil {
 			return nil, toStatus(err)
 		}

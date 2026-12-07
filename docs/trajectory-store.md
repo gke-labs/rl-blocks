@@ -13,7 +13,7 @@ It is one gRPC service in front of PostgreSQL. It holds no state of its own.
 | turn | One model call inside a trajectory: the messages the agent added since the previous call, the model's reply, and optionally the reply's tokens. It is not a training step |
 | group | The sibling trajectories sampled from one task, which group-relative algorithms such as GRPO compare |
 | sample key | A stable name for one sample that the caller can compute again after a restart, for example `r7_g12_s3` for training step 7, prompt 12, sample 3 |
-| write token | A number the store hands to a trajectory's writer. Turn writes must present it. Opening the trajectory again issues a new one and cancels the old one |
+| write token | A number the store hands to a trajectory's writer when it opens the trajectory. Turn writes must present it. Opening the trajectory again issues a new one and cancels the old one |
 
 ## Who calls it
 
@@ -35,20 +35,33 @@ The full definition with field comments is [`trajectory_store.proto`](../proto/r
 | `AppendTurn` | Saves one turn. The turn is durable when the call returns |
 | `TruncateTrajectory` | Drops the turns after a given point |
 | `RecordCheckpoint` | Notes that a sandbox snapshot matches the state after a given number of turns. The store keeps the reference only |
-| `FinishTrajectory` | Closes the trajectory with a final status and score |
+| `FinishTrajectory` | Closes the trajectory with a final status, a score and optional opaque data |
 | `GetTrajectory` | Streams one trajectory: its summary, then its turns in order |
-| `GetSummaries` | Returns the summaries of specific trajectories, looked up by id or by sample key |
+| `GetSummaries` | Returns the summaries of specific trajectories, looked up by id or by sample key, oldest first, optionally filtered by status |
 | `ListTrajectories` | Returns summaries of a run's trajectories, filtered by task, group, status or labels, in pages |
 
 ### Rules
 
-- **A replaced writer cannot write.** Each `OpenTrajectory` issues a new write token. `AppendTurn` and `TruncateTrajectory` with an older token fail with `FAILED_PRECONDITION`, and without a token they fail with `INVALID_ARGUMENT`. The token is kept in the database, so the rule holds across a store restart.
-- **Turns are contiguous.** A turn's index must be at most the number of turns stored. A larger index fails with `OUT_OF_RANGE`.
-- **Repeating a write is safe.** Appending an index that is already stored replaces that turn. Repeating the same `RegisterTrajectory` or `FinishTrajectory` call gives the same result.
-- **A finished trajectory accepts no turns and no checkpoints.** `AppendTurn`, `TruncateTrajectory` and `RecordCheckpoint` fail with `FAILED_PRECONDITION`. `OpenTrajectory` returns write token 0, and neither it nor `RegisterTrajectory` changes the record. Only `FinishTrajectory` can change it: a second call replaces the status, score and outcome.
+- **A replaced writer cannot write.** Each `OpenTrajectory` issues a new write token and cancels the one before it. `AppendTurn` and `TruncateTrajectory` with an older token fail with `ABORTED`. The token is kept in the database, so the rule holds across a store restart.
+- **Turns are appended in order.** A turn's index must be the number of turns stored. The one exception is the last turn, which may be sent again and is then replaced, so a retry after a timeout is safe. Any other index fails with `OUT_OF_RANGE`. To change earlier turns, truncate first.
+- **The first finish wins.** `FinishTrajectory` with the same status again changes nothing and reports `already_finished`. A different status fails with `FAILED_PRECONDITION`.
+- **A finished trajectory does not change.** `AppendTurn`, `TruncateTrajectory` and `RecordCheckpoint` fail with `FAILED_PRECONDITION`. `OpenTrajectory` returns no write token, and neither it nor `RegisterTrajectory` changes the record.
+- **Finish after the last turn.** The episode owner finishes a trajectory only after its writer has stored the last turn. A turn that arrives later is rejected.
 - **Truncating also drops checkpoints** taken after more turns than are kept, since they no longer match the record.
-- **Reading is not a snapshot.** A trajectory that is written while `GetTrajectory` streams it can return turns newer than its summary.
+- **A read that overlaps a change is refused.** If turns are replaced or dropped while `GetTrajectory` streams, it ends with `ABORTED` and the caller reads again.
 - **The store does not interpret content.** Messages, tokens and the `extra` fields are saved and returned unchanged.
+
+### Error codes
+
+| Code | Meaning | What the caller does |
+|---|---|---|
+| `INVALID_ARGUMENT` | The request can never succeed: a required field is missing, or the data cannot be stored, such as a NUL character in a string | Fix the request |
+| `NOT_FOUND` | The trajectory does not exist | |
+| `ABORTED` | The write token is stale, or a read overlapped a change | A replaced writer stops writing. A reader reads again |
+| `FAILED_PRECONDITION` | The trajectory is finished | Stop writing |
+| `OUT_OF_RANGE` | A turn index or checkpoint is not where the record is | Read the summary and continue from its turn count |
+| `UNAVAILABLE` | The database could not be reached | Retry |
+| `INTERNAL`, `DATA_LOSS` | A database error, or stored data that cannot be decoded | Report it |
 
 ### What a turn holds
 
@@ -76,7 +89,7 @@ The full definition with field comments is [`trajectory_store.proto`](../proto/r
 
 Training step 7 with 4 prompts and 8 samples each, so 32 episodes in 4 groups.
 
-1. **Check.** The rollout manager computes its 32 sample keys, `r7_g12_s0` through `r7_g15_s7`, and calls `GetSummaries`. On a first attempt all 32 come back missing.
+1. **Check.** The rollout manager computes its 32 sample keys, `r7_g12_s0` through `r7_g15_s7`, and calls `GetSummaries` for finished trajectories. On a first attempt all 32 come back missing.
 2. **Register.** As each episode is dispatched, the rollout manager calls `RegisterTrajectory` with the trajectory id, sample key, task and group.
 3. **Open.** The session server calls `OpenTrajectory` for the episode and receives a write token.
 4. **Turns.** After each model call the session server calls `AppendTurn`.
@@ -88,7 +101,7 @@ When something fails:
 |---|---|
 | The session server restarts | The new process calls `OpenTrajectory`, sees the turns stored, and calls `GetTrajectory` to rebuild the session. If the old process is still alive, its writes are rejected |
 | An agent restored from a sandbox snapshot repeats or changes its recent turns | The session server answers repeated turns from `GetTrajectory`, and calls `TruncateTrajectory` at the first turn that differs |
-| The training job restarts | The rollout manager computes the same sample keys and calls `GetSummaries`. Episodes that are `COMPLETED` under the current policy version are reused and not generated again |
+| The training job restarts | The rollout manager computes the same sample keys and calls `GetSummaries` with a status filter. Episodes that finished entirely under the current policy version are reused and not generated again. The summary's first and last policy version and its mixed-versions flag tell which those are |
 | An episode cannot be recovered | The rollout manager calls `FinishTrajectory` with `INFRA_FAILED`, and keeps it out of training |
 
 ## Install on Kubernetes
@@ -145,9 +158,7 @@ kubectl -n rl-blocks run check-verify --rm -i --restart=Never --image=REGISTRY/t
 | `--max-message-mb` | | `64` | Largest gRPC message, in MiB |
 | `--startup-timeout` | | `2m` | How long to keep retrying the database at startup |
 
-Errors: `INVALID_ARGUMENT` means the request can never succeed, including data PostgreSQL cannot store such as a NUL character in a string. `UNAVAILABLE` means the database could not be reached and the call can be retried.
-
-Message size: turns and `extra` payloads can be large. The server accepts messages up to `--max-message-mb`. gRPC clients default to 4 MiB on receive, so raise the client limit to read large turns. The Python client in this repository does this. `GetSummaries` returns `extra` unless `omit_extra` is set, so set it when looking up many trajectories that carry large payloads.
+Message size: turns and `extra` payloads can be large. The server accepts messages up to `--max-message-mb`. gRPC clients default to 4 MiB on receive, so raise the client limit to read large turns. The Python client in this repository does this. Reads return `extra` only when asked with `include_extra`, and `GetSummaries` takes at most 1000 ids and keys per call.
 
 The store serves the standard gRPC health service. The default service reports whether the database is reachable. The service named `liveness` reports that the process is running.
 
@@ -162,7 +173,7 @@ Three PostgreSQL tables, created when the store starts.
 
 | Table | One row per | Holds |
 |---|---|---|
-| `trajectories` | trajectory | Descriptive fields, status, score, turn count, the current write token |
+| `trajectories` | trajectory | Descriptive fields, status, score, turn count, policy versions, the current write token |
 | `turns` | turn | The serialized turn |
 | `checkpoints` | snapshot reference | The reference and the turn count it matches |
 
