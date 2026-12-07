@@ -64,7 +64,12 @@ func main() {
 	)
 	deadline := time.Now().Add(*startupWait)
 	for {
-		if store, err = trajectorystore.New(ctx, *postgresURL, *schema); err == nil {
+		// Each attempt is bounded, so one connection or lock that hangs does
+		// not use up the whole startup timeout.
+		attemptCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		store, err = trajectorystore.New(attemptCtx, *postgresURL, *schema)
+		cancel()
+		if err == nil {
 			break
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {
@@ -117,6 +122,9 @@ func main() {
 		<-ctx.Done()
 		log.Print("shutting down")
 		healthSrv.Shutdown()
+		// Give open calls a moment to finish, then close what is left.
+		timer := time.AfterFunc(20*time.Second, srv.Stop)
+		defer timer.Stop()
 		srv.GracefulStop()
 	}()
 

@@ -128,6 +128,7 @@ class TrajectoryStoreServicer(object):
         """RegisterTrajectory sets the descriptive fields of a trajectory and
         creates the record when it does not exist yet. It needs no write token.
         Fields left empty keep their stored value. Repeating the call is safe.
+        A finished trajectory is left unchanged.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -139,6 +140,7 @@ class TrajectoryStoreServicer(object):
         token handed out earlier for this trajectory stops working, so a writer
         that was replaced cannot add turns. A restarted writer calls this again
         and reads num_turns to learn whether there is anything to rebuild.
+        A finished trajectory is left unchanged and no token is returned.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -146,18 +148,26 @@ class TrajectoryStoreServicer(object):
 
     def AppendTurn(self, request, context):
         """AppendTurn saves one turn. The turn is durable when the call returns.
-        A turn whose index is already stored replaces the stored turn. An index
-        that would leave a gap is rejected with OUT_OF_RANGE. A stale write token
-        or a finished trajectory is rejected with FAILED_PRECONDITION.
+        The turn's index must be the number of turns stored, which appends it,
+        or one less, which replaces the last turn so that a retry is safe.
+
+        Errors:
+        INVALID_ARGUMENT     no write token, or no turn.
+        NOT_FOUND            the trajectory does not exist.
+        ABORTED              the write token is stale: another writer has taken
+        the trajectory over. Stop writing to it.
+        FAILED_PRECONDITION  the trajectory is finished.
+        OUT_OF_RANGE         the index is neither the next turn nor the last.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def TruncateTrajectory(self, request, context):
-        """TruncateTrajectory drops every turn at or after num_turns_to_keep. Used
-        when an agent restored from a snapshot takes a different path from the
-        one recorded.
+        """TruncateTrajectory drops every turn at or after num_turns_to_keep, and
+        every checkpoint taken after more than num_turns_to_keep turns. Used when
+        an agent restored from a snapshot takes a different path from the one
+        recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -166,6 +176,15 @@ class TrajectoryStoreServicer(object):
     def RecordCheckpoint(self, request, context):
         """RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
         state after a given number of turns. The store keeps the reference only.
+
+        Recording again for the same num_turns replaces the reference.
+
+        Errors:
+        INVALID_ARGUMENT     no reference, or a write token that is not one.
+        NOT_FOUND            the trajectory does not exist.
+        ABORTED              a write token was given and it is stale.
+        FAILED_PRECONDITION  the trajectory is finished.
+        OUT_OF_RANGE         num_turns is above the number of turns stored.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -173,8 +192,16 @@ class TrajectoryStoreServicer(object):
 
     def FinishTrajectory(self, request, context):
         """FinishTrajectory closes a trajectory with its final status and score.
-        Turns can no longer be appended. Repeating the call replaces the stored
-        result.
+        After it, the trajectory accepts no turns, checkpoints or changes.
+
+        The first finish wins. Finishing again with the same status changes
+        nothing and returns the stored result with already_finished set, without
+        checking the write token. Finishing again with a different status fails
+        with FAILED_PRECONDITION. A stale write token on the first finish fails
+        with ABORTED.
+
+        The caller must finish a trajectory only after its writer has stored the
+        last turn. A turn that arrives after the finish is rejected.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -182,7 +209,9 @@ class TrajectoryStoreServicer(object):
 
     def GetTrajectory(self, request, context):
         """GetTrajectory streams one trajectory: first its summary, then its turns
-        in order.
+        in order. If turns are replaced or dropped while the stream is open, it
+        ends with ABORTED and the caller reads again. Turns appended meanwhile
+        may or may not be included.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -190,8 +219,9 @@ class TrajectoryStoreServicer(object):
 
     def GetSummaries(self, request, context):
         """GetSummaries returns the summaries of specific trajectories, looked up by
-        trajectory id or by sample key. Used after a restart to learn which
-        episodes already finished.
+        trajectory id or by sample key, oldest first. Used after a restart to
+        learn which episodes already finished. At most 1000 ids and keys in
+        total per call.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

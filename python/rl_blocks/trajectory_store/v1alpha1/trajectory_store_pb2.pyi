@@ -115,7 +115,7 @@ class Checkpoint(_message.Message):
     def __init__(self, num_turns: _Optional[int] = ..., reference: _Optional[str] = ..., create_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class TrajectorySummary(_message.Message):
-    __slots__ = ("run_id", "trajectory_id", "sample_key", "task_id", "group_id", "labels", "status", "score", "outcome", "num_turns", "last_policy_version", "takeovers", "checkpoints", "extra", "create_time", "update_time", "finish_time")
+    __slots__ = ("run_id", "trajectory_id", "sample_key", "task_id", "group_id", "labels", "status", "score", "outcome", "num_turns", "first_policy_version", "last_policy_version", "mixed_policy_versions", "takeovers", "checkpoints", "extra", "create_time", "update_time", "finish_time")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -140,7 +140,9 @@ class TrajectorySummary(_message.Message):
     SCORE_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
     NUM_TURNS_FIELD_NUMBER: _ClassVar[int]
+    FIRST_POLICY_VERSION_FIELD_NUMBER: _ClassVar[int]
     LAST_POLICY_VERSION_FIELD_NUMBER: _ClassVar[int]
+    MIXED_POLICY_VERSIONS_FIELD_NUMBER: _ClassVar[int]
     TAKEOVERS_FIELD_NUMBER: _ClassVar[int]
     CHECKPOINTS_FIELD_NUMBER: _ClassVar[int]
     EXTRA_FIELD_NUMBER: _ClassVar[int]
@@ -157,14 +159,16 @@ class TrajectorySummary(_message.Message):
     score: float
     outcome: str
     num_turns: int
+    first_policy_version: str
     last_policy_version: str
+    mixed_policy_versions: bool
     takeovers: int
     checkpoints: _containers.RepeatedCompositeFieldContainer[Checkpoint]
     extra: _containers.ScalarMap[str, bytes]
     create_time: _timestamp_pb2.Timestamp
     update_time: _timestamp_pb2.Timestamp
     finish_time: _timestamp_pb2.Timestamp
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., sample_key: _Optional[str] = ..., task_id: _Optional[str] = ..., group_id: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., status: _Optional[_Union[TrajectoryStatus, str]] = ..., score: _Optional[float] = ..., outcome: _Optional[str] = ..., num_turns: _Optional[int] = ..., last_policy_version: _Optional[str] = ..., takeovers: _Optional[int] = ..., checkpoints: _Optional[_Iterable[_Union[Checkpoint, _Mapping]]] = ..., extra: _Optional[_Mapping[str, bytes]] = ..., create_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., update_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finish_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., sample_key: _Optional[str] = ..., task_id: _Optional[str] = ..., group_id: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., status: _Optional[_Union[TrajectoryStatus, str]] = ..., score: _Optional[float] = ..., outcome: _Optional[str] = ..., num_turns: _Optional[int] = ..., first_policy_version: _Optional[str] = ..., last_policy_version: _Optional[str] = ..., mixed_policy_versions: bool = ..., takeovers: _Optional[int] = ..., checkpoints: _Optional[_Iterable[_Union[Checkpoint, _Mapping]]] = ..., extra: _Optional[_Mapping[str, bytes]] = ..., create_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., update_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finish_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class RegisterTrajectoryRequest(_message.Message):
     __slots__ = ("run_id", "trajectory_id", "sample_key", "task_id", "group_id", "labels")
@@ -306,22 +310,26 @@ class FinishTrajectoryRequest(_message.Message):
     def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[int] = ..., status: _Optional[_Union[TrajectoryStatus, str]] = ..., score: _Optional[float] = ..., outcome: _Optional[str] = ..., extra: _Optional[_Mapping[str, bytes]] = ...) -> None: ...
 
 class FinishTrajectoryResponse(_message.Message):
-    __slots__ = ("summary",)
+    __slots__ = ("summary", "already_finished")
     SUMMARY_FIELD_NUMBER: _ClassVar[int]
+    ALREADY_FINISHED_FIELD_NUMBER: _ClassVar[int]
     summary: TrajectorySummary
-    def __init__(self, summary: _Optional[_Union[TrajectorySummary, _Mapping]] = ...) -> None: ...
+    already_finished: bool
+    def __init__(self, summary: _Optional[_Union[TrajectorySummary, _Mapping]] = ..., already_finished: bool = ...) -> None: ...
 
 class GetTrajectoryRequest(_message.Message):
-    __slots__ = ("run_id", "trajectory_id", "from_turn", "summary_only")
+    __slots__ = ("run_id", "trajectory_id", "from_turn", "summary_only", "include_extra")
     RUN_ID_FIELD_NUMBER: _ClassVar[int]
     TRAJECTORY_ID_FIELD_NUMBER: _ClassVar[int]
     FROM_TURN_FIELD_NUMBER: _ClassVar[int]
     SUMMARY_ONLY_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_EXTRA_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_id: str
     from_turn: int
     summary_only: bool
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., from_turn: _Optional[int] = ..., summary_only: bool = ...) -> None: ...
+    include_extra: bool
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., from_turn: _Optional[int] = ..., summary_only: bool = ..., include_extra: bool = ...) -> None: ...
 
 class GetTrajectoryResponse(_message.Message):
     __slots__ = ("summary", "turn")
@@ -332,16 +340,18 @@ class GetTrajectoryResponse(_message.Message):
     def __init__(self, summary: _Optional[_Union[TrajectorySummary, _Mapping]] = ..., turn: _Optional[_Union[Turn, _Mapping]] = ...) -> None: ...
 
 class GetSummariesRequest(_message.Message):
-    __slots__ = ("run_id", "trajectory_ids", "sample_keys", "omit_extra")
+    __slots__ = ("run_id", "trajectory_ids", "sample_keys", "statuses", "include_extra")
     RUN_ID_FIELD_NUMBER: _ClassVar[int]
     TRAJECTORY_IDS_FIELD_NUMBER: _ClassVar[int]
     SAMPLE_KEYS_FIELD_NUMBER: _ClassVar[int]
-    OMIT_EXTRA_FIELD_NUMBER: _ClassVar[int]
+    STATUSES_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_EXTRA_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_ids: _containers.RepeatedScalarFieldContainer[str]
     sample_keys: _containers.RepeatedScalarFieldContainer[str]
-    omit_extra: bool
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_ids: _Optional[_Iterable[str]] = ..., sample_keys: _Optional[_Iterable[str]] = ..., omit_extra: bool = ...) -> None: ...
+    statuses: _containers.RepeatedScalarFieldContainer[TrajectoryStatus]
+    include_extra: bool
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_ids: _Optional[_Iterable[str]] = ..., sample_keys: _Optional[_Iterable[str]] = ..., statuses: _Optional[_Iterable[_Union[TrajectoryStatus, str]]] = ..., include_extra: bool = ...) -> None: ...
 
 class GetSummariesResponse(_message.Message):
     __slots__ = ("summaries", "missing_trajectory_ids", "missing_sample_keys")

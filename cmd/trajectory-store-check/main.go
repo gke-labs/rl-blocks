@@ -101,23 +101,23 @@ func write(ctx context.Context, c pb.TrajectoryStoreClient) {
 		// A first writer opens the trajectory and is then replaced.
 		first, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: *runID, TrajectoryId: id})
 		must(err, "OpenTrajectory")
-		_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: first.WriteToken, Turn: makeTurn(i, 0)})
+		_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: first.GetWriteToken(), Turn: makeTurn(i, 0)})
 		must(err, "AppendTurn by the first writer")
 		second, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: *runID, TrajectoryId: id})
 		must(err, "OpenTrajectory (take over)")
-		if second.Summary.NumTurns != 1 || second.WriteToken == first.WriteToken {
-			log.Fatalf("FAIL take over: num_turns=%d tokens %d/%d", second.Summary.NumTurns, first.WriteToken, second.WriteToken)
+		if second.Summary.NumTurns != 1 || second.GetWriteToken() <= first.GetWriteToken() {
+			log.Fatalf("FAIL take over: num_turns=%d tokens %d/%d", second.Summary.NumTurns, first.GetWriteToken(), second.GetWriteToken())
 		}
-		_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: first.WriteToken, Turn: makeTurn(i, 1)})
+		_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: first.GetWriteToken(), Turn: makeTurn(i, 1)})
 		if i == 0 {
-			expectCode(err, codes.FailedPrecondition, "append by the replaced writer")
-		} else if status.Code(err) != codes.FailedPrecondition {
+			expectCode(err, codes.Aborted, "append by the replaced writer")
+		} else if status.Code(err) != codes.Aborted {
 			log.Fatalf("FAIL append by the replaced writer: %v", err)
 		}
 
 		for t := 1; t < *turns; t++ {
 			start := time.Now()
-			_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: second.WriteToken, Turn: makeTurn(i, t)})
+			_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: second.GetWriteToken(), Turn: makeTurn(i, t)})
 			must(err, "AppendTurn")
 			latencies = append(latencies, time.Since(start))
 		}
@@ -129,15 +129,15 @@ func write(ctx context.Context, c pb.TrajectoryStoreClient) {
 	id := trajectoryID(0)
 	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: *runID, TrajectoryId: id})
 	must(err, "OpenTrajectory")
-	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.WriteToken, Turn: makeTurn(0, *turns+5)})
+	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.GetWriteToken(), Turn: makeTurn(0, *turns+5)})
 	expectCode(err, codes.OutOfRange, "append that would leave a gap")
-	tr, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.WriteToken, NumTurnsToKeep: int32(*turns - 2)})
+	tr, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.GetWriteToken(), NumTurnsToKeep: int32(*turns - 2)})
 	must(err, "TruncateTrajectory")
 	if int(tr.NumTurns) != *turns-2 {
 		log.Fatalf("FAIL truncate: num_turns=%d", tr.NumTurns)
 	}
 	for t := *turns - 2; t < *turns; t++ {
-		_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.WriteToken, Turn: makeTurn(0, t)})
+		_, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: open.GetWriteToken(), Turn: makeTurn(0, t)})
 		must(err, "AppendTurn after truncate")
 	}
 	log.Printf("ok   truncate and re-append")
@@ -214,12 +214,17 @@ func verify(ctx context.Context, c pb.TrajectoryStoreClient) {
 	last := trajectoryID(*trajectories - 1)
 	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: *runID, TrajectoryId: last})
 	must(err, "OpenTrajectory on a finished trajectory")
-	if open.WriteToken != 0 || string(open.Summary.Extra["sample"]) != "opaque finished sample" {
-		log.Fatalf("FAIL finished trajectory: token %d extra %q", open.WriteToken, open.Summary.Extra["sample"])
+	if open.WriteToken != nil {
+		log.Fatalf("FAIL finished trajectory handed out token %d", open.GetWriteToken())
+	}
+	sums, err = c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: *runID, TrajectoryIds: []string{last}, IncludeExtra: true})
+	must(err, "GetSummaries with extra")
+	if len(sums.Summaries) != 1 || string(sums.Summaries[0].Extra["sample"]) != "opaque finished sample" {
+		log.Fatalf("FAIL finished trajectory lost its payload: %v", sums.Summaries)
 	}
 	id := trajectoryID(1)
 	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: 1, Turn: makeTurn(1, *turns)})
-	expectCode(err, codes.FailedPrecondition, "append by a writer replaced before the restart")
+	expectCode(err, codes.Aborted, "append by a writer replaced before the restart")
 	_, err = c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: *runID, TrajectoryId: id, WriteToken: 2, Turn: makeTurn(1, *turns-1)})
 	must(err, "AppendTurn by the current writer")
 	log.Printf("ok   current writer accepted, finished trajectory is read-only")
