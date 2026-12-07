@@ -9,7 +9,9 @@ This guide is for building your own implementation of the Trajectory Store and p
 | Whole service | A server for the `TrajectoryStore` gRPC service | The proto file | Any |
 | Backend only | One Go interface, `server.Backend` | The server core, which implements every rule in the spec | Go |
 
-Choose the backend level when you only want different storage underneath. It is far less work, because the write token, turn order, finish and policy version rules are already written and tested in the server core. Choose the whole service when you need another language or a storage model that the backend interface does not fit.
+Choose the backend level when you only want different storage underneath and your storage can change several items of one trajectory atomically. It is far less work, because the write token, turn order, finish and policy version rules are already written and tested in the server core.
+
+Choose the whole service when you need another language, or when your storage cannot give that atomicity, as with an object store or a key-value store limited to single-item writes. The spec can still be met on such stores, but the design is yours.
 
 ## Level 1: the whole service
 
@@ -17,45 +19,98 @@ Choose the backend level when you only want different storage underneath. It is 
 2. Implement the nine calls so that every requirement in the spec holds.
 3. Run the conformance suite against your server until it passes. See below.
 
-The two implementations here are worked examples: [`server/`](server) holds the rules, and [`storage/memory/`](storage/memory) is the shortest complete backend to read.
+The code here is a worked example: [`server/`](server) holds the rules, and [`backends/memory/`](backends/memory) is the shortest complete backend to read.
 
 ## Level 2: a backend for the server core
 
 The server core in [`server/`](server) turns each call into a few operations on a `Backend`. A backend stores and returns data. It never interprets it and never applies a rule of the spec.
 
+The backend interface is a convenience of this repository, not part of the standard. It has no version of its own and may change. The proof that your implementation conforms is the conformance suite.
+
 ### What a backend stores
 
 | Data | Key | Notes |
 |---|---|---|
-| Record | run id, trajectory id | Indexed fields the backend filters on, plus one opaque blob that the core owns |
+| Record | run id, trajectory id | A few indexed fields the backend filters on, plus one opaque blob that the core owns |
 | Extra | run id, trajectory id | One opaque blob, possibly large. Returned only when asked for |
 | Turns | run id, trajectory id, turn index | One opaque blob per turn |
 | Checkpoints | run id, trajectory id, number of turns | A reference string and a time |
 
-The indexed fields of a record are: sample key, task id, group id, labels, status and creation time. Everything else about a trajectory is inside the opaque blob.
+The indexed fields are: sample key, task id, group id, labels, status and creation time. Everything else about a trajectory is inside the blob, including what the core needs to apply the rules: the current write token, the takeover count, the policy version of each stored turn, and a revision number that the core raises whenever turns are replaced or dropped.
 
 ### The interface
 
 ```go
+// Key identifies one trajectory.
+type Key struct {
+	RunID        string
+	TrajectoryID string
+}
+
+// Record is what a backend holds about a trajectory apart from its turns.
+type Record struct {
+	Key
+	// Indexed fields. The backend filters and orders on these.
+	SampleKey  string
+	TaskID     string
+	GroupID    string
+	Labels     map[string]string
+	Status     int32
+	CreateTime time.Time
+	// Blob is owned by the core. Store it and return it unchanged.
+	Blob []byte
+	// Extra is filled in only by reads that ask for it.
+	Extra []byte
+	// Checkpoints is filled in by every read, in order of NumTurns.
+	Checkpoints []Checkpoint
+}
+
+type Checkpoint struct {
+	NumTurns   int32
+	Reference  string
+	CreateTime time.Time
+}
+
+// Query selects records of one run for Find.
+type Query struct {
+	IDs        []string
+	SampleKeys []string
+	Statuses   []int32 // empty means any status
+	WithExtra  bool
+}
+
+// Filter selects records of one run for List. Every field that is set must match.
+type Filter struct {
+	TaskID   string
+	GroupID  string
+	Statuses []int32
+	Labels   map[string]string // every one of these must be on the record
+}
+
 // Backend stores trajectories for the server core.
 type Backend interface {
-	// Update gives fn exclusive access to one trajectory. What fn changes
-	// through tx becomes visible all together when fn returns nil, and not at
-	// all when fn returns an error. Two Updates on the same trajectory never
-	// run at the same time. When Update returns nil the changes are durable.
+	// Update applies fn to one trajectory. What fn changes through tx takes
+	// effect all together when Update returns nil, and is durable then.
+	// Updates of one trajectory are serializable: each sees the full effect
+	// of every Update that completed before it. A backend may run fn more
+	// than once, for example after a conflict, so fn has no effects outside tx.
+	// If fn returns an error, nothing is changed and Update returns it.
+	// If Update returns any other error, the changes may or may not have been applied.
 	Update(ctx context.Context, key Key, fn func(tx Tx) error) error
 
-	// Get returns one record with its checkpoints, or ErrNotFound.
+	// Get returns one record, or ErrNotFound.
 	Get(ctx context.Context, key Key, withExtra bool) (*Record, error)
 
 	// Find returns the records of a run whose trajectory id is in q.IDs or
-	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses
-	// when that is not empty. Oldest first, each record once.
+	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses.
+	// Each record once, ordered by CreateTime and then by trajectory id.
 	Find(ctx context.Context, runID string, q Query) ([]*Record, error)
 
-	// List returns up to limit records of a run that match f and whose
-	// trajectory id sorts after the given one, in trajectory id order.
-	List(ctx context.Context, runID string, f Filter, after string, limit int) ([]*Record, error)
+	// List returns up to limit records of a run that match f, and a cursor
+	// for the records after them, or an empty cursor at the end. The order
+	// and the content of the cursor are the backend's choice. A cursor it
+	// did not issue gives ErrBadCursor.
+	List(ctx context.Context, runID string, f Filter, cursor string, limit int) (records []*Record, next string, err error)
 
 	// Turns returns stored turns in index order, starting at index from. It
 	// returns at most maxTurns, stops after the turn that takes the total
@@ -67,10 +122,10 @@ type Backend interface {
 	Close()
 }
 
-// Tx is one trajectory, held exclusively during Update.
+// Tx is one trajectory during Update.
 type Tx interface {
-	// Record returns the stored record without its extra data, or nil when
-	// the trajectory does not exist.
+	// Record returns the stored record with its checkpoints and without its
+	// extra data, or nil when the trajectory does not exist.
 	Record() *Record
 	// Put creates the record or replaces its indexed fields and blob.
 	Put(rec *Record)
@@ -78,9 +133,9 @@ type Tx interface {
 	PutTurn(index int32, payload []byte)
 	// DeleteTurnsFrom drops every turn at or after index.
 	DeleteTurnsFrom(index int32)
-	PutCheckpoint(numTurns int32, reference string)
-	// DeleteCheckpointsAfter drops every checkpoint above numTurns.
-	DeleteCheckpointsAfter(numTurns int32)
+	PutCheckpoint(numTurns int32, reference string, createTime time.Time)
+	// DeleteCheckpointsFrom drops every checkpoint at or above numTurns.
+	DeleteCheckpointsFrom(numTurns int32)
 }
 ```
 
@@ -88,54 +143,79 @@ type Tx interface {
 
 | Guarantee | Why the core needs it |
 |---|---|
-| `Update` is exclusive per trajectory and applies all of its changes or none | The write token check and the turn write must not be separated |
-| A change is durable when `Update` returns nil | Requirement TS-2 |
+| `Update` changes several items of one trajectory atomically: the record, turns, extra data and checkpoints | The write token check and the turn write must not be separated |
+| Updates of one trajectory are serializable | Two writers must never both believe they hold the current token |
+| A change is durable when `Update` returns nil | Requirement TS-2. An in-memory backend does not give this, and conforms to the core profile only |
 | A read that starts after `Update` returned sees its changes | Requirement TS-3 |
 | Blobs come back byte for byte | Requirement TS-4 |
-| `Find` and `List` filter and order exactly as described | Requirements TS-90 and TS-100 to TS-101 |
+| `Find` filters and orders exactly as described | Requirements TS-100 and TS-101 |
+| `List` returns each matching record once across its cursors | Requirement TS-112 |
+
+### How the core uses it
+
+- **Every write call is one `Update`.** The core reads the record, applies the spec's checks, and writes the record back with the turn, checkpoint or extra data that the call changes.
+- **An `Update` whose outcome is unknown is safe to repeat.** When `Update` returns an error of its own, the core reports `UNAVAILABLE` and the caller retries. The spec's section on retrying says what a repeat of each call does.
+- **Reading a trajectory** is one `Get`, then `Turns` in batches, then one more `Get`. If the revision number in the blob changed in between, turns were replaced or dropped and the core ends the stream with `ABORTED`, which is how it meets TS-92.
+- **Policy versions** are kept in the blob, one entry per run of equal versions. The core never needs to read turns back to answer TS-60 to TS-62.
 
 ### Errors
 
-Return `server.ErrNotFound` from `Get` for a missing trajectory. Return an error that carries a gRPC status when you know the right code, for example `INVALID_ARGUMENT` for data your storage cannot hold. The core reports any other error as `UNAVAILABLE`, which tells callers to retry.
+| A backend returns | The core reports |
+|---|---|
+| `server.ErrNotFound` from `Get` | `NOT_FOUND` |
+| `server.ErrBadCursor` from `List` | `INVALID_ARGUMENT` |
+| An error that carries a gRPC status | That status. Use it when you know the right code, such as `INVALID_ARGUMENT` for data your storage cannot hold |
+| An error wrapped with `server.Unavailable(err)` | `UNAVAILABLE`, which tells callers to retry. Use it for lost connections and timeouts |
+| Any other error | `INTERNAL` |
 
 ### Serving it
 
-Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes.
+Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes. Configure the gRPC server to accept and send messages of at least 32 MiB (TS-10).
 
 ## Prove that it conforms
 
 The conformance suite checks an implementation through the interface only. It works on any implementation at either level.
 
-Against a running server:
+Run it from this repository against a server that is already running:
 
 ```bash
-trajectory-store-conformance --target HOST:PORT
+go run ./cmd/trajectory-store-conformance --target HOST:PORT
 ```
 
-It runs one check per requirement in the spec and prints which passed and which failed. Add `--json` for a report a program can read. Each result names its requirement, for example `TS-33`.
+The image built from [`images/trajectory-store`](../../images/trajectory-store) also carries it as `/trajectory-store-conformance`.
 
-Durability across a restart (TS-2) takes two steps, with a restart of your implementation in between:
+It runs one check per requirement of the spec and prints which passed and which failed. Add `--json` for a report a program can read. Each result names its requirement, for example `TS-43`. The suite connects without TLS or credentials. It writes under a run id of its own each time and leaves that data behind, since the interface has no delete call. Point it at a store you can discard.
+
+| Flag | Meaning |
+|---|---|
+| `--target` | Address of the implementation |
+| `--profile` | `core` or `durable`. The default is `core` |
+| `--json` | Print the report as JSON |
+| `--restart-phase` | `write` or `verify`, for the restart check below |
+| `--run-id` | The run id the two restart phases share |
+
+The durable profile adds the restart check (TS-2). It takes two steps, with a restart of your implementation in between:
 
 ```bash
-trajectory-store-conformance --target HOST:PORT --restart-phase write --run-id R
+go run ./cmd/trajectory-store-conformance --target HOST:PORT --restart-phase write --run-id R
 # restart your implementation here
-trajectory-store-conformance --target HOST:PORT --restart-phase verify --run-id R
+go run ./cmd/trajectory-store-conformance --target HOST:PORT --restart-phase verify --run-id R
 ```
 
 From a Go test, when your implementation is in Go:
 
 ```go
 func TestConformance(t *testing.T) {
-	client := startYourServer(t)
+	client := startYourServer(t) // a pb.TrajectoryStoreClient
 	conformance.RunT(t, client)
 }
 ```
 
-An implementation conforms to `v1alpha1` when every check passes, including the restart check.
+An implementation conforms to a profile of `v1alpha1` when every check of that profile passes.
 
 ## What you may decide
 
-Storage engine and layout, the content of write tokens and page tokens, limits above the minimums in the spec, and everything the spec does not cover, such as authentication, quotas and retention.
+Storage engine and layout, the content of write tokens and page tokens, limits above the minimums in the spec, the order of `ListTrajectories`, and everything the spec lists as not covered.
 
 ## What you may not change
 
