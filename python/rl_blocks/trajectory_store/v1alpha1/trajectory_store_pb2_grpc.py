@@ -36,7 +36,10 @@ class TrajectoryStoreStub(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them.
+    and returns them. The content of a message, the arguments of a tool call,
+    the error of a turn and extra data may hold anything. The other strings a
+    caller sets must not hold a NUL character. "Strings" in the specification
+    lists them.
     """
 
     def __init__(self, channel):
@@ -103,7 +106,10 @@ class TrajectoryStoreServicer(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them.
+    and returns them. The content of a message, the arguments of a tool call,
+    the error of a turn and extra data may hold anything. The other strings a
+    caller sets must not hold a NUL character. "Strings" in the specification
+    lists them.
     """
 
     def RegisterTrajectory(self, request, context):
@@ -132,7 +138,7 @@ class TrajectoryStoreServicer(object):
         turn.
 
         Errors, in the order they are checked:
-        INVALID_ARGUMENT     no write token, or no turn.
+        INVALID_ARGUMENT     no write token, no turn, or a negative index.
         RESOURCE_EXHAUSTED   the turn is larger than the store accepts.
         NOT_FOUND            the trajectory does not exist.
         FAILED_PRECONDITION  the trajectory is finished.
@@ -160,6 +166,8 @@ class TrajectoryStoreServicer(object):
 
         Errors, in the order they are checked:
         INVALID_ARGUMENT     no reference, or a negative num_turns.
+        RESOURCE_EXHAUSTED   the reference is longer, or the trajectory has
+        more checkpoints, than the store accepts.
         NOT_FOUND            the trajectory does not exist.
         FAILED_PRECONDITION  the trajectory is finished.
         ABORTED              a write token was given and is not the current one.
@@ -280,7 +288,10 @@ class TrajectoryStore(object):
 
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
     The store never interprets messages, tokens or extra data. It saves them
-    and returns them.
+    and returns them. The content of a message, the arguments of a tool call,
+    the error of a turn and extra data may hold anything. The other strings a
+    caller sets must not hold a NUL character. "Strings" in the specification
+    lists them.
     """
 
     @staticmethod
