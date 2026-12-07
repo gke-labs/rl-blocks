@@ -48,8 +48,8 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | `Tx.PutTurn`, `Tx.DeleteTurnsFrom` | Stores one turn. Drops the turns from an index on |
 | `Tx.PutCheckpoint`, `Tx.DeleteCheckpointsFrom` | Stores one checkpoint. Drops the checkpoints from a number of turns on |
 | `Get(key, withExtra)` | One record, or `ErrNotFound` |
-| `Find(run, query)` | The records with given ids or sample keys, filtered by status, in the order the spec gives `GetSummaries`. Refuses with `ErrTooLarge`, before loading, extra data over the budget in the query |
-| `List(run, filter, cursor, limit)` | One page of the records that match, and a cursor for the next |
+| `Find(run, query)` | The records with given ids or sample keys, filtered by status, in the order the spec gives `GetSummaries`. Refuses with `ErrTooLarge`, before loading, records over the byte budget in the query |
+| `List(run, filter, cursor, limit, maxBytes)` | One page of the records that match, and a cursor for the next. The page ends early, before loading, when it reaches the byte budget |
 | `Turns(key, from, maxTurns, maxBytes)` | The next batch of turns in index order |
 | `Ping`, `Close` | Whether the storage is reachable. Release it |
 
@@ -65,7 +65,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | Blobs come back byte for byte | Requirement TS-4 |
 | A backend never changes what it is given and keeps no reference to it after the call returns, which for a `Tx` is `Update`. What it returns belongs to the caller | The core reuses and changes records freely |
 | `Find` filters exactly as described and orders by creation time, then by the bytes of the trajectory id | Requirements TS-100 and TS-101 |
-| `Find` does not load extra data beyond its budget | One call must not be able to exhaust the server's memory |
+| `Find` and `List` load no record beyond their byte budget, which counts everything a record carries | One call must not be able to exhaust the server's memory, and the core must be able to send what it gets |
 | `List` returns each matching record once across its cursors, and refuses a cursor it did not issue whatever the filter | Requirement TS-112 |
 | Times come back to the microsecond. The core produces none finer | Requirements TS-8 and TS-100 |
 
@@ -75,7 +75,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 - **An `Update` whose outcome is unknown is safe to repeat.** The caller retries when the core reports `UNAVAILABLE`. The spec's section on retrying says what a repeat of each call does.
 - **Reading a trajectory** is one `Get`, then `Turns` in batches, then one more `Get`. If the revision number in the blob changed in between, turns were replaced or dropped and the core ends the stream with `ABORTED`, which is how it meets TS-92.
 - **Policy versions** are kept in the blob, one entry per run of equal versions. The core never needs to read turns back to answer TS-60 to TS-62.
-- **The limits of the spec** are checked by the core before it calls the backend, so a backend sees only names, references and counts within them.
+- **The limits on a request** are checked by the core before it calls the backend, so a backend sees only names and references within them. Three limits depend on what is stored: the labels a trajectory has after a merge, its checkpoints and its turns. The core checks those inside `Update`, before it writes anything.
 
 ### Errors
 
@@ -91,7 +91,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 
 ### Serving it
 
-Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes. Configure the gRPC server to accept and send messages of at least 32 MiB (TS-10), and pass the size it can send as `server.MaxResponseBytes`, so that the core refuses a `GetSummaries` call whose extra data would not fit before it loads that data.
+Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes. Configure the gRPC server to accept and send messages of at least 32 MiB (TS-10), and pass the size it can send as `server.MaxResponseBytes`. The core hands it to the backend as the byte budget of `Find` and `List`.
 
 ## Prove that it conforms
 

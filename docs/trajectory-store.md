@@ -100,7 +100,7 @@ The [implementing guide](../blocks/trajectory-store/IMPLEMENTING.md#prove-that-i
 | `--max-message-mb` | | `64` | Largest gRPC message accepted or sent, in MiB |
 | `--startup-timeout` | | `2m` | How long to keep retrying the database at startup |
 
-The limits of this implementation are the minimums of the specification, except for the message size, which `--max-message-mb` sets.
+The limits of this implementation are the minimums of the specification, with two exceptions: the message size, which `--max-message-mb` sets, and the number of turns in one trajectory, which is 100,000.
 
 The store serves the standard gRPC health service. The default service reports whether the backend is reachable. The service named `liveness` reports that the process is running.
 
