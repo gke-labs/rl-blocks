@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -213,23 +214,33 @@ func TestReadNoticesChangedTurns(t *testing.T) {
 	})
 }
 
-// GetSummaries refuses, before it loads anything, extra data that would not
-// fit a response. The suite cannot see what a store loads, and making the
-// real limit overflow takes more data than a test should write.
-func TestExtraLargerThanAResponseIsRefused(t *testing.T) {
+// The core never gets more from a backend than it can send: GetSummaries is
+// refused before anything is loaded, and a ListTrajectories page is cut
+// short. The suite cannot see what a store loads, and making the real limit
+// overflow takes more data than a test should write.
+func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 	eachBackend(t, func(t *testing.T, inner server.Backend) {
-		backend := &countingFind{Backend: inner}
-		client := conformance.StartT(t, server.New(backend, server.MaxResponseBytes(1000)))
+		const budget = 5000
+		backend := &measured{Backend: inner}
+		client := conformance.StartT(t, server.New(backend, server.MaxResponseBytes(budget)))
 		ctx := context.Background()
 		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
-		for _, id := range []string{"a", "b", "c"} {
+		// Trajectories of 3000 to 4000 bytes each: a and b in their extra
+		// data, c, d and e in a checkpoint reference, which every summary
+		// carries.
+		for _, id := range []string{"a", "b", "c", "d", "e"} {
 			if _, err := client.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: run, TrajectoryId: id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, id := range []string{"c", "d", "e"} {
+			if _, err := client.RecordCheckpoint(ctx, &pb.RecordCheckpointRequest{RunId: run, TrajectoryId: id, Reference: strings.Repeat("r", 4000)}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for _, id := range []string{"a", "b"} {
 			_, err := client.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: id,
-				Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Extra: map[string][]byte{"k": make([]byte, 600)}})
+				Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Extra: map[string][]byte{"k": make([]byte, 3000)}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -239,34 +250,106 @@ func TestExtraLargerThanAResponseIsRefused(t *testing.T) {
 			includeExtra bool
 			want         codes.Code
 		}{
-			{[]string{"a", "c"}, true, codes.OK},
-			{[]string{"a", "b", "c"}, false, codes.OK},
-			{[]string{"a", "b", "c"}, true, codes.ResourceExhausted},
+			{[]string{"a", "c"}, false, codes.OK},
+			{[]string{"a", "b"}, false, codes.OK},
+			{[]string{"a"}, true, codes.OK},
+			{[]string{"a", "b"}, true, codes.ResourceExhausted},
+			{[]string{"c", "d"}, false, codes.ResourceExhausted},
+			{[]string{"a", "c"}, true, codes.ResourceExhausted},
 		} {
 			_, err := client.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: tc.ids, IncludeExtra: tc.includeExtra})
 			if status.Code(err) != tc.want {
 				t.Errorf("GetSummaries of %v with include_extra %v: got %v, want %v", tc.ids, tc.includeExtra, err, tc.want)
 			}
-			if tc.want == codes.ResourceExhausted && backend.extraBytes != 0 {
-				t.Errorf("the backend returned %d bytes of extra data with its refusal", backend.extraBytes)
+			if tc.want == codes.ResourceExhausted && backend.bytes != 0 {
+				t.Errorf("GetSummaries of %v: the backend returned %d bytes with its refusal", tc.ids, backend.bytes)
 			}
+		}
+		// A listing still returns everything, in pages that each stop after
+		// the record that takes them past the budget.
+		seen, token := map[string]bool{}, ""
+		for {
+			page, err := client.ListTrajectories(ctx, &pb.ListTrajectoriesRequest{RunId: run, PageToken: token})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if backend.bytes > budget+4000 {
+				t.Errorf("the backend returned a page of %d bytes for a budget of %d", backend.bytes, budget)
+			}
+			for _, sum := range page.GetSummaries() {
+				seen[sum.GetTrajectoryId()] = true
+			}
+			if token = page.GetNextPageToken(); token == "" {
+				break
+			}
+		}
+		if len(seen) != 5 {
+			t.Errorf("the listing returned %d of 5 trajectories", len(seen))
+		}
+		// c, d and e cannot share a page, so the listing took more than one.
+		if backend.lists < 2 {
+			t.Errorf("the listing took %d page, want more than one", backend.lists)
 		}
 	})
 }
 
-// countingFind is a backend that notes how much extra data Find returned last.
-type countingFind struct {
+// measured is a backend that notes how many bytes of checkpoint references
+// and extra data Find or List returned last, and how often List was called.
+type measured struct {
 	server.Backend
-	extraBytes int
+	bytes int
+	lists int
 }
 
-func (b *countingFind) Find(ctx context.Context, runID string, q server.Query) ([]*server.Record, error) {
-	recs, err := b.Backend.Find(ctx, runID, q)
-	b.extraBytes = 0
+func (b *measured) measure(recs []*server.Record) {
+	b.bytes = 0
 	for _, rec := range recs {
-		b.extraBytes += len(rec.Extra)
+		b.bytes += len(rec.Extra)
+		for _, cp := range rec.Checkpoints {
+			b.bytes += len(cp.Reference)
+		}
 	}
+}
+
+func (b *measured) Find(ctx context.Context, runID string, q server.Query) ([]*server.Record, error) {
+	recs, err := b.Backend.Find(ctx, runID, q)
+	b.measure(recs)
 	return recs, err
+}
+
+func (b *measured) List(ctx context.Context, runID string, f server.Filter, cursor string, limit int, maxBytes int64) ([]*server.Record, string, error) {
+	recs, next, err := b.Backend.List(ctx, runID, f, cursor, limit, maxBytes)
+	b.measure(recs)
+	b.lists++
+	return recs, next, err
+}
+
+// A trajectory takes turns up to the core's limit and no more, and replacing
+// the last turn stays possible at the limit. The limit bounds the state the
+// core keeps per trajectory.
+func TestTurnLimit(t *testing.T) {
+	defer server.SetMaxTurns(3)()
+	client := conformance.StartT(t, server.New(memory.New()))
+	ctx := context.Background()
+	open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTurn := func(index int32) (int32, error) {
+		resp, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: &pb.Turn{Index: index}})
+		return resp.GetNumTurns(), err
+	}
+	for i := int32(0); i < 3; i++ {
+		if _, err := appendTurn(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := appendTurn(3); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("a turn past the limit: got %v, want RESOURCE_EXHAUSTED", err)
+	}
+	if n, err := appendTurn(2); err != nil || n != 3 {
+		t.Errorf("replacing the last turn at the limit: got %d turns and %v, want 3 turns", n, err)
+	}
 }
 
 // The core turns what a backend returns into the status a caller sees.
@@ -281,7 +364,7 @@ func TestBackendErrors(t *testing.T) {
 		{"a status", status.Error(codes.InvalidArgument, "bad data"), codes.InvalidArgument},
 		{"anything else", errors.New("unexpected"), codes.Internal},
 		{"a cursor of another backend", server.ErrBadCursor, codes.InvalidArgument},
-		{"extra data over the budget", server.ErrTooLarge, codes.ResourceExhausted},
+		{"records over the budget", server.ErrTooLarge, codes.ResourceExhausted},
 		{"cancelled", context.Canceled, codes.Canceled},
 		{"cancelled, seen as an outage", server.Unavailable(fmt.Errorf("query: %w", context.Canceled)), codes.Canceled},
 		{"deadline", server.Unavailable(context.DeadlineExceeded), codes.DeadlineExceeded},

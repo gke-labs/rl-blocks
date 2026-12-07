@@ -17,13 +17,16 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -206,7 +209,14 @@ type statement struct {
 
 func (t *tx) Record() *server.Record { return t.rec }
 
-func (t *tx) Put(rec *server.Record) { t.put = rec }
+// Put copies the record, so that it holds what the callback gave at this
+// call whatever the callback does to the record afterwards.
+func (t *tx) Put(rec *server.Record) {
+	put := *rec
+	put.Labels = maps.Clone(rec.Labels)
+	put.Blob = bytes.Clone(rec.Blob)
+	t.put = &put
+}
 
 // exec queues a statement whose first two parameters are the trajectory's key.
 func (t *tx) exec(sql string, args ...any) {
@@ -359,37 +369,50 @@ func (b *Backend) Get(ctx context.Context, key server.Key, withExtra bool) (*ser
 	return rec, mapError(err)
 }
 
+// recordSize is the SQL for the bytes that a record of "trajectories t"
+// carries, as the budgets of Find and List count them. It reads lengths
+// only: the size of a large value is known without fetching the value.
+func recordSize(withExtra bool) string {
+	size := `octet_length(t.run_id) + octet_length(t.trajectory_id) + octet_length(t.sample_key) + octet_length(t.task_id)
+		+ octet_length(t.group_id) + octet_length(t.labels::text) + octet_length(t.blob)
+		+ coalesce((SELECT sum(octet_length(c.reference) + 16) FROM checkpoints c
+			WHERE c.run_id = t.run_id AND c.trajectory_id = t.trajectory_id), 0)`
+	if withExtra {
+		size += ` + coalesce(octet_length(t.extra), 0)`
+	}
+	return `(` + size + `)::bigint`
+}
+
 // Find implements server.Backend.
 func (b *Backend) Find(ctx context.Context, runID string, q server.Query) ([]*server.Record, error) {
 	// pgx sends a nil slice as NULL, which matches nothing and makes
 	// cardinality NULL. Empty arrays behave as intended.
-	ids := append([]string{}, q.IDs...)
-	keys := append([]string{}, q.SampleKeys...)
-	// The size of the extra data is known without reading it. Each row
-	// carries the total over all rows found, and its own extra data only
-	// when that total is within the budget. One statement does both, so the
-	// total is that of the very rows returned.
-	extra := noExtra
-	args := []any{runID, ids, keys, statusArray(q.Statuses)}
-	if q.WithExtra {
-		extra = `CASE WHEN sum(octet_length(t.extra)) OVER () <= $5::bigint THEN t.extra END`
-		args = append(args, q.MaxExtraBytes)
-	}
-	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(extra)+`, coalesce(sum(octet_length(t.extra)) OVER (), 0)::bigint
-		FROM trajectories t
-		WHERE t.run_id = $1 AND (t.trajectory_id = ANY($2::text[]) OR (t.sample_key <> '' AND t.sample_key = ANY($3::text[])))
-			AND (cardinality($4::smallint[]) = 0 OR t.status = ANY($4::smallint[]))
-		ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, args...)
+	args := []any{runID, append([]string{}, q.IDs...), append([]string{}, q.SampleKeys...), statusArray(q.Statuses)}
+	const match = `t.run_id = $1 AND (t.trajectory_id = ANY($2::text[]) OR (t.sample_key <> '' AND t.sample_key = ANY($3::text[])))
+		AND (cardinality($4::smallint[]) = 0 OR t.status = ANY($4::smallint[]))`
+	total := `SELECT coalesce(sum(` + recordSize(q.WithExtra) + `), 0)::bigint FROM trajectories t WHERE ` + match
+	// One statement adds up the sizes and returns the records, so the sizes
+	// are those of the very records returned. It returns no record at all
+	// when they are over the budget.
+	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(extraColumn(q.WithExtra))+` FROM trajectories t
+		WHERE `+match+` AND (`+total+`) <= $5::bigint
+		ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, append(args, q.MaxBytes)...)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	var total int64
-	recs, err := scanRecords(rows, &total)
+	recs, err := scanRecords(rows)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	if q.WithExtra && total > q.MaxExtraBytes {
-		return nil, server.ErrTooLarge
+	if len(recs) == 0 {
+		// Nothing matched, or what matched is over the budget.
+		var size int64
+		if err := b.pool.QueryRow(ctx, total, args...).Scan(&size); err != nil {
+			return nil, mapError(err)
+		}
+		if size > q.MaxBytes {
+			return nil, server.ErrTooLarge
+		}
 	}
 	return recs, nil
 }
@@ -404,11 +427,11 @@ func encodeCursor(lastID string) string {
 
 func decodeCursor(cursor string) (string, error) {
 	encoded, ok := strings.CutPrefix(cursor, cursorPrefix)
-	if !ok {
-		return "", server.ErrBadCursor
-	}
 	lastID, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil || len(lastID) == 0 || strings.IndexByte(string(lastID), 0) >= 0 {
+	// An id is never empty and is valid UTF-8 without NUL, so nothing else
+	// is a cursor that this backend issued. PostgreSQL would also refuse it
+	// as text.
+	if !ok || err != nil || len(lastID) == 0 || !utf8.Valid(lastID) || bytes.IndexByte(lastID, 0) >= 0 {
 		return "", server.ErrBadCursor
 	}
 	return string(lastID), nil
@@ -416,7 +439,7 @@ func decodeCursor(cursor string) (string, error) {
 
 // List implements server.Backend. It returns records in order of the bytes
 // of the trajectory id.
-func (b *Backend) List(ctx context.Context, runID string, f server.Filter, cursor string, limit int) ([]*server.Record, string, error) {
+func (b *Backend) List(ctx context.Context, runID string, f server.Filter, cursor string, limit int, maxBytes int64) ([]*server.Record, string, error) {
 	where := []string{"t.run_id = $1"}
 	args := []any{runID}
 	add := func(cond string, arg any) {
@@ -446,21 +469,36 @@ func (b *Backend) List(ctx context.Context, runID string, f server.Filter, curso
 		}
 		add(`t.trajectory_id > $%d COLLATE "C"`, lastID)
 	}
-	// One more than the limit tells whether another page follows.
-	args = append(args, limit+1)
-	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(noExtra)+` FROM trajectories t WHERE `+strings.Join(where, " AND ")+
-		fmt.Sprintf(` ORDER BY t.trajectory_id COLLATE "C" LIMIT $%d`, len(args)), args...)
+	// The page is chosen from ids and sizes alone: one more id than the
+	// limit, which tells whether another page follows, and of those the ids
+	// up to the one that takes the page past the budget. Only the records of
+	// those ids are then read.
+	args = append(args, limit+1, maxBytes)
+	rows, err := b.pool.Query(ctx, fmt.Sprintf(`
+		WITH page AS (
+			SELECT s.run_id, s.trajectory_id, sum(s.size) OVER (ORDER BY s.trajectory_id COLLATE "C") - s.size AS bytes_before
+			FROM (SELECT t.run_id, t.trajectory_id, %s AS size FROM trajectories t WHERE %s) s
+			ORDER BY s.trajectory_id COLLATE "C" LIMIT $%d
+		)
+		SELECT %s, (SELECT count(*) FROM page)
+		FROM page JOIN trajectories t ON t.run_id = page.run_id AND t.trajectory_id = page.trajectory_id
+		WHERE page.bytes_before <= $%d::bigint
+		ORDER BY t.trajectory_id COLLATE "C"`,
+		recordSize(false), strings.Join(where, " AND "), len(args)-1, recordColumns(noExtra), len(args)), args...)
 	if err != nil {
 		return nil, "", mapError(err)
 	}
-	recs, err := scanRecords(rows)
+	var chosen int64
+	recs, err := scanRecords(rows, &chosen)
 	if err != nil {
 		return nil, "", mapError(err)
 	}
-	next := ""
 	if len(recs) > limit {
 		recs = recs[:limit]
-		next = encodeCursor(recs[limit-1].TrajectoryID)
+	}
+	next := ""
+	if int64(len(recs)) < chosen {
+		next = encodeCursor(recs[len(recs)-1].TrajectoryID)
 	}
 	return recs, next, nil
 }

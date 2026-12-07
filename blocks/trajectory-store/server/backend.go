@@ -66,9 +66,8 @@ type Query struct {
 	Statuses   []int32 // empty means any status
 	// WithExtra asks for the extra data of every record found.
 	WithExtra bool
-	// MaxExtraBytes bounds the extra data that Find may return in total. It
-	// applies when WithExtra is set.
-	MaxExtraBytes int64
+	// MaxBytes bounds the size of the records that Find may return in total.
+	MaxBytes int64
 }
 
 // Filter selects records of one run for List. Every field that is set must match.
@@ -88,6 +87,12 @@ type Filter struct {
 // backend returns belongs to the caller, who may change it.
 //
 // Times are kept to the microsecond. The core produces none finer.
+//
+// Find and List take a budget in bytes, so that the core never holds more
+// than it can send. The size of a record is what it carries: its ids and
+// other indexed strings, its labels, its blob, its checkpoints, and its
+// extra data when that is asked for. A backend works the size out from what
+// it has stored, before it loads the record, and may round it up.
 type Backend interface {
 	// Update applies fn to one trajectory. What fn changes through tx takes
 	// effect all together when Update returns nil, and is durable then.
@@ -104,16 +109,18 @@ type Backend interface {
 	// Find returns the records of a run whose trajectory id is in q.IDs or
 	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses.
 	// Each record once, ordered by CreateTime and then by the bytes of the
-	// trajectory id. When q.WithExtra is set and the extra data of those
-	// records adds up to more than q.MaxExtraBytes, Find returns ErrTooLarge
-	// and does not load that data.
+	// trajectory id. When those records add up to more than q.MaxBytes, Find
+	// returns ErrTooLarge and loads none of them.
 	Find(ctx context.Context, runID string, q Query) ([]*Record, error)
 
 	// List returns up to limit records of a run that match f, and a cursor
-	// for the records after them, or an empty cursor at the end. The order
-	// and the content of the cursor are the backend's choice. A cursor it
-	// did not issue gives ErrBadCursor, whatever the filter.
-	List(ctx context.Context, runID string, f Filter, cursor string, limit int) (records []*Record, next string, err error)
+	// for the records after them, or an empty cursor at the end. It also
+	// ends the page after the record that takes its size past maxBytes, and
+	// loads none beyond it. A page holds at least one record when any
+	// matches. The order and the content of the cursor are the backend's
+	// choice. A cursor it did not issue gives ErrBadCursor, whatever the
+	// filter.
+	List(ctx context.Context, runID string, f Filter, cursor string, limit int, maxBytes int64) (records []*Record, next string, err error)
 
 	// Turns returns stored turns in index order, starting at index from. It
 	// returns at most maxTurns, stops after the turn that takes the total
@@ -158,9 +165,9 @@ var (
 	ErrNotFound = errors.New("trajectory not found")
 	// ErrBadCursor is what List returns for a cursor it did not issue.
 	ErrBadCursor = errors.New("not a cursor of this backend")
-	// ErrTooLarge is what Find returns when the extra data asked for is
-	// more than Query.MaxExtraBytes.
-	ErrTooLarge = errors.New("the extra data found is larger than the limit")
+	// ErrTooLarge is what Find returns when the records found are larger
+	// than Query.MaxBytes.
+	ErrTooLarge = errors.New("the records found are larger than the limit")
 )
 
 // unavailableError marks a storage failure that a retry may get past.

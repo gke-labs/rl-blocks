@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/server"
 )
@@ -171,24 +172,41 @@ func hasStatus(statuses []int32, st int32) bool {
 	return len(statuses) == 0 || slices.Contains(statuses, st)
 }
 
+// size is the bytes that a record of this trajectory carries, as the budgets
+// of Find and List count them.
+func (t *trajectory) size(withExtra bool) int64 {
+	rec := &t.record
+	n := len(rec.RunID) + len(rec.TrajectoryID) + len(rec.SampleKey) + len(rec.TaskID) + len(rec.GroupID) + len(rec.Blob)
+	for k, v := range rec.Labels {
+		n += len(k) + len(v)
+	}
+	for _, cp := range t.checkpoints {
+		n += len(cp.Reference) + 16
+	}
+	if withExtra {
+		n += len(t.extra)
+	}
+	return int64(n)
+}
+
 // Find implements server.Backend.
 func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*server.Record, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var (
 		found []*trajectory
-		extra int64
+		total int64
 	)
 	for key, t := range b.trajectories {
 		byID := slices.Contains(q.IDs, key.TrajectoryID)
 		byKey := t.record.SampleKey != "" && slices.Contains(q.SampleKeys, t.record.SampleKey)
 		if key.RunID == runID && (byID || byKey) && hasStatus(q.Statuses, t.record.Status) {
 			found = append(found, t)
-			extra += int64(len(t.extra))
+			total += t.size(q.WithExtra)
 		}
 	}
 	// Refused before anything is copied.
-	if q.WithExtra && extra > q.MaxExtraBytes {
+	if total > q.MaxBytes {
 		return nil, server.ErrTooLarge
 	}
 	recs := make([]*server.Record, 0, len(found))
@@ -208,17 +226,26 @@ func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*serv
 // so that callers do not take it for an id.
 const cursorPrefix = "v1."
 
+func decodeCursor(cursor string) (string, error) {
+	encoded, ok := strings.CutPrefix(cursor, cursorPrefix)
+	lastID, err := base64.RawURLEncoding.DecodeString(encoded)
+	// An id is never empty and is valid UTF-8 without NUL, so nothing else
+	// is a cursor that this backend issued.
+	if !ok || err != nil || len(lastID) == 0 || !utf8.Valid(lastID) || bytes.IndexByte(lastID, 0) >= 0 {
+		return "", server.ErrBadCursor
+	}
+	return string(lastID), nil
+}
+
 // List implements server.Backend. It returns records in order of the bytes
 // of the trajectory id.
-func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor string, limit int) ([]*server.Record, string, error) {
+func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor string, limit int, maxBytes int64) ([]*server.Record, string, error) {
 	after := ""
 	if cursor != "" {
-		encoded, ok := strings.CutPrefix(cursor, cursorPrefix)
-		lastID, err := base64.RawURLEncoding.DecodeString(encoded)
-		if !ok || err != nil || len(lastID) == 0 {
-			return nil, "", server.ErrBadCursor
+		var err error
+		if after, err = decodeCursor(cursor); err != nil {
+			return nil, "", err
 		}
-		after = string(lastID)
 	}
 	matches := func(rec *server.Record) bool {
 		if rec.RunID != runID || rec.TrajectoryID <= after || !hasStatus(f.Statuses, rec.Status) {
@@ -235,20 +262,27 @@ func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor 
 		return true
 	}
 	b.mu.Lock()
-	var recs []*server.Record
+	defer b.mu.Unlock()
+	var found []*trajectory
 	for _, t := range b.trajectories {
 		if matches(&t.record) {
-			recs = append(recs, t.read(false))
+			found = append(found, t)
 		}
 	}
-	b.mu.Unlock()
-	sort.Slice(recs, func(i, j int) bool { return recs[i].TrajectoryID < recs[j].TrajectoryID })
-	next := ""
-	if len(recs) > limit {
-		recs = recs[:limit]
-		next = cursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(recs[limit-1].TrajectoryID))
+	sort.Slice(found, func(i, j int) bool { return found[i].record.TrajectoryID < found[j].record.TrajectoryID })
+	// Records are copied only while the page has room, in count and in bytes.
+	var (
+		recs  []*server.Record
+		total int64
+	)
+	for _, t := range found {
+		if len(recs) == limit || total > maxBytes {
+			return recs, cursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(recs[len(recs)-1].TrajectoryID)), nil
+		}
+		recs = append(recs, t.read(false))
+		total += t.size(false)
 	}
-	return recs, next, nil
+	return recs, "", nil
 }
 
 // Turns implements server.Backend.

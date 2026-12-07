@@ -20,6 +20,14 @@ package server
 // ToStatus is toStatus.
 var ToStatus = toStatus
 
+// SetMaxTurns changes the largest number of turns in one trajectory, and
+// returns a function that puts the value back.
+func SetMaxTurns(n int32) (restore func()) {
+	old := maxTurns
+	maxTurns = n
+	return func() { maxTurns = old }
+}
+
 // SetTurnBatch changes how many turns and bytes GetTrajectory reads from the
 // backend at a time, and returns a function that puts the values back.
 func SetTurnBatch(turns int, bytes int64) (restore func()) {

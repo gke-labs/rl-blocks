@@ -56,6 +56,12 @@ const (
 	maxPageSize     = 1000
 )
 
+// maxTurns is the largest number of turns in one trajectory. It is well
+// above the 10,000 that TS-14 asks for, and it bounds the state that the
+// core keeps per trajectory, which holds an entry per change of policy
+// version. A variable so that a test can lower it.
+var maxTurns int32 = 100000
+
 // GetTrajectory reads turns from the backend in batches of at most
 // turnBatchSize turns and about turnBatchBytes bytes, so that one reader
 // holds little memory however long the trajectory is. Variables so that
@@ -75,8 +81,10 @@ type core struct {
 type Option func(*core)
 
 // MaxResponseBytes tells the core the largest message the gRPC server it is
-// registered on can send. The core refuses a GetSummaries call whose extra
-// data would not fit, before it loads that data. The default is 32 MiB.
+// registered on can send. The core gives it to the backend as the budget of
+// GetSummaries, which is refused when what it found would not fit, and of
+// ListTrajectories, whose page is cut short. Neither loads what it does not
+// send. The default is 32 MiB.
 func MaxResponseBytes(n int64) Option {
 	return func(c *core) { c.maxResponseBytes = n }
 }
@@ -176,10 +184,18 @@ func (c *checker) key(req trajectoryRequest) Key {
 	return Key{RunID: req.GetRunId(), TrajectoryID: req.GetTrajectoryId()}
 }
 
+// labels checks labels that a request sets on a trajectory.
 func (c *checker) labels(labels map[string]string) {
 	if len(labels) > maxLabels {
 		c.exhaustedf("%d labels: the limit is %d on one trajectory", len(labels), maxLabels)
 	}
+	c.labelNames(labels)
+}
+
+// labelNames checks the keys and values of labels. A filter gets only this:
+// TS-15 limits the labels on a trajectory, and a filter with more than a
+// trajectory can carry matches nothing.
+func (c *checker) labelNames(labels map[string]string) {
 	for k, v := range labels {
 		if k == "" {
 			c.invalidf("a label key must not be empty")
@@ -241,7 +257,7 @@ func toStatus(err error) error {
 	case errors.Is(err, ErrBadCursor):
 		return status.Error(codes.InvalidArgument, "page_token is not a page token of this store")
 	case errors.Is(err, ErrTooLarge):
-		return status.Error(codes.ResourceExhausted, "the extra data of the trajectories found is larger than a response can be: ask for fewer per call")
+		return status.Error(codes.ResourceExhausted, "the trajectories found are larger than a response can be: ask for fewer per call, or without extra data")
 	case errors.Is(err, context.Canceled):
 		// The caller gave up. That is not a storage outage, even when the
 		// backend saw it as a failed operation.
@@ -432,6 +448,11 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 	turn := proto.Clone(req.GetTurn()).(*pb.Turn)
 	var numTurns int32
 	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
+		// The limit comes before the state of the trajectory (TS-5).
+		// Replacing the last turn adds none.
+		if rec != nil && turn.GetIndex() == st.NumTurns && st.NumTurns >= maxTurns {
+			return status.Errorf(codes.ResourceExhausted, "trajectory %q has %d turns: the limit is %d", key.TrajectoryID, st.NumTurns, maxTurns)
+		}
 		if err := writable(rec, st, key, req.GetWriteToken()); err != nil {
 			return err
 		}
@@ -714,7 +735,7 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 		return nil, err
 	}
 	recs, err := c.backend.Find(ctx, req.GetRunId(), Query{IDs: ids, SampleKeys: keys, Statuses: statuses,
-		WithExtra: req.GetIncludeExtra(), MaxExtraBytes: c.maxResponseBytes})
+		WithExtra: req.GetIncludeExtra(), MaxBytes: c.maxResponseBytes})
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -752,7 +773,7 @@ func (c *core) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesReq
 	chk.runID(req.GetRunId())
 	chk.name("task_id", req.GetTaskId())
 	chk.name("group_id", req.GetGroupId())
-	chk.labels(req.GetLabels())
+	chk.labelNames(req.GetLabels())
 	filter := Filter{TaskID: req.GetTaskId(), GroupID: req.GetGroupId(), Statuses: chk.statuses(req.GetStatuses()), Labels: req.GetLabels()}
 	pageSize := int(req.GetPageSize())
 	switch {
@@ -767,14 +788,14 @@ func (c *core) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesReq
 		// A page token that is not one is INVALID_ARGUMENT, which comes
 		// before RESOURCE_EXHAUSTED (TS-5). Only the backend can tell, and
 		// it is asked with a filter that is within every limit.
-		if _, _, err := c.backend.List(ctx, "", Filter{}, req.GetPageToken(), 1); errors.Is(err, ErrBadCursor) {
+		if _, _, err := c.backend.List(ctx, "", Filter{}, req.GetPageToken(), 1, c.maxResponseBytes); errors.Is(err, ErrBadCursor) {
 			return nil, toStatus(err)
 		}
 	}
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
-	recs, next, err := c.backend.List(ctx, req.GetRunId(), filter, req.GetPageToken(), pageSize)
+	recs, next, err := c.backend.List(ctx, req.GetRunId(), filter, req.GetPageToken(), pageSize, c.maxResponseBytes)
 	if err != nil {
 		return nil, toStatus(err)
 	}
