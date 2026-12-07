@@ -50,7 +50,15 @@ def _translate(err: grpc.RpcError) -> Exception:
 class TrajectoryStoreClient:
     """Client for one trajectory store address, for example ``"trajectory-store:9090"``."""
 
-    def __init__(self, target: str, *, channel: grpc.Channel | None = None, timeout: float | None = 30.0):
+    def __init__(
+        self,
+        target: str,
+        *,
+        channel: grpc.Channel | None = None,
+        timeout: float | None = 30.0,
+        read_timeout: float | None = 300.0,
+    ):
+        """``timeout`` bounds each call. ``read_timeout`` bounds the whole stream of ``get``."""
         self._channel = channel or grpc.insecure_channel(
             target,
             options=[
@@ -60,6 +68,7 @@ class TrajectoryStoreClient:
         )
         self._stub = pb_grpc.TrajectoryStoreStub(self._channel)
         self._timeout = timeout
+        self._read_timeout = read_timeout
 
     def close(self) -> None:
         self._channel.close()
@@ -171,7 +180,7 @@ class TrajectoryStoreClient:
         )
         summary = None
         turns: list[pb.Turn] = []
-        for item in self._stub.GetTrajectory(req, timeout=self._timeout):
+        for item in self._stub.GetTrajectory(req, timeout=self._read_timeout):
             if item.HasField("summary"):
                 summary = item.summary
             else:
@@ -269,7 +278,9 @@ class TrajectoryWriter:
         )
 
     def finish(self, status, *, score: float | None = None, outcome: str = "", extra: Mapping[str, bytes] | None = None):
-        self._require_open()
+        """Finishes the trajectory. On a handle opened after the trajectory was finished,
+        the store answers as for any repeated finish: ``already_finished`` for the same
+        status, ``FinishedError`` for another."""
         return self._client.finish(
             self.run_id, self.trajectory_id, status, score=score, outcome=outcome, extra=extra,
             write_token=self.write_token,

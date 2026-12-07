@@ -51,6 +51,14 @@ func postgresURL(t *testing.T) string {
 // startStore serves a new store instance over gRPC and returns a client.
 func startStore(t *testing.T) pb.TrajectoryStoreClient {
 	t.Helper()
+	_, c := startStoreServer(t)
+	return c
+}
+
+// startStoreServer is startStore that also returns the server, for tests
+// that call its internals.
+func startStoreServer(t *testing.T) (*Server, pb.TrajectoryStoreClient) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := New(ctx, postgresURL(t), "rl_blocks_test")
 	if err != nil {
@@ -72,7 +80,7 @@ func startStore(t *testing.T) pb.TrajectoryStoreClient {
 		srv.Stop()
 		store.Close()
 	})
-	return pb.NewTrajectoryStoreClient(conn)
+	return store, pb.NewTrajectoryStoreClient(conn)
 }
 
 func newRun(t *testing.T) string {
@@ -556,10 +564,7 @@ func TestConcurrentWriters(t *testing.T) {
 			wantCode(t, err, codes.Aborted)
 		}
 	}
-	if accepted == 0 || accepted != len(turns) {
-		// Every accepted append either added a turn or replaced the last one.
-		t.Logf("%d appends accepted for %d stored turns", accepted, len(turns))
-	}
+	// Every stored turn came from an accepted append.
 	if accepted < len(turns) {
 		t.Fatalf("%d turns stored from only %d accepted appends", len(turns), accepted)
 	}
@@ -576,13 +581,13 @@ func TestManyTurnsAreReadInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const n = 3*turnBatchSize + 5
+	n := 3*turnBatchSize + 5
 	for i := 0; i < n; i++ {
 		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, "v1")}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, exact := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", FromTurn: n - 2*turnBatchSize})
+	_, exact := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", FromTurn: int32(n - 2*turnBatchSize)})
 	if len(exact) != 2*turnBatchSize {
 		t.Fatalf("read %d turns, want %d", len(exact), 2*turnBatchSize)
 	}
@@ -629,5 +634,157 @@ func TestErrorMapping(t *testing.T) {
 	}
 	if toStatus(nil) != nil {
 		t.Error("nil error was mapped to a status")
+	}
+}
+
+// Truncating and replacing recompute what the summary says about policy versions.
+func TestPolicyVersionsFollowTheTurns(t *testing.T) {
+	c := startStore(t)
+	ctx := context.Background()
+	run := newRun(t)
+
+	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTurn := func(i int, version string) {
+		t.Helper()
+		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, version)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(what string, turns int32, first, last string, mixed bool) {
+		t.Helper()
+		sum, _ := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a", SummaryOnly: true})
+		if sum.NumTurns != turns || sum.FirstPolicyVersion != first || sum.LastPolicyVersion != last || sum.MixedPolicyVersions != mixed {
+			t.Fatalf("%s: got %d turns, first %q, last %q, mixed %v", what, sum.NumTurns, sum.FirstPolicyVersion, sum.LastPolicyVersion, sum.MixedPolicyVersions)
+		}
+	}
+
+	appendTurn(0, "v1")
+	appendTurn(1, "v1")
+	check("one version", 2, "v1", "v1", false)
+	appendTurn(2, "v2")
+	check("a weight update landed", 3, "v1", "v2", true)
+	// Dropping the v2 turn leaves a single version again.
+	if _, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 2}); err != nil {
+		t.Fatal(err)
+	}
+	check("after truncate", 2, "v1", "v1", false)
+	// Replacing the last turn with another version makes it mixed, and back.
+	appendTurn(1, "v2")
+	check("last turn replaced", 2, "v1", "v2", true)
+	appendTurn(1, "v1")
+	check("last turn replaced back", 2, "v1", "v1", false)
+	// Dropping everything, then starting over under a new version.
+	if _, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 0}); err != nil {
+		t.Fatal(err)
+	}
+	check("emptied", 0, "", "", false)
+	appendTurn(0, "v3")
+	check("started over", 1, "v3", "v3", false)
+}
+
+// A read that overlaps a replaced or dropped turn is told to start again. A
+// read that overlaps only appended turns is not.
+func TestReadNoticesChangedTurns(t *testing.T) {
+	store, c := startStoreServer(t)
+	ctx := context.Background()
+	run := newRun(t)
+
+	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(i, "v1")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What a read holds after sending the summary.
+	started := func() *record {
+		t.Helper()
+		rec, err := readSummary(ctx, store.pool, run, "a", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	rec := started()
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(3, "v1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.checkUnchanged(ctx, rec); err != nil {
+		t.Fatalf("an append aborted the read: %v", err)
+	}
+
+	rec = started()
+	if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: turn(3, "v2")}); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, store.checkUnchanged(ctx, rec), codes.Aborted)
+
+	rec = started()
+	if _, err := c.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 1}); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, store.checkUnchanged(ctx, rec), codes.Aborted)
+
+	// With nothing changed, a full read through the API succeeds.
+	if _, turns := readAll(t, c, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a"}); len(turns) != 1 {
+		t.Fatalf("read %d turns, want 1", len(turns))
+	}
+}
+
+// Batches are also bounded by size. A turn larger than the bound still comes
+// back, alone in its batch, and no turn is skipped.
+func TestReadBatchesAreBoundedByBytes(t *testing.T) {
+	store, c := startStoreServer(t)
+	ctx := context.Background()
+	run := newRun(t)
+
+	oldBytes := turnBatchBytes
+	turnBatchBytes = 3000
+	t.Cleanup(func() { turnBatchBytes = oldBytes })
+
+	open, err := c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sizes in bytes of the turn contents: three small, one far over the bound, two small.
+	sizes := []int{1000, 1000, 1000, 10000, 1000, 1000}
+	for i, size := range sizes {
+		tr := turn(i, "v1")
+		tr.Output.Content = string(make([]byte, size))
+		if _, err := c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: tr}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var batches []int
+	next := int32(0)
+	for {
+		turns, err := store.readTurns(ctx, run, "a", next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) == 0 {
+			break
+		}
+		for _, tr := range turns {
+			if tr.Index != next {
+				t.Fatalf("got turn %d, want %d", tr.Index, next)
+			}
+			next++
+		}
+		batches = append(batches, len(turns))
+	}
+	if int(next) != len(sizes) {
+		t.Fatalf("read %d turns, want %d", next, len(sizes))
+	}
+	// A batch closes with the turn that crosses the bound: the three small
+	// turns, then the large one alone, then the last two.
+	if fmt.Sprint(batches) != "[3 1 2]" {
+		t.Fatalf("batch sizes %v, want [3 1 2]", batches)
 	}
 }

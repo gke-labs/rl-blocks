@@ -61,6 +61,7 @@ The full definition with field comments is [`trajectory_store.proto`](../proto/r
 | `FAILED_PRECONDITION` | The trajectory is finished | Stop writing |
 | `OUT_OF_RANGE` | A turn index or checkpoint is not where the record is | Read the summary and continue from its turn count |
 | `UNAVAILABLE` | The database could not be reached | Retry |
+| `RESOURCE_EXHAUSTED` | A message is larger than the size limit, for example many summaries with `extra` included | Ask for less per call, or raise the limits |
 | `INTERNAL`, `DATA_LOSS` | A database error, or stored data that cannot be decoded | Report it |
 
 ### What a turn holds

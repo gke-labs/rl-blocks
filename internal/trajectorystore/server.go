@@ -42,14 +42,17 @@ const (
 	defaultPageSize = 100
 	maxPageSize     = 1000
 
-	// GetTrajectory reads turns from the database in batches of at most
-	// turnBatchSize turns and about turnBatchBytes bytes, so that one reader
-	// holds neither a connection nor much memory for long.
-	turnBatchSize  = 32
-	turnBatchBytes = 8 << 20
-
 	// maxSummaryLookups bounds the ids and sample keys in one GetSummaries call.
 	maxSummaryLookups = 1000
+)
+
+// GetTrajectory reads turns from the database in batches of at most
+// turnBatchSize turns and about turnBatchBytes bytes, so that one reader holds
+// neither a connection nor much memory for long. Variables so that tests can
+// lower them.
+var (
+	turnBatchSize        = 32
+	turnBatchBytes int64 = 8 << 20
 )
 
 // Server implements pb.TrajectoryStoreServer.
@@ -222,7 +225,10 @@ func toStatus(err error) error {
 			return status.Errorf(codes.Internal, "storage: %s (%s)", pgErr.Message, pgErr.Code)
 		}
 	}
-	// Anything else is a failure to reach the database.
+	// Anything else did not come from the database itself, and is most often
+	// a failure to reach it. It is reported as retryable: treating an outage
+	// as permanent would drop turns, while retrying a permanent error only
+	// costs the caller its retries.
 	return status.Errorf(codes.Unavailable, "storage: %v", err)
 }
 
@@ -465,6 +471,8 @@ func (s *Server) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb
 			return err
 		}
 		if replacingLast {
+			// This also bumps the revision, so a read that is open across the
+			// replacement is told to start again.
 			return refreshTurnFacts(ctx, tx, req.GetRunId(), req.GetTrajectoryId())
 		}
 		numTurns++
@@ -663,16 +671,24 @@ func (s *Server) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.Trajector
 			next = turn.GetIndex() + 1
 		}
 	}
-	// The batches are separate reads. If turns were replaced or dropped in
-	// between, what was sent may be a mix of two histories.
+	return s.checkUnchanged(ctx, rec)
+}
+
+// checkUnchanged reports ABORTED when turns of the trajectory were replaced
+// or dropped since rec was read. The batches of a read are separate queries,
+// so after such a change what was sent may be a mix of two histories.
+func (s *Server) checkUnchanged(ctx context.Context, rec *record) error {
 	var revision int64
-	err = s.pool.QueryRow(ctx, `SELECT revision FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
-		req.GetRunId(), req.GetTrajectoryId()).Scan(&revision)
+	err := s.pool.QueryRow(ctx, `SELECT revision FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
+		rec.summary.RunId, rec.summary.TrajectoryId).Scan(&revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return notFound(rec.summary.RunId, rec.summary.TrajectoryId)
+	}
 	if err != nil {
 		return toStatus(err)
 	}
 	if revision != rec.revision {
-		return status.Errorf(codes.Aborted, "trajectory %q changed while it was being read: read it again", req.GetTrajectoryId())
+		return status.Errorf(codes.Aborted, "trajectory %q changed while it was being read: read it again", rec.summary.TrajectoryId)
 	}
 	return nil
 }
@@ -687,7 +703,7 @@ func (s *Server) readTurns(ctx context.Context, runID, trajectoryID string, from
 			FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index >= $3
 			ORDER BY turn_index LIMIT $4
 		) batch WHERE bytes_before < $5 ORDER BY turn_index`,
-		runID, trajectoryID, from, turnBatchSize, int64(turnBatchBytes))
+		runID, trajectoryID, from, turnBatchSize, turnBatchBytes)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -756,7 +772,7 @@ func (s *Server) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) 
 	}
 	// Each id or key that matched nothing is reported once.
 	for _, id := range ids {
-		if !foundIDs[id] {
+		if id != "" && !foundIDs[id] {
 			foundIDs[id] = true
 			resp.MissingTrajectoryIds = append(resp.MissingTrajectoryIds, id)
 		}

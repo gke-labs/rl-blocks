@@ -71,13 +71,17 @@ service TrajectoryStore {
   // TruncateTrajectory drops every turn at or after num_turns_to_keep, and
   // every checkpoint taken after more than num_turns_to_keep turns. Used when
   // an agent restored from a snapshot takes a different path from the one
-  // recorded. Errors are those of AppendTurn.
+  // recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
   rpc TruncateTrajectory(TruncateTrajectoryRequest) returns (TruncateTrajectoryResponse);
 
   // RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
   // state after a given number of turns. The store keeps the reference only.
   //
+  // Recording again for the same num_turns replaces the reference.
+  //
   // Errors:
+  //   INVALID_ARGUMENT     no reference, or a write token that is not one.
+  //   NOT_FOUND            the trajectory does not exist.
   //   ABORTED              a write token was given and it is stale.
   //   FAILED_PRECONDITION  the trajectory is finished.
   //   OUT_OF_RANGE         num_turns is above the number of turns stored.
@@ -87,8 +91,10 @@ service TrajectoryStore {
   // After it, the trajectory accepts no turns, checkpoints or changes.
   //
   // The first finish wins. Finishing again with the same status changes
-  // nothing and returns the stored result with already_finished set.
-  // Finishing again with a different status fails with FAILED_PRECONDITION.
+  // nothing and returns the stored result with already_finished set, without
+  // checking the write token. Finishing again with a different status fails
+  // with FAILED_PRECONDITION. A stale write token on the first finish fails
+  // with ABORTED.
   //
   // The caller must finish a trajectory only after its writer has stored the
   // last turn. A turn that arrives after the finish is rejected.
@@ -179,7 +185,8 @@ message Turn {
   string error = 6;
   // Optional. Exact tokens for RL training.
   TokenRecord tokens = 7;
-  // Optional. The policy (weight) version that generated the reply.
+  // Optional. The policy (weight) version that generated the reply. An empty
+  // value counts as a version of its own when turns are compared.
   string policy_version = 8;
   // Opaque data owned by the writer.
   map<string, bytes> extra = 9;
@@ -349,7 +356,8 @@ message GetSummariesResponse {
   // Every trajectory that matched an id or a sample key and the status
   // filter, oldest first.
   repeated TrajectorySummary summaries = 1;
-  // Ids and keys from the request that matched nothing.
+  // Ids and keys from the request that matched nothing after the status
+  // filter. Empty strings are ignored.
   repeated string missing_trajectory_ids = 2;
   repeated string missing_sample_keys = 3;
 }

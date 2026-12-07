@@ -393,7 +393,8 @@ type Turn struct {
 	Error string `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
 	// Optional. Exact tokens for RL training.
 	Tokens *TokenRecord `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
-	// Optional. The policy (weight) version that generated the reply.
+	// Optional. The policy (weight) version that generated the reply. An empty
+	// value counts as a version of its own when turns are compared.
 	PolicyVersion string `protobuf:"bytes,8,opt,name=policy_version,json=policyVersion,proto3" json:"policy_version,omitempty"`
 	// Opaque data owned by the writer.
 	Extra map[string][]byte `protobuf:"bytes,9,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -1767,7 +1768,8 @@ type GetSummariesResponse struct {
 	// Every trajectory that matched an id or a sample key and the status
 	// filter, oldest first.
 	Summaries []*TrajectorySummary `protobuf:"bytes,1,rep,name=summaries,proto3" json:"summaries,omitempty"`
-	// Ids and keys from the request that matched nothing.
+	// Ids and keys from the request that matched nothing after the status
+	// filter. Empty strings are ignored.
 	MissingTrajectoryIds []string `protobuf:"bytes,2,rep,name=missing_trajectory_ids,json=missingTrajectoryIds,proto3" json:"missing_trajectory_ids,omitempty"`
 	MissingSampleKeys    []string `protobuf:"bytes,3,rep,name=missing_sample_keys,json=missingSampleKeys,proto3" json:"missing_sample_keys,omitempty"`
 	unknownFields        protoimpl.UnknownFields

@@ -83,7 +83,9 @@ def main() -> None:
             raise AssertionError("a finished trajectory was finished with another status")
         reopened = store.open(run_id, "a")
         assert reopened.finished
-        # A handle on a finished trajectory cannot change the result.
+        # A handle on a finished trajectory cannot change the result. Repeating the
+        # same finish, as a restarted writer would, is answered as already done.
+        assert reopened.finish(ts.COMPLETED).already_finished
         try:
             reopened.finish(ts.INFRA_FAILED)
         except ts.FinishedError:

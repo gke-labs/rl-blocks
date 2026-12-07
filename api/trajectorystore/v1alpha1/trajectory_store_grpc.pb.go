@@ -98,12 +98,16 @@ type TrajectoryStoreClient interface {
 	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
 	// every checkpoint taken after more than num_turns_to_keep turns. Used when
 	// an agent restored from a snapshot takes a different path from the one
-	// recorded. Errors are those of AppendTurn.
+	// recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
 	TruncateTrajectory(ctx context.Context, in *TruncateTrajectoryRequest, opts ...grpc.CallOption) (*TruncateTrajectoryResponse, error)
 	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
 	// state after a given number of turns. The store keeps the reference only.
 	//
+	// Recording again for the same num_turns replaces the reference.
+	//
 	// Errors:
+	//   INVALID_ARGUMENT     no reference, or a write token that is not one.
+	//   NOT_FOUND            the trajectory does not exist.
 	//   ABORTED              a write token was given and it is stale.
 	//   FAILED_PRECONDITION  the trajectory is finished.
 	//   OUT_OF_RANGE         num_turns is above the number of turns stored.
@@ -112,8 +116,10 @@ type TrajectoryStoreClient interface {
 	// After it, the trajectory accepts no turns, checkpoints or changes.
 	//
 	// The first finish wins. Finishing again with the same status changes
-	// nothing and returns the stored result with already_finished set.
-	// Finishing again with a different status fails with FAILED_PRECONDITION.
+	// nothing and returns the stored result with already_finished set, without
+	// checking the write token. Finishing again with a different status fails
+	// with FAILED_PRECONDITION. A stale write token on the first finish fails
+	// with ABORTED.
 	//
 	// The caller must finish a trajectory only after its writer has stored the
 	// last turn. A turn that arrives after the finish is rejected.
@@ -294,12 +300,16 @@ type TrajectoryStoreServer interface {
 	// TruncateTrajectory drops every turn at or after num_turns_to_keep, and
 	// every checkpoint taken after more than num_turns_to_keep turns. Used when
 	// an agent restored from a snapshot takes a different path from the one
-	// recorded. Errors are those of AppendTurn.
+	// recorded. Errors are those of AppendTurn, except OUT_OF_RANGE.
 	TruncateTrajectory(context.Context, *TruncateTrajectoryRequest) (*TruncateTrajectoryResponse, error)
 	// RecordCheckpoint notes that a snapshot of the agent's sandbox matches the
 	// state after a given number of turns. The store keeps the reference only.
 	//
+	// Recording again for the same num_turns replaces the reference.
+	//
 	// Errors:
+	//   INVALID_ARGUMENT     no reference, or a write token that is not one.
+	//   NOT_FOUND            the trajectory does not exist.
 	//   ABORTED              a write token was given and it is stale.
 	//   FAILED_PRECONDITION  the trajectory is finished.
 	//   OUT_OF_RANGE         num_turns is above the number of turns stored.
@@ -308,8 +318,10 @@ type TrajectoryStoreServer interface {
 	// After it, the trajectory accepts no turns, checkpoints or changes.
 	//
 	// The first finish wins. Finishing again with the same status changes
-	// nothing and returns the stored result with already_finished set.
-	// Finishing again with a different status fails with FAILED_PRECONDITION.
+	// nothing and returns the stored result with already_finished set, without
+	// checking the write token. Finishing again with a different status fails
+	// with FAILED_PRECONDITION. A stale write token on the first finish fails
+	// with ABORTED.
 	//
 	// The caller must finish a trajectory only after its writer has stored the
 	// last turn. A turn that arrives after the finish is rejected.
