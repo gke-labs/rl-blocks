@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"testing"
 	"time"
 
@@ -251,15 +252,15 @@ func RunT(t *testing.T, client pb.TrajectoryStoreClient) {
 }
 
 // StartT serves impl on a local port for the length of the test and returns
-// a client for it. The server accepts and sends messages of 64 MiB, which
-// covers TS-10.
+// a client for it. The server accepts and sends messages of 32 MiB, the
+// size that TS-10 asks of every implementation.
 func StartT(t *testing.T, impl pb.TrajectoryStoreServer) pb.TrajectoryStoreClient {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(32<<20), grpc.MaxSendMsgSize(32<<20))
 	pb.RegisterTrajectoryStoreServer(srv, impl)
 	go func() { _ = srv.Serve(lis) }()
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -503,19 +504,43 @@ func (e *env) list(req *pb.ListTrajectoriesRequest) (*pb.ListTrajectoriesRespons
 	return e.c.ListTrajectories(e.ctx, req, callOptions...)
 }
 
-// listAll follows the page tokens of a listing and returns the ids it saw,
-// in the order it saw them.
-func (e *env) listAll(req *pb.ListTrajectoriesRequest) []string {
-	var ids []string
+// listAll follows the page tokens of a listing to the end and returns every
+// summary. It is the only way the suite lists, because a page may hold
+// fewer summaries than page_size without being the last one (TS-111). It
+// fails the check when a page holds more than the request allows, or when a
+// trajectory comes twice (TS-112).
+func (e *env) listAll(req *pb.ListTrajectoriesRequest) []*pb.TrajectorySummary {
+	limit := int(req.GetPageSize())
+	switch {
+	case limit == 0:
+		limit = 100
+	case limit > 1000:
+		limit = 1000
+	}
+	var all []*pb.TrajectorySummary
+	seen := map[string]bool{}
 	for page := 0; ; page++ {
-		e.that(page < 10000, "ListTrajectories did not reach a last page")
+		e.that(page < 100000, "ListTrajectories did not reach a last page")
 		resp, err := e.list(req)
-		e.ok(err, "ListTrajectories")
+		e.ok(err, fmt.Sprintf("ListTrajectories with page_size %d", req.GetPageSize()))
+		e.that(len(resp.GetSummaries()) <= limit, "ListTrajectories with page_size %d returned a page of %d, want at most %d", req.GetPageSize(), len(resp.GetSummaries()), limit)
 		for _, sum := range resp.GetSummaries() {
-			ids = append(ids, sum.GetTrajectoryId())
+			e.that(!seen[sum.GetTrajectoryId()], "ListTrajectories returned %q twice", sum.GetTrajectoryId())
+			seen[sum.GetTrajectoryId()] = true
+			all = append(all, sum)
 		}
 		if req.PageToken = resp.GetNextPageToken(); req.PageToken == "" {
-			return ids
+			return all
 		}
 	}
+}
+
+// listIDs is listAll that returns the sorted ids, as printed by fmt.
+func (e *env) listIDs(req *pb.ListTrajectoriesRequest) string {
+	var ids []string
+	for _, sum := range e.listAll(req) {
+		ids = append(ids, sum.GetTrajectoryId())
+	}
+	sort.Strings(ids)
+	return fmt.Sprint(ids)
 }

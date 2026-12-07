@@ -259,17 +259,14 @@ func checkAppendFinished(e *env) {
 func checkAppendStaleToken(e *env) {
 	stale := e.writer("a", "v1")
 	current := e.writer("a")
-	// The last one is empty when the token has a single character, and an
-	// empty token is the business of TS-40.
+	// Tokens are opaque, so the suite does not look inside one. The current
+	// token with anything after it is not the current token, whatever
+	// tokens look like.
 	for what, token := range map[string]string{
-		"a stale token":                           stale,
-		"a string that was never a token":         "never a token",
+		"a stale token": stale,
+		"the current token with a token after it": current + stale,
 		"the current token with a character more": current + "x",
-		"the current token with a character less": current[:len(current)-1],
 	} {
-		if token == "" {
-			continue
-		}
 		_, err := e.append("a", token, turn(1, "v1"))
 		e.code(err, "AppendTurn with "+what, codes.Aborted)
 		_, err = e.append("a", token, turn(0, "v2"))
@@ -502,7 +499,7 @@ func checkTruncateErrors(e *env) {
 	e.code(err, "TruncateTrajectory on an unknown trajectory", codes.NotFound)
 	_, err = e.truncate("finished", finishedToken, 0)
 	e.code(err, "TruncateTrajectory on a finished trajectory", codes.FailedPrecondition)
-	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": "never a token"} {
+	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": token + stale} {
 		_, err = e.truncate("a", tok, 0)
 		e.code(err, "TruncateTrajectory with "+what, codes.Aborted)
 	}
@@ -651,9 +648,8 @@ func checkCheckpoint(e *env) {
 	found, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a"}})
 	e.ok(err, "GetSummaries")
 	e.that(len(found.GetSummaries()) == 1 && len(found.GetSummaries()[0].GetCheckpoints()) == 3, "GetSummaries does not return the 3 checkpoints")
-	listed, err := e.list(&pb.ListTrajectoriesRequest{})
-	e.ok(err, "ListTrajectories")
-	e.that(len(listed.GetSummaries()) == 1 && len(listed.GetSummaries()[0].GetCheckpoints()) == 3, "ListTrajectories does not return the 3 checkpoints")
+	listed := e.listAll(&pb.ListTrajectoriesRequest{})
+	e.that(len(listed) == 1 && len(listed[0].GetCheckpoints()) == 3, "ListTrajectories does not return the 3 checkpoints")
 	e.that(len(e.mustOpen("a").GetSummary().GetCheckpoints()) == 3, "OpenTrajectory does not return the 3 checkpoints")
 }
 
@@ -678,7 +674,7 @@ func checkCheckpointToken(e *env) {
 	e.ok(e.checkpoint("a", "", 0, "no-token"), "RecordCheckpoint without a write token")
 	e.ok(e.checkpoint("a", current, 1, "current-token"), "RecordCheckpoint with the current write token")
 	e.code(e.checkpoint("a", stale, 1, "stale-token"), "RecordCheckpoint with a stale write token", codes.Aborted)
-	e.code(e.checkpoint("a", "never a token", 1, "bad-token"), "RecordCheckpoint with a string that was never a token", codes.Aborted)
+	e.code(e.checkpoint("a", current+stale, 1, "bad-token"), "RecordCheckpoint with a string that was never a token", codes.Aborted)
 	cps := e.summary("a").GetCheckpoints()
 	e.that(len(cps) == 2 && cps[0].GetReference() == "no-token" && cps[1].GetReference() == "current-token", "the checkpoints are %v, want no-token and current-token", cps)
 	e.mustRegister("pending", nil)
@@ -736,7 +732,7 @@ func checkFinishRepeat(e *env) {
 	stale := e.writer("a", "v1")
 	token := e.writer("a")
 	// A token that is not current stops the first finish.
-	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": "never a token"} {
+	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": token + stale} {
 		_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok})
 		e.code(err, "the first FinishTrajectory with "+what, codes.Aborted)
 	}
@@ -748,7 +744,7 @@ func checkFinishRepeat(e *env) {
 	stored, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
 	e.ok(err, "GetTrajectory")
 	// The same status again, whatever else the request holds and whoever sends it.
-	for what, tok := range map[string]string{"no token": "", "the current token": token, "a stale token": stale, "a string that was never a token": "never a token"} {
+	for what, tok := range map[string]string{"no token": "", "the current token": token, "a stale token": stale, "a string that was never a token": token + stale} {
 		again, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok, Score: &other, Outcome: "second", Extra: map[string][]byte{"k": []byte("second")}})
 		e.ok(err, "FinishTrajectory with the same status and "+what)
 		e.that(again.GetAlreadyFinished(), "FinishTrajectory with the same status and %s does not report already_finished", what)
@@ -770,7 +766,7 @@ func checkFinishConflict(e *env) {
 			if other == st {
 				continue
 			}
-			for _, tok := range []string{"", token, "never a token"} {
+			for _, tok := range []string{"", token, token + token} {
 				_, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: other, WriteToken: tok, Outcome: "other"})
 				e.code(err, fmt.Sprintf("FinishTrajectory as %s on a trajectory finished as %s", other, st), codes.FailedPrecondition)
 			}

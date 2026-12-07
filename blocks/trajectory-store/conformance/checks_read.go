@@ -229,14 +229,6 @@ func checkStatusFilter(e *env) {
 	e.that(sorted(found) == "[a]", "GetSummaries with every status in the filter returned %v, want [a]", found)
 }
 
-// listed calls ListTrajectories until the last page and returns the sorted
-// ids, as printed by fmt.
-func (e *env) listed(req *pb.ListTrajectoriesRequest) string {
-	ids := e.listAll(req)
-	sort.Strings(ids)
-	return fmt.Sprint(ids)
-}
-
 func checkListFilters(e *env) {
 	// id, task, group, labels, final status.
 	for _, tr := range []struct {
@@ -283,7 +275,7 @@ func checkListFilters(e *env) {
 		{"a task id, a status and a label", &pb.ListTrajectoriesRequest{TaskId: "task-a", Statuses: []pb.TrajectoryStatus{completed, pending}, Labels: map[string]string{"split": "train"}}, "[t0 t2]"},
 		{"a task id that no trajectory has", &pb.ListTrajectoriesRequest{TaskId: "task-c"}, "[]"},
 	} {
-		got := e.listed(tc.req)
+		got := e.listIDs(tc.req)
 		e.that(got == tc.want, "ListTrajectories with %s returned %s, want %s", tc.what, got, tc.want)
 	}
 	for what, filter := range badStatusFilters {
@@ -322,34 +314,14 @@ func (e *env) registerMany(n int) {
 	e.that(len(errs) == 0, "%d of %d RegisterTrajectory calls failed, the first: %v", len(errs), n, errs)
 }
 
-// pages follows the page tokens of a listing with a fixed page size. It
-// fails the check when a page is larger than limit or a trajectory comes
-// twice, and returns the number of trajectories and of pages.
-func (e *env) pages(req *pb.ListTrajectoriesRequest, limit int) (total, pages int) {
-	seen := map[string]bool{}
-	for {
-		resp, err := e.list(req)
-		e.ok(err, fmt.Sprintf("ListTrajectories with page_size %d", req.GetPageSize()))
-		pages++
-		e.that(len(resp.GetSummaries()) <= limit, "ListTrajectories with page_size %d returned a page of %d, want at most %d", req.GetPageSize(), len(resp.GetSummaries()), limit)
-		for _, sum := range resp.GetSummaries() {
-			e.that(!seen[sum.GetTrajectoryId()], "ListTrajectories returned %q twice", sum.GetTrajectoryId())
-			seen[sum.GetTrajectoryId()] = true
-		}
-		e.that(pages < 100000, "ListTrajectories did not reach a last page")
-		if req.PageToken = resp.GetNextPageToken(); req.PageToken == "" {
-			return len(seen), pages
-		}
-	}
-}
-
 func checkListPageSize(e *env) {
-	// More than the largest page, so that every cap can be seen.
+	// More than the largest page, so that every cap can be seen. listAll
+	// fails the check when a page holds more than page_size allows.
 	const n = 1005
 	e.registerMany(n)
-	for _, tc := range []struct{ pageSize, limit int }{{0, 100}, {1, 1}, {7, 7}, {100, 100}, {999, 999}, {1000, 1000}, {1001, 1000}, {1 << 30, 1000}} {
-		total, _ := e.pages(&pb.ListTrajectoriesRequest{PageSize: int32(tc.pageSize)}, tc.limit)
-		e.that(total == n, "ListTrajectories with page_size %d returned %d trajectories over all pages, want %d", tc.pageSize, total, n)
+	for _, pageSize := range []int32{0, 1, 7, 100, 999, 1000, 1001, 1 << 30} {
+		total := len(e.listAll(&pb.ListTrajectoriesRequest{PageSize: pageSize}))
+		e.that(total == n, "ListTrajectories with page_size %d returned %d trajectories over all pages, want %d", pageSize, total, n)
 	}
 	for _, pageSize := range []int32{-1, -1000} {
 		_, err := e.list(&pb.ListTrajectoriesRequest{PageSize: pageSize})
@@ -361,6 +333,7 @@ func checkListPaging(e *env) {
 	const n = 57
 	e.registerMany(n)
 	e.mustFinish("t00003", completed)
+	// listAll fails the check when a trajectory comes twice.
 	for _, tc := range []struct {
 		what string
 		req  *pb.ListTrajectoriesRequest
@@ -370,23 +343,17 @@ func checkListPaging(e *env) {
 		{"a label filter", &pb.ListTrajectoriesRequest{PageSize: 4, Labels: map[string]string{"parity": "1"}}, n / 2},
 		{"a label and a status filter", &pb.ListTrajectoriesRequest{PageSize: 3, Labels: map[string]string{"parity": "0"}, Statuses: []pb.TrajectoryStatus{pending}}, n/2 + 1},
 		{"a page size that divides the number of matches", &pb.ListTrajectoriesRequest{PageSize: 19}, n},
-		{"one page", &pb.ListTrajectoriesRequest{PageSize: 100}, n},
+		{"a page size above the number of matches", &pb.ListTrajectoriesRequest{PageSize: 1000}, n},
+		{"no match", &pb.ListTrajectoriesRequest{Labels: map[string]string{"parity": "none"}}, 0},
 	} {
-		total, pages := e.pages(tc.req, int(tc.req.GetPageSize()))
+		total := len(e.listAll(tc.req))
 		e.that(total == tc.want, "following the page tokens of ListTrajectories with %s returned %d trajectories, want %d", tc.what, total, tc.want)
-		e.that(pages >= (tc.want+int(tc.req.GetPageSize())-1)/int(tc.req.GetPageSize()), "ListTrajectories with %s ended after %d pages", tc.what, pages)
 	}
-	// A listing that fits one page has no next page token.
-	resp, err := e.list(&pb.ListTrajectoriesRequest{PageSize: 1000})
-	e.ok(err, "ListTrajectories")
-	e.that(len(resp.GetSummaries()) == n && resp.GetNextPageToken() == "", "ListTrajectories with every match on one page returned %d summaries and the next page token %q", len(resp.GetSummaries()), resp.GetNextPageToken())
-	resp, err = e.list(&pb.ListTrajectoriesRequest{Labels: map[string]string{"parity": "none"}})
-	e.ok(err, "ListTrajectories")
-	e.that(len(resp.GetSummaries()) == 0 && resp.GetNextPageToken() == "", "ListTrajectories with no match returned %d summaries and the next page token %q", len(resp.GetSummaries()), resp.GetNextPageToken())
-	// A string that is not a page token is refused.
-	resp, err = e.list(&pb.ListTrajectoriesRequest{PageSize: 10})
+	// A page of at most 10 cannot hold all 57, so it is not the last one.
+	resp, err := e.list(&pb.ListTrajectoriesRequest{PageSize: 10})
 	e.ok(err, "ListTrajectories")
 	e.that(resp.GetNextPageToken() != "", "ListTrajectories with more matches than page_size returned no next page token")
+	// A string that is not a page token is refused.
 	for what, token := range map[string]string{
 		"a made-up string":                "this is not a page token",
 		"a real token with text after it": resp.GetNextPageToken() + " and more",

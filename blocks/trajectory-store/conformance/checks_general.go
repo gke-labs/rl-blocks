@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -367,10 +366,9 @@ func checkExtraOnlyOnRequest(e *env) {
 	e.ok(err, "GetSummaries")
 	e.that(len(found.GetSummaries()) == 1, "GetSummaries returned %d summaries, want 1", len(found.GetSummaries()))
 	has(found.GetSummaries()[0], "GetSummaries with include_extra")
-	listed, err := e.list(&pb.ListTrajectoriesRequest{})
-	e.ok(err, "ListTrajectories")
-	e.that(len(listed.GetSummaries()) == 1, "ListTrajectories returned %d summaries, want 1", len(listed.GetSummaries()))
-	none(listed.GetSummaries()[0], "ListTrajectories")
+	listed := e.listAll(&pb.ListTrajectoriesRequest{})
+	e.that(len(listed) == 1, "ListTrajectories returned %d summaries, want 1", len(listed))
+	none(listed[0], "ListTrajectories")
 }
 
 func checkTimes(e *env) {
@@ -519,9 +517,10 @@ func checkNameLength(e *env) {
 	found, err := e.c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: []string{id}, SampleKeys: []string{key}})
 	e.ok(err, "GetSummaries with an id and a sample key of 256 bytes")
 	e.that(len(found.GetSummaries()) == 1, "GetSummaries by an id and a sample key of 256 bytes returned %d summaries, want 1", len(found.GetSummaries()))
-	listed, err := e.c.ListTrajectories(ctx, &pb.ListTrajectoriesRequest{RunId: run, TaskId: task, GroupId: group, Labels: labels})
-	e.ok(err, "ListTrajectories with filters of 256 bytes")
-	e.that(len(listed.GetSummaries()) == 1, "ListTrajectories with filters of 256 bytes returned %d summaries, want 1", len(listed.GetSummaries()))
+	inLongRun := *e
+	inLongRun.run = run
+	listed := inLongRun.listAll(&pb.ListTrajectoriesRequest{TaskId: task, GroupId: group, Labels: labels})
+	e.that(len(listed) == 1, "ListTrajectories with a run id and filters of 256 bytes returned %d summaries, want 1", len(listed))
 
 	// Past the minimum, an implementation accepts the value or refuses it
 	// with RESOURCE_EXHAUSTED.
@@ -563,10 +562,16 @@ func checkLabelCount(e *env) {
 	sum = e.mustRegister("b", &pb.RegisterTrajectoryRequest{Labels: labels(0, 32)})
 	e.that(len(sum.GetLabels()) == 32, "after a call with 32 labels the trajectory carries %d labels, want 32", len(sum.GetLabels()))
 	e.that(len(e.listAll(&pb.ListTrajectoriesRequest{Labels: labels(0, 32)})) == 2, "ListTrajectories with 32 labels as a filter did not return the 2 trajectories that carry them")
+	// TS-15 limits the labels on a trajectory, not in a filter. A filter
+	// with more labels than any trajectory carries matches nothing, unless
+	// the implementation has a limit of its own for it.
+	resp, err := e.list(&pb.ListTrajectoriesRequest{Labels: labels(0, 40)})
+	e.code(err, "ListTrajectories with 40 labels as a filter", codes.OK, codes.ResourceExhausted)
+	e.that(len(resp.GetSummaries()) == 0, "ListTrajectories with 40 labels as a filter returned %d trajectories, and none carries them", len(resp.GetSummaries()))
 
 	// Past the minimum, an implementation accepts the labels or refuses
 	// them with RESOURCE_EXHAUSTED, and a refusal changes nothing.
-	_, err := e.register("a", &pb.RegisterTrajectoryRequest{Labels: labels(32, 33)})
+	_, err = e.register("a", &pb.RegisterTrajectoryRequest{Labels: labels(32, 33)})
 	e.code(err, "RegisterTrajectory with a label 33", codes.OK, codes.ResourceExhausted)
 	if err != nil {
 		e.that(len(e.summary("a").GetLabels()) == 32, "a RegisterTrajectory refused with RESOURCE_EXHAUSTED changed the labels")
@@ -711,9 +716,8 @@ func restartVerify(e *env) {
 	found, err := e.summaries(&pb.GetSummariesRequest{SampleKeys: []string{"restart-key"}, TrajectoryIds: []string{"finished"}})
 	e.ok(err, "GetSummaries")
 	e.that(len(found.GetSummaries()) == 2, "GetSummaries found %d of the 2 trajectories after the restart", len(found.GetSummaries()))
-	ids := e.listAll(&pb.ListTrajectoriesRequest{})
-	sort.Strings(ids)
-	e.that(fmt.Sprint(ids) == "[finished open]", "ListTrajectories returned %v after the restart, want [finished open]", ids)
+	ids := e.listIDs(&pb.ListTrajectoriesRequest{})
+	e.that(ids == "[finished open]", "ListTrajectories returned %s after the restart, want [finished open]", ids)
 
 	// Tokens mean after the restart what they meant before it. Replacing
 	// the last turn with itself keeps this phase repeatable.
