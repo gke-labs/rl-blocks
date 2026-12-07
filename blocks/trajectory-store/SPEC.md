@@ -55,14 +55,25 @@ This is why describing a trajectory and writing its turns are separate calls, an
 
 | # | Requirement | Checked |
 |---|---|---|
-| TS-1 | Every call must reject an empty `run_id`, and every call on one trajectory must reject an empty `trajectory_id`, with `INVALID_ARGUMENT`. A NUL character in any of these must be rejected the same way, wherever a request carries one: a run id, a trajectory id, a sample key, a task id, a group id, a label key, a label value or a checkpoint reference | yes |
-| TS-2 | A write that returned success must survive a restart of the implementation | restart |
+| TS-1 | Every call must reject an empty `run_id`, every call on one trajectory must reject an empty `trajectory_id`, and an empty label key must be rejected wherever a request carries one, all with `INVALID_ARGUMENT`. A NUL character must be rejected the same way in any of the strings listed under "Strings" below | yes |
+| TS-2 | A write that returned success must survive a restart of the implementation. That includes a restart it did not shut down cleanly for, and a restart of its storage | restart |
 | TS-3 | Reads and writes of one trajectory must be strongly consistent: a call that starts after a write returned success must see that write | yes |
-| TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. The store must not interpret messages, tokens or `extra` data | yes |
+| TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. The store must not interpret messages, tokens or `extra` data. It reads them only as far as TS-1 and the limits need | yes |
 | TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE`. The one exception is a request message too large to be received: it may give `RESOURCE_EXHAUSTED` before anything in it is checked | yes |
 | TS-6 | A call that fails must change nothing | yes |
 | TS-7 | A summary must carry the trajectory's `extra` data only in the response to a read that set `include_extra`. Responses to writes must never carry it | yes |
 | TS-8 | `create_time` of a trajectory must be set when it is created and never change. `update_time` must never be earlier than `create_time` and must never move backwards. The store sets all times and ignores any a caller sends | yes |
+
+### Strings
+
+A request carries two kinds of strings.
+
+| Kind | Strings | Rule |
+|---|---|---|
+| Names | Run id, trajectory id, sample key, task id, group id, label key, label value, checkpoint reference, outcome, a turn's `policy_version` and `model`, and in a message its `role`, `name` and `tool_call_id` and the `id` and `name` of its tool calls | Must not hold a NUL character (TS-1) |
+| Content | The `content` of a message, the `arguments` of a tool call and the `error` of a turn | May hold any characters, NUL included. So may the bytes of `extra` data |
+
+Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives.
 
 ## Limits
 
@@ -73,10 +84,14 @@ An implementation must accept at least the following. It may accept more. A requ
 | TS-10 | Size of one request or response message | 32 MiB | yes |
 | TS-11 | Size of one turn, serialized | 16 MiB | yes |
 | TS-12 | Total size of a trajectory's `extra` data, keys plus values | 16 MiB | yes |
-| TS-13 | Length of a run id, a trajectory id, a task id, a group id, a sample key, a label key or a label value, in bytes of UTF-8 | 256 | yes |
+| TS-13 | Length of a run id, a trajectory id, a task id, a group id, a sample key, a label key, a label value, or a turn's `policy_version` or `model`, in bytes of UTF-8 | 256 | yes |
 | TS-14 | Turns in one trajectory | 10,000 | no |
 | TS-15 | Labels on one trajectory | 32 | yes |
-| TS-16 | Ids plus sample keys in one `GetSummaries` call | 1000 | yes |
+| TS-16 | Non-empty ids plus non-empty sample keys in one `GetSummaries` call | 1000 | yes |
+| TS-17 | Length of a checkpoint reference or an outcome, in bytes of UTF-8 | 4096 | yes |
+| TS-18 | Checkpoints on one trajectory | 100 | yes |
+
+An implementation that limits TS-13, TS-15, TS-17 and TS-18 keeps every summary small enough to send, whatever callers store.
 
 Callers must configure their gRPC client to send and receive messages of the size they use. Many clients default to 4 MiB.
 
@@ -110,13 +125,13 @@ Stores one turn.
 
 | # | Requirement | Checked |
 |---|---|---|
-| TS-40 | A request with no write token, or with no turn, must fail with `INVALID_ARGUMENT` whatever the state of the trajectory | yes |
+| TS-40 | A request with no write token, with no turn, or with a negative turn index must fail with `INVALID_ARGUMENT` whatever the state of the trajectory | yes |
 | TS-41 | A trajectory that does not exist must give `NOT_FOUND` | yes |
 | TS-42 | A finished trajectory must give `FAILED_PRECONDITION` | yes |
 | TS-43 | A token that is not the trajectory's current token must give `ABORTED`. That includes a string that was never a token | yes |
 | TS-44 | A turn whose index equals the number of turns stored must be appended. The response must carry the new number of turns | yes |
 | TS-45 | A turn whose index is the last stored index must replace that turn. The number of turns must not change. Checkpoints recorded for that number of turns must be dropped, since they no longer match | yes |
-| TS-46 | Any other index must give `OUT_OF_RANGE` | yes |
+| TS-46 | Any other index that is not negative must give `OUT_OF_RANGE` | yes |
 | TS-47 | The turn's `create_time` must be the time the store last wrote that turn | yes |
 | TS-48 | Whatever callers do at the same time, the stored turns of a trajectory must always be numbered 0 to n-1 with none missing, and every stored turn must have been written with the token that was current at that moment | stress |
 
@@ -177,7 +192,7 @@ Looks up specific trajectories.
 
 | # | Requirement | Checked |
 |---|---|---|
-| TS-100 | The response must hold every trajectory of the run whose id is in `trajectory_ids` or whose non-empty sample key is in `sample_keys`, and whose status is in `statuses` when that is not empty. Each must appear once, ordered by `create_time` and then by trajectory id | yes |
+| TS-100 | The response must hold every trajectory of the run whose id is in `trajectory_ids` or whose non-empty sample key is in `sample_keys`, and whose status is in `statuses` when that is not empty. Each must appear once, ordered by `create_time` and then by trajectory id. The order of ids is the order of their UTF-8 bytes | yes |
 | TS-101 | Each non-empty id and key in the request that matched no returned trajectory must be listed once as missing, in the order of the request. Empty strings must be ignored | yes |
 | TS-102 | A status filter that holds `UNSPECIFIED` or an unknown value must give `INVALID_ARGUMENT` | yes |
 
