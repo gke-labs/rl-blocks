@@ -150,6 +150,7 @@ type Tx interface {
 | Blobs come back byte for byte | Requirement TS-4 |
 | `Find` filters and orders exactly as described | Requirements TS-100 and TS-101 |
 | `List` returns each matching record once across its cursors | Requirement TS-112 |
+| Times come back to the microsecond. The core produces none finer | Requirements TS-8 and TS-100 |
 
 ### How the core uses it
 
@@ -166,6 +167,7 @@ type Tx interface {
 | `server.ErrBadCursor` from `List` | `INVALID_ARGUMENT` |
 | An error that carries a gRPC status | That status. Use it when you know the right code, such as `INVALID_ARGUMENT` for data your storage cannot hold |
 | An error wrapped with `server.Unavailable(err)` | `UNAVAILABLE`, which tells callers to retry. Use it for lost connections and timeouts |
+| An error that wraps `context.Canceled` or `context.DeadlineExceeded` | `CANCELLED` or `DEADLINE_EXCEEDED`, whatever else the error carries. The caller gave up, the storage did not fail |
 | Any other error | `INTERNAL` |
 
 ### Serving it
@@ -184,17 +186,18 @@ go run ./cmd/trajectory-store-conformance --target HOST:PORT
 
 The image built from [`images/trajectory-store`](../../images/trajectory-store) also carries it as `/trajectory-store-conformance`.
 
-It runs one check per requirement of the spec and prints which passed and which failed. Add `--json` for a report a program can read. Each result names its requirement, for example `TS-43`. The suite connects without TLS or credentials. It writes under a run id of its own each time and leaves that data behind, since the interface has no delete call. Point it at a store you can discard.
+It runs one check per requirement of the spec and prints which passed, which failed and which were not checked. Add `--json` for a report a program can read. Each result names its requirement, for example `TS-43`. The command exits with a status other than 0 when a check fails. The suite connects without TLS or credentials. It writes under a run id of its own each time and leaves that data behind, since the interface has no delete call. Point it at a store you can discard.
 
 | Flag | Meaning |
 |---|---|
 | `--target` | Address of the implementation |
-| `--profile` | `core` or `durable`. The default is `core` |
+| `--profile` | `core` or `durable`. The default is `core`. A restart phase selects `durable` |
 | `--json` | Print the report as JSON |
 | `--restart-phase` | `write` or `verify`, for the restart check below |
-| `--run-id` | The run id the two restart phases share |
+| `--run-id` | The run id the two restart phases share. Use a new one for each pair of runs |
+| `--timeout` | How long the whole run may take. The default is 30 minutes |
 
-The durable profile adds the restart check (TS-2). It takes two steps, with a restart of your implementation in between:
+The durable profile adds the restart check (TS-2). It takes two steps, with a restart of your implementation in between. The write step only stores the data of the restart check. The verify step checks that data and runs every other check, so its report is the report of the durable profile.
 
 ```bash
 go run ./cmd/trajectory-store-conformance --target HOST:PORT --restart-phase write --run-id R
@@ -210,6 +213,8 @@ func TestConformance(t *testing.T) {
 	conformance.RunT(t, client)
 }
 ```
+
+`RunT` checks the core profile and reports each requirement as a subtest. `conformance.StartT(t, impl)` serves a `pb.TrajectoryStoreServer` on a local port for the length of the test and returns a client for it.
 
 An implementation conforms to a profile of `v1alpha1` when every check of that profile passes.
 

@@ -55,11 +55,11 @@ This is why describing a trajectory and writing its turns are separate calls, an
 
 | # | Requirement | Checked |
 |---|---|---|
-| TS-1 | Every call must reject an empty `run_id`, and every call on one trajectory must reject an empty `trajectory_id`, with `INVALID_ARGUMENT`. A string that contains a NUL character must be rejected the same way | yes |
+| TS-1 | Every call must reject an empty `run_id`, and every call on one trajectory must reject an empty `trajectory_id`, with `INVALID_ARGUMENT`. A NUL character in any of these must be rejected the same way, wherever a request carries one: a run id, a trajectory id, a sample key, a task id, a group id, a label key, a label value or a checkpoint reference | yes |
 | TS-2 | A write that returned success must survive a restart of the implementation | restart |
 | TS-3 | Reads and writes of one trajectory must be strongly consistent: a call that starts after a write returned success must see that write | yes |
 | TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. The store must not interpret messages, tokens or `extra` data | yes |
-| TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE` | yes |
+| TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE`. The one exception is a request message too large to be received: it may give `RESOURCE_EXHAUSTED` before anything in it is checked | yes |
 | TS-6 | A call that fails must change nothing | yes |
 | TS-7 | A summary must carry the trajectory's `extra` data only in the response to a read that set `include_extra`. Responses to writes must never carry it | yes |
 | TS-8 | `create_time` of a trajectory must be set when it is created and never change. `update_time` must never be earlier than `create_time` and must never move backwards. The store sets all times and ignores any a caller sends | yes |
@@ -72,8 +72,8 @@ An implementation must accept at least the following. It may accept more. A requ
 |---|---|---|---|
 | TS-10 | Size of one request or response message | 32 MiB | yes |
 | TS-11 | Size of one turn, serialized | 16 MiB | yes |
-| TS-12 | Total size of a trajectory's `extra` data | 16 MiB | yes |
-| TS-13 | Length of an id, a sample key, a label key or a label value, in bytes of UTF-8 | 256 | yes |
+| TS-12 | Total size of a trajectory's `extra` data, keys plus values | 16 MiB | yes |
+| TS-13 | Length of a run id, a trajectory id, a task id, a group id, a sample key, a label key or a label value, in bytes of UTF-8 | 256 | yes |
 | TS-14 | Turns in one trajectory | 10,000 | no |
 | TS-15 | Labels on one trajectory | 32 | yes |
 | TS-16 | Ids plus sample keys in one `GetSummaries` call | 1000 | yes |
