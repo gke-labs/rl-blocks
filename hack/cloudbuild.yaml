@@ -13,8 +13,9 @@
 # limitations under the License.
 
 # Generates the Go and Python code from the proto file, builds, tests against a
-# real PostgreSQL, builds the image and checks the running store with both
-# clients. Run from the repository root:
+# real PostgreSQL, builds the image, runs the conformance suite against the
+# store on each backend, and checks the Python client. Run from the
+# repository root:
 #
 #   gcloud builds submit --config hack/cloudbuild.yaml \
 #     --substitutions=_IMAGE=<registry>/trajectory-store,_GEN_BUCKET=<bucket>/<prefix> .
@@ -46,7 +47,7 @@ steps:
           proto/rl_blocks/trajectory_store/v1alpha1/trajectory_store.proto
         go mod tidy
         go version
-        test -z "$(gofmt -l api cmd internal | tee /dev/stderr)"
+        test -z "$(gofmt -l api cmd blocks | tee /dev/stderr)"
         go vet ./...
         go build ./...
 
@@ -89,24 +90,36 @@ steps:
     args:
       - -ceu
       - |
+        # One store on PostgreSQL and one that keeps everything in memory.
         docker run -d --network cloudbuild --name store \
           -e TRAJECTORY_STORE_POSTGRES_URL=postgres://postgres:test@pg:5432/postgres ${_IMAGE}:${BUILD_ID}
+        docker run -d --network cloudbuild --name store-memory ${_IMAGE}:${BUILD_ID} --backend memory
         sleep 5
         docker logs store
+        docker logs store-memory
 
-  - id: go-client-check
+  - id: conformance-postgres
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
     args:
       - -ceu
       - |
-        docker run --rm --network cloudbuild --entrypoint /trajectory-store-check ${_IMAGE}:${BUILD_ID} \
-          --target store:9090 --phase write --run-id ci-${BUILD_ID}
-        # Restart the store between writing and verifying.
+        # The durable profile: the store is restarted between the two phases.
+        docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
+          --target store:9090 --restart-phase write --run-id ci-${BUILD_ID}
         docker restart store
         sleep 5
-        docker run --rm --network cloudbuild --entrypoint /trajectory-store-check ${_IMAGE}:${BUILD_ID} \
-          --target store:9090 --phase verify --run-id ci-${BUILD_ID}
+        docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
+          --target store:9090 --restart-phase verify --run-id ci-${BUILD_ID}
+
+  - id: conformance-memory
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
+          --target store-memory:9090 --profile core
 
   - id: python-client-check
     name: python:3.12-slim
@@ -114,13 +127,18 @@ steps:
     args:
       - -ceu
       - |
-        # Once with the oldest supported runtime, once with the newest.
+        # Once with the oldest supported runtime, once with the newest, each
+        # against both stores.
         python -m venv /venv-floor && /venv-floor/bin/pip install -q ./python grpcio==${_GRPCIO_TOOLS_VERSION} "protobuf<7"
         /venv-floor/bin/pip freeze | grep -iE '^(grpcio|protobuf)=='
-        cd / && /venv-floor/bin/python /workspace/hack/python_client_check.py store:9090
-        cd /workspace && python -m venv /venv-latest && /venv-latest/bin/pip install -q --upgrade ./python grpcio protobuf
+        python -m venv /venv-latest && /venv-latest/bin/pip install -q --upgrade ./python grpcio protobuf
         /venv-latest/bin/pip freeze | grep -iE '^(grpcio|protobuf)=='
-        cd / && /venv-latest/bin/python /workspace/hack/python_client_check.py store:9090
+        cd /
+        for venv in /venv-floor /venv-latest; do
+          for target in store:9090 store-memory:9090; do
+            $venv/bin/python /workspace/hack/python_client_check.py $target
+          done
+        done
 
   - id: upload-generated
     name: gcr.io/cloud-builders/gsutil

@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Image for the trajectory store. Build from the repository root:
+# Image for the trajectory store. It also carries the conformance command.
+# Build from the repository root:
 #   docker build -f images/trajectory-store/Dockerfile -t trajectory-store .
 ARG GO_VERSION=1.27
 FROM golang:${GO_VERSION} AS build
@@ -21,10 +22,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY api/ api/
 COPY cmd/ cmd/
-COPY internal/ internal/
+COPY blocks/ blocks/
 RUN CGO_ENABLED=0 go build -trimpath -o /out/trajectory-store ./cmd/trajectory-store \
- && CGO_ENABLED=0 go build -trimpath -o /out/trajectory-store-check ./cmd/trajectory-store-check
+ && CGO_ENABLED=0 go build -trimpath -o /out/trajectory-store-conformance ./cmd/trajectory-store-conformance
 
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/trajectory-store /out/trajectory-store-check /
+COPY --from=build /out/trajectory-store /out/trajectory-store-conformance /
 ENTRYPOINT ["/trajectory-store"]

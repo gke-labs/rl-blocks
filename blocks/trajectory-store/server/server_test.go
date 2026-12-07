@@ -1,0 +1,239 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/memory"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/postgres"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/conformance"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/server"
+)
+
+// eachBackend runs a test once per backend of this repository. The memory
+// backend always runs. The PostgreSQL backend runs when TEST_POSTGRES_URL is
+// set, and must run when REQUIRE_POSTGRES is.
+func eachBackend(t *testing.T, test func(t *testing.T, backend server.Backend)) {
+	t.Run("memory", func(t *testing.T) {
+		test(t, memory.New())
+	})
+	t.Run("postgres", func(t *testing.T) {
+		url := os.Getenv("TEST_POSTGRES_URL")
+		if url == "" {
+			if os.Getenv("REQUIRE_POSTGRES") != "" {
+				t.Fatal("TEST_POSTGRES_URL is not set and REQUIRE_POSTGRES is")
+			}
+			t.Skip("TEST_POSTGRES_URL is not set")
+		}
+		backend, err := postgres.Open(context.Background(), url, "rl_blocks_test")
+		if err != nil {
+			t.Fatalf("open the PostgreSQL backend: %v", err)
+		}
+		t.Cleanup(backend.Close)
+		test(t, backend)
+	})
+}
+
+// The server core on each backend passes the conformance suite. This is the
+// test of everything a caller can observe.
+func TestConformance(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend server.Backend) {
+		conformance.RunT(t, conformance.StartT(t, server.New(backend)))
+	})
+}
+
+// Turns bounds a batch by count and by bytes, always returns a turn when one
+// remains, and skips none.
+func TestTurnBatches(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend server.Backend) {
+		ctx := context.Background()
+		key := server.Key{RunID: fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano()), TrajectoryID: "a"}
+		// Three small turns, one far over the byte bound, two small ones.
+		sizes := []int{1100, 1100, 1100, 10000, 1100, 1100}
+		err := backend.Update(ctx, key, func(tx server.Tx) error {
+			tx.Put(&server.Record{Key: key, Status: 1, CreateTime: time.Now(), Blob: []byte("{}")})
+			for i, size := range sizes {
+				payload := make([]byte, size)
+				payload[0] = byte(i)
+				tx.PutTurn(int32(i), payload)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batches := func(from int32, maxTurns int, maxBytes int64) string {
+			var counts []int
+			for next := from; ; {
+				turns, err := backend.Turns(ctx, key, next, maxTurns, maxBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(turns) == 0 {
+					return fmt.Sprint(counts)
+				}
+				for _, payload := range turns {
+					if len(payload) != sizes[next] || payload[0] != byte(next) {
+						t.Fatalf("position %d does not hold turn %d", next, next)
+					}
+					next++
+				}
+				counts = append(counts, len(turns))
+			}
+		}
+		for _, tc := range []struct {
+			from     int32
+			maxTurns int
+			maxBytes int64
+			want     string
+		}{
+			// A batch closes with the turn that takes it past the bound.
+			{0, 32, 3000, "[3 1 2]"},
+			{0, 2, 1 << 20, "[2 2 2]"},
+			{0, 32, 1 << 20, "[6]"},
+			{0, 32, 1, "[1 1 1 1 1 1]"},
+			{4, 32, 3000, "[2]"},
+			{6, 32, 3000, "[]"},
+		} {
+			if got := batches(tc.from, tc.maxTurns, tc.maxBytes); got != tc.want {
+				t.Errorf("from %d, at most %d turns and %d bytes: batches of %s, want %s", tc.from, tc.maxTurns, tc.maxBytes, got, tc.want)
+			}
+		}
+	})
+}
+
+// interrupted is a backend that runs a function after the first batch of
+// turns of a read, which is when a change can split a read in two.
+type interrupted struct {
+	server.Backend
+	batches        atomic.Int32
+	afterFirstRead func()
+}
+
+func (b *interrupted) Turns(ctx context.Context, key server.Key, from int32, maxTurns int, maxBytes int64) ([][]byte, error) {
+	turns, err := b.Backend.Turns(ctx, key, from, maxTurns, maxBytes)
+	if b.batches.Add(1) == 1 && b.afterFirstRead != nil {
+		b.afterFirstRead()
+	}
+	return turns, err
+}
+
+// A read that overlaps a replaced or dropped turn ends with ABORTED (TS-92).
+// A read that overlaps only appended turns succeeds. The conformance suite
+// cannot time a change to fall inside a read, so this is tested here.
+func TestReadNoticesChangedTurns(t *testing.T) {
+	defer server.SetTurnBatch(2, 1<<20)()
+	backend := &interrupted{Backend: memory.New()}
+	client := conformance.StartT(t, server.New(backend))
+	ctx := context.Background()
+
+	open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTurn := func(index int32, version string) {
+		_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(),
+			Turn: &pb.Turn{Index: index, PolicyVersion: version}})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	for i := int32(0); i < 5; i++ {
+		appendTurn(i, "v1")
+	}
+	// read reads the whole trajectory, with change run after the first batch.
+	read := func(change func()) (int, error) {
+		backend.afterFirstRead = change
+		backend.batches.Store(0)
+		stream, err := client.GetTrajectory(ctx, &pb.GetTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
+		if err != nil {
+			return 0, err
+		}
+		turns := 0
+		for {
+			item, err := stream.Recv()
+			if err == io.EOF {
+				return turns, nil
+			}
+			if err != nil {
+				return turns, err
+			}
+			if item.GetTurn() != nil {
+				turns++
+			}
+		}
+	}
+
+	if n, err := read(nil); err != nil || n != 5 {
+		t.Fatalf("an undisturbed read returned %d turns and %v, want 5 turns", n, err)
+	}
+	if n, err := read(func() { appendTurn(5, "v1") }); err != nil || n < 5 {
+		t.Fatalf("a read that overlapped an append returned %d turns and %v, want success", n, err)
+	}
+	if _, err := read(func() { appendTurn(5, "v2") }); status.Code(err) != codes.Aborted {
+		t.Fatalf("a read that overlapped a replaced turn returned %v, want ABORTED", err)
+	}
+	truncate := func() {
+		if _, err := client.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 1}); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := read(truncate); status.Code(err) != codes.Aborted {
+		t.Fatalf("a read that overlapped a truncation returned %v, want ABORTED", err)
+	}
+	if n, err := read(nil); err != nil || n != 1 {
+		t.Fatalf("a read after the changes returned %d turns and %v, want 1 turn", n, err)
+	}
+}
+
+// The core turns what a backend returns into the status a caller sees.
+func TestBackendErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"marked unavailable", server.Unavailable(errors.New("connection refused")), codes.Unavailable},
+		{"marked unavailable and wrapped", fmt.Errorf("read: %w", server.Unavailable(errors.New("connection reset"))), codes.Unavailable},
+		{"a status", status.Error(codes.InvalidArgument, "bad data"), codes.InvalidArgument},
+		{"anything else", errors.New("unexpected"), codes.Internal},
+		{"a cursor of another backend", server.ErrBadCursor, codes.InvalidArgument},
+		{"cancelled", context.Canceled, codes.Canceled},
+		{"cancelled, seen as an outage", server.Unavailable(fmt.Errorf("query: %w", context.Canceled)), codes.Canceled},
+		{"deadline", server.Unavailable(context.DeadlineExceeded), codes.DeadlineExceeded},
+	} {
+		if got := status.Code(server.ToStatus(tc.err)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if server.ToStatus(nil) != nil {
+		t.Error("no error was turned into a status")
+	}
+	if server.Unavailable(nil) != nil {
+		t.Error("Unavailable made an error out of none")
+	}
+}
