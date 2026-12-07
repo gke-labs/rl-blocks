@@ -60,10 +60,15 @@ type Checkpoint struct {
 
 // Query selects records of one run for Find.
 type Query struct {
+	// IDs and SampleKeys hold no empty string. They may hold duplicates.
 	IDs        []string
 	SampleKeys []string
 	Statuses   []int32 // empty means any status
-	WithExtra  bool
+	// WithExtra asks for the extra data of every record found.
+	WithExtra bool
+	// MaxExtraBytes bounds the extra data that Find may return in total. It
+	// applies when WithExtra is set.
+	MaxExtraBytes int64
 }
 
 // Filter selects records of one run for List. Every field that is set must match.
@@ -74,7 +79,15 @@ type Filter struct {
 	Labels   map[string]string // every one of these must be on the record
 }
 
-// Backend stores trajectories for the server core.
+// Backend stores trajectories for the server core. It applies no rule of
+// the specification.
+//
+// Who owns what is passed: a backend never changes what it is given, and
+// keeps no reference to it after the call that received it returns. For a
+// Tx that call is Update. To keep something longer, it copies. What a
+// backend returns belongs to the caller, who may change it.
+//
+// Times are kept to the microsecond. The core produces none finer.
 type Backend interface {
 	// Update applies fn to one trajectory. What fn changes through tx takes
 	// effect all together when Update returns nil, and is durable then.
@@ -90,36 +103,51 @@ type Backend interface {
 
 	// Find returns the records of a run whose trajectory id is in q.IDs or
 	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses.
-	// Each record once, ordered by CreateTime and then by trajectory id.
+	// Each record once, ordered by CreateTime and then by the bytes of the
+	// trajectory id. When q.WithExtra is set and the extra data of those
+	// records adds up to more than q.MaxExtraBytes, Find returns ErrTooLarge
+	// and does not load that data.
 	Find(ctx context.Context, runID string, q Query) ([]*Record, error)
 
 	// List returns up to limit records of a run that match f, and a cursor
 	// for the records after them, or an empty cursor at the end. The order
 	// and the content of the cursor are the backend's choice. A cursor it
-	// did not issue gives ErrBadCursor.
+	// did not issue gives ErrBadCursor, whatever the filter.
 	List(ctx context.Context, runID string, f Filter, cursor string, limit int) (records []*Record, next string, err error)
 
 	// Turns returns stored turns in index order, starting at index from. It
 	// returns at most maxTurns, stops after the turn that takes the total
-	// past maxBytes, and returns at least one turn when any remain.
+	// past maxBytes, and returns at least one turn when any remain. It
+	// returns no turn and no error when none remain or the trajectory does
+	// not exist.
 	Turns(ctx context.Context, key Key, from int32, maxTurns int, maxBytes int64) ([][]byte, error)
 
 	// Ping reports whether the storage is reachable.
 	Ping(ctx context.Context) error
+	// Close releases what the backend holds. No call follows it.
 	Close()
 }
 
-// Tx is one trajectory during Update.
+// Tx is one trajectory during Update. Its methods only record changes, which
+// is why they return no error. The changes apply in the order of the calls
+// when the callback returns nil. A callback that changes a trajectory that
+// does not exist calls Put.
 type Tx interface {
 	// Record returns the stored record with its checkpoints and without its
-	// extra data, or nil when the trajectory does not exist.
+	// extra data, or nil when the trajectory does not exist. It returns the
+	// state from before the Update, whatever the callback has changed.
 	Record() *Record
-	// Put creates the record or replaces its indexed fields and blob.
+	// Put creates the record or replaces its indexed fields and blob. Extra
+	// and Checkpoints of the record are ignored.
 	Put(rec *Record)
+	// SetExtra replaces the extra data. Nil or empty clears it.
 	SetExtra(extra []byte)
+	// PutTurn stores the turn at index, replacing one that is there.
 	PutTurn(index int32, payload []byte)
 	// DeleteTurnsFrom drops every turn at or after index.
 	DeleteTurnsFrom(index int32)
+	// PutCheckpoint stores the checkpoint for numTurns, replacing one that
+	// is there.
 	PutCheckpoint(numTurns int32, reference string, createTime time.Time)
 	// DeleteCheckpointsFrom drops every checkpoint at or above numTurns.
 	DeleteCheckpointsFrom(numTurns int32)
@@ -130,6 +158,9 @@ var (
 	ErrNotFound = errors.New("trajectory not found")
 	// ErrBadCursor is what List returns for a cursor it did not issue.
 	ErrBadCursor = errors.New("not a cursor of this backend")
+	// ErrTooLarge is what Find returns when the extra data asked for is
+	// more than Query.MaxExtraBytes.
+	ErrTooLarge = errors.New("the extra data found is larger than the limit")
 )
 
 // unavailableError marks a storage failure that a retry may get past.

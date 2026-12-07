@@ -147,67 +147,126 @@ func (b *interrupted) Turns(ctx context.Context, key server.Key, from int32, max
 // cannot time a change to fall inside a read, so this is tested here.
 func TestReadNoticesChangedTurns(t *testing.T) {
 	defer server.SetTurnBatch(2, 1<<20)()
-	backend := &interrupted{Backend: memory.New()}
-	client := conformance.StartT(t, server.New(backend))
-	ctx := context.Background()
+	eachBackend(t, func(t *testing.T, inner server.Backend) {
+		backend := &interrupted{Backend: inner}
+		client := conformance.StartT(t, server.New(backend))
+		ctx := context.Background()
+		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
 
-	open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	appendTurn := func(index int32, version string) {
-		_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(),
-			Turn: &pb.Turn{Index: index, PolicyVersion: version}})
+		open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: "a"})
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
-	}
-	for i := int32(0); i < 5; i++ {
-		appendTurn(i, "v1")
-	}
-	// read reads the whole trajectory, with change run after the first batch.
-	read := func(change func()) (int, error) {
-		backend.afterFirstRead = change
-		backend.batches.Store(0)
-		stream, err := client.GetTrajectory(ctx, &pb.GetTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
-		if err != nil {
-			return 0, err
-		}
-		turns := 0
-		for {
-			item, err := stream.Recv()
-			if err == io.EOF {
-				return turns, nil
-			}
+		appendTurn := func(index int32, version string) {
+			_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(),
+				Turn: &pb.Turn{Index: index, PolicyVersion: version}})
 			if err != nil {
-				return turns, err
-			}
-			if item.GetTurn() != nil {
-				turns++
+				t.Error(err)
 			}
 		}
-	}
+		for i := int32(0); i < 5; i++ {
+			appendTurn(i, "v1")
+		}
+		// read reads the whole trajectory, with change run after the first batch.
+		read := func(change func()) (int, error) {
+			backend.afterFirstRead = change
+			backend.batches.Store(0)
+			stream, err := client.GetTrajectory(ctx, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a"})
+			if err != nil {
+				return 0, err
+			}
+			turns := 0
+			for {
+				item, err := stream.Recv()
+				if err == io.EOF {
+					return turns, nil
+				}
+				if err != nil {
+					return turns, err
+				}
+				if item.GetTurn() != nil {
+					turns++
+				}
+			}
+		}
 
-	if n, err := read(nil); err != nil || n != 5 {
-		t.Fatalf("an undisturbed read returned %d turns and %v, want 5 turns", n, err)
-	}
-	if n, err := read(func() { appendTurn(5, "v1") }); err != nil || n < 5 {
-		t.Fatalf("a read that overlapped an append returned %d turns and %v, want success", n, err)
-	}
-	if _, err := read(func() { appendTurn(5, "v2") }); status.Code(err) != codes.Aborted {
-		t.Fatalf("a read that overlapped a replaced turn returned %v, want ABORTED", err)
-	}
-	truncate := func() {
-		if _, err := client.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 1}); err != nil {
-			t.Error(err)
+		if n, err := read(nil); err != nil || n != 5 {
+			t.Fatalf("an undisturbed read returned %d turns and %v, want 5 turns", n, err)
 		}
+		if n, err := read(func() { appendTurn(5, "v1") }); err != nil || n < 5 {
+			t.Fatalf("a read that overlapped an append returned %d turns and %v, want success", n, err)
+		}
+		if _, err := read(func() { appendTurn(5, "v2") }); status.Code(err) != codes.Aborted {
+			t.Fatalf("a read that overlapped a replaced turn returned %v, want ABORTED", err)
+		}
+		truncate := func() {
+			if _, err := client.TruncateTrajectory(ctx, &pb.TruncateTrajectoryRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(), NumTurnsToKeep: 1}); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := read(truncate); status.Code(err) != codes.Aborted {
+			t.Fatalf("a read that overlapped a truncation returned %v, want ABORTED", err)
+		}
+		if n, err := read(nil); err != nil || n != 1 {
+			t.Fatalf("a read after the changes returned %d turns and %v, want 1 turn", n, err)
+		}
+	})
+}
+
+// GetSummaries refuses, before it loads anything, extra data that would not
+// fit a response. The suite cannot see what a store loads, and making the
+// real limit overflow takes more data than a test should write.
+func TestExtraLargerThanAResponseIsRefused(t *testing.T) {
+	eachBackend(t, func(t *testing.T, inner server.Backend) {
+		backend := &countingFind{Backend: inner}
+		client := conformance.StartT(t, server.New(backend, server.MaxResponseBytes(1000)))
+		ctx := context.Background()
+		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
+		for _, id := range []string{"a", "b", "c"} {
+			if _, err := client.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: run, TrajectoryId: id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, id := range []string{"a", "b"} {
+			_, err := client.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: id,
+				Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Extra: map[string][]byte{"k": make([]byte, 600)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			ids          []string
+			includeExtra bool
+			want         codes.Code
+		}{
+			{[]string{"a", "c"}, true, codes.OK},
+			{[]string{"a", "b", "c"}, false, codes.OK},
+			{[]string{"a", "b", "c"}, true, codes.ResourceExhausted},
+		} {
+			_, err := client.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: tc.ids, IncludeExtra: tc.includeExtra})
+			if status.Code(err) != tc.want {
+				t.Errorf("GetSummaries of %v with include_extra %v: got %v, want %v", tc.ids, tc.includeExtra, err, tc.want)
+			}
+			if tc.want == codes.ResourceExhausted && backend.extraBytes != 0 {
+				t.Errorf("the backend returned %d bytes of extra data with its refusal", backend.extraBytes)
+			}
+		}
+	})
+}
+
+// countingFind is a backend that notes how much extra data Find returned last.
+type countingFind struct {
+	server.Backend
+	extraBytes int
+}
+
+func (b *countingFind) Find(ctx context.Context, runID string, q server.Query) ([]*server.Record, error) {
+	recs, err := b.Backend.Find(ctx, runID, q)
+	b.extraBytes = 0
+	for _, rec := range recs {
+		b.extraBytes += len(rec.Extra)
 	}
-	if _, err := read(truncate); status.Code(err) != codes.Aborted {
-		t.Fatalf("a read that overlapped a truncation returned %v, want ABORTED", err)
-	}
-	if n, err := read(nil); err != nil || n != 1 {
-		t.Fatalf("a read after the changes returned %d turns and %v, want 1 turn", n, err)
-	}
+	return recs, err
 }
 
 // The core turns what a backend returns into the status a caller sees.
@@ -222,6 +281,7 @@ func TestBackendErrors(t *testing.T) {
 		{"a status", status.Error(codes.InvalidArgument, "bad data"), codes.InvalidArgument},
 		{"anything else", errors.New("unexpected"), codes.Internal},
 		{"a cursor of another backend", server.ErrBadCursor, codes.InvalidArgument},
+		{"extra data over the budget", server.ErrTooLarge, codes.ResourceExhausted},
 		{"cancelled", context.Canceled, codes.Canceled},
 		{"cancelled, seen as an outage", server.Unavailable(fmt.Errorf("query: %w", context.Canceled)), codes.Canceled},
 		{"deadline", server.Unavailable(context.DeadlineExceeded), codes.DeadlineExceeded},

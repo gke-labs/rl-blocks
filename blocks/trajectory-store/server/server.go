@@ -21,8 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,16 +35,22 @@ import (
 )
 
 // The limits of this implementation. Each is the minimum that the
-// specification asks for (TS-11 to TS-16), so that a caller tested against
+// specification asks for (TS-11 to TS-18), so that a caller tested against
 // this store works with any other. A request beyond one of them gets
-// RESOURCE_EXHAUSTED. The size of a whole message (TS-10) is enforced by the
-// gRPC server that the core is registered on.
+// RESOURCE_EXHAUSTED. The size of a request message (TS-10) is enforced by
+// the gRPC server that the core is registered on.
 const (
-	maxTurnBytes  = 16 << 20
-	maxExtraBytes = 16 << 20
-	maxNameBytes  = 256
-	maxLabels     = 32
-	maxLookups    = 1000
+	maxTurnBytes   = 16 << 20
+	maxExtraBytes  = 16 << 20
+	maxNameBytes   = 256
+	maxTextBytes   = 4096
+	maxLabels      = 32
+	maxCheckpoints = 100
+	maxLookups     = 1000
+
+	// defaultMaxResponseBytes is the response size that TS-10 asks every
+	// implementation to be able to send.
+	defaultMaxResponseBytes = 32 << 20
 
 	defaultPageSize = 100
 	maxPageSize     = 1000
@@ -61,13 +67,28 @@ var (
 
 type core struct {
 	pb.UnimplementedTrajectoryStoreServer
-	backend Backend
+	backend          Backend
+	maxResponseBytes int64
+}
+
+// Option changes how New builds the service.
+type Option func(*core)
+
+// MaxResponseBytes tells the core the largest message the gRPC server it is
+// registered on can send. The core refuses a GetSummaries call whose extra
+// data would not fit, before it loads that data. The default is 32 MiB.
+func MaxResponseBytes(n int64) Option {
+	return func(c *core) { c.maxResponseBytes = n }
 }
 
 // New returns the TrajectoryStore service on top of a backend. The caller
 // registers it on a gRPC server and owns the backend.
-func New(backend Backend) pb.TrajectoryStoreServer {
-	return &core{backend: backend}
+func New(backend Backend, opts ...Option) pb.TrajectoryStoreServer {
+	c := &core{backend: backend, maxResponseBytes: defaultMaxResponseBytes}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 // checker collects what is wrong with a request before any storage is
@@ -98,21 +119,47 @@ func (c *checker) err() error {
 	return c.exhausted
 }
 
-// noNUL rejects a NUL character in a string that backends hold as text.
-// Some storage cannot hold one, and the answer must not depend on the
-// backend (TS-1).
+// noNUL rejects a NUL character in one of the strings that TS-1 lists. Some
+// storage cannot hold one, and the answer must not depend on the backend.
 func (c *checker) noNUL(field, value string) {
 	if strings.IndexByte(value, 0) >= 0 {
 		c.invalidf("%s must not contain a NUL character", field)
 	}
 }
 
-// name checks a string that backends index: an id, a sample key, a label key
-// or a label value.
-func (c *checker) name(field, value string) {
+// limited checks a string that is free of NUL and has a largest length.
+func (c *checker) limited(field, value string, limit int) {
 	c.noNUL(field, value)
-	if len(value) > maxNameBytes {
-		c.exhaustedf("%s is %d bytes long: the limit is %d", field, len(value), maxNameBytes)
+	if len(value) > limit {
+		c.exhaustedf("%s is %d bytes long: the limit is %d", field, len(value), limit)
+	}
+}
+
+// name checks one of the short strings of TS-13.
+func (c *checker) name(field, value string) {
+	c.limited(field, value, maxNameBytes)
+}
+
+// turn checks the strings of a turn that TS-1 keeps free of NUL. The
+// content of messages, the arguments of tool calls and the error text may
+// hold anything, and are not looked at.
+func (c *checker) turn(turn *pb.Turn) {
+	if turn.GetIndex() < 0 {
+		c.invalidf("the turn index must not be negative")
+	}
+	c.name("the turn's policy_version", turn.GetPolicyVersion())
+	c.name("the turn's model", turn.GetModel())
+	for _, msg := range append(slices.Clip(turn.GetInputMessages()), turn.GetOutput()) {
+		c.noNUL("a message role", msg.GetRole())
+		c.noNUL("a message name", msg.GetName())
+		c.noNUL("a message tool_call_id", msg.GetToolCallId())
+		for _, call := range msg.GetToolCalls() {
+			c.noNUL("a tool call id", call.GetId())
+			c.noNUL("a tool call name", call.GetName())
+		}
+	}
+	if size := proto.Size(turn); size > maxTurnBytes {
+		c.exhaustedf("the turn is %d bytes: the limit is %d", size, maxTurnBytes)
 	}
 }
 
@@ -143,6 +190,9 @@ func (c *checker) labels(labels map[string]string) {
 		c.exhaustedf("%d labels: the limit is %d on one trajectory", len(labels), maxLabels)
 	}
 	for k, v := range labels {
+		if k == "" {
+			c.invalidf("a label key must not be empty")
+		}
 		c.name("a label key", k)
 		c.name("a label value", v)
 	}
@@ -199,6 +249,8 @@ func toStatus(err error) error {
 		return nil
 	case errors.Is(err, ErrBadCursor):
 		return status.Error(codes.InvalidArgument, "page_token is not a page token of this store")
+	case errors.Is(err, ErrTooLarge):
+		return status.Error(codes.ResourceExhausted, "the extra data of the trajectories found is larger than a response can be: ask for fewer per call")
 	case errors.Is(err, context.Canceled):
 		// The caller gave up. That is not a storage outage, even when the
 		// backend saw it as a failed operation.
@@ -214,19 +266,13 @@ func toStatus(err error) error {
 
 // update runs one write call as one Backend.Update. fn gets the stored
 // record, or nil when the trajectory does not exist, and its decoded state.
-// It may change both freely: they are copies until it saves them.
+// It may change both freely: nothing is stored until it saves them.
 func (c *core) update(ctx context.Context, key Key, fn func(tx Tx, rec *Record, st *state, now time.Time) error) error {
 	return toStatus(c.backend.Update(ctx, key, func(tx Tx) error {
-		var (
-			rec *Record
-			st  = &state{}
-		)
-		if stored := tx.Record(); stored != nil {
-			copied := *stored
-			copied.Labels = maps.Clone(stored.Labels)
-			rec = &copied
+		rec, st := tx.Record(), &state{}
+		if rec != nil {
 			var err error
-			if st, err = decodeState(stored.Blob); err != nil {
+			if st, err = decodeState(rec.Blob); err != nil {
 				return err
 			}
 		}
@@ -384,8 +430,8 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 	}
 	if req.GetTurn() == nil {
 		chk.invalidf("turn is required")
-	} else if size := proto.Size(req.GetTurn()); size > maxTurnBytes {
-		chk.exhaustedf("the turn is %d bytes: the limit is %d", size, maxTurnBytes)
+	} else {
+		chk.turn(req.GetTurn())
 	}
 	if err := chk.err(); err != nil {
 		return nil, err
@@ -475,7 +521,7 @@ func (c *core) RecordCheckpoint(ctx context.Context, req *pb.RecordCheckpointReq
 	if req.GetReference() == "" {
 		chk.invalidf("reference is required")
 	}
-	chk.noNUL("reference", req.GetReference())
+	chk.limited("reference", req.GetReference(), maxTextBytes)
 	if req.GetNumTurns() < 0 {
 		chk.invalidf("num_turns must not be negative")
 	}
@@ -483,6 +529,12 @@ func (c *core) RecordCheckpoint(ctx context.Context, req *pb.RecordCheckpointReq
 		return nil, err
 	}
 	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
+		// The limit comes before the state of the trajectory (TS-5).
+		// Recording again for a number of turns adds no checkpoint.
+		if rec != nil && len(rec.Checkpoints) >= maxCheckpoints &&
+			!slices.ContainsFunc(rec.Checkpoints, func(cp Checkpoint) bool { return cp.NumTurns == req.GetNumTurns() }) {
+			return status.Errorf(codes.ResourceExhausted, "trajectory %q has %d checkpoints: the limit is %d", key.TrajectoryID, len(rec.Checkpoints), maxCheckpoints)
+		}
 		if err := writable(rec, st, key, req.GetWriteToken()); err != nil {
 			return err
 		}
@@ -506,6 +558,7 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 	if !finished(int32(req.GetStatus())) {
 		chk.invalidf("status must be COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED")
 	}
+	chk.limited("outcome", req.GetOutcome(), maxTextBytes)
 	extraBytes := 0
 	for k, v := range req.GetExtra() {
 		extraBytes += len(k) + len(v)
@@ -650,10 +703,7 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 	var chk checker
 	chk.runID(req.GetRunId())
 	statuses := chk.statuses(req.GetStatuses())
-	if n := len(req.GetTrajectoryIds()) + len(req.GetSampleKeys()); n > maxLookups {
-		chk.exhaustedf("%d trajectory ids and sample keys: the limit is %d per call", n, maxLookups)
-	}
-	// Empty strings are ignored (TS-101).
+	// Empty strings are ignored (TS-101), and do not count (TS-16).
 	wanted := func(field string, values []string) []string {
 		out := make([]string, 0, len(values))
 		for _, v := range values {
@@ -666,10 +716,14 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 	}
 	ids := wanted("a trajectory id", req.GetTrajectoryIds())
 	keys := wanted("a sample key", req.GetSampleKeys())
+	if n := len(ids) + len(keys); n > maxLookups {
+		chk.exhaustedf("%d trajectory ids and sample keys: the limit is %d per call", n, maxLookups)
+	}
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
-	recs, err := c.backend.Find(ctx, req.GetRunId(), Query{IDs: ids, SampleKeys: keys, Statuses: statuses, WithExtra: req.GetIncludeExtra()})
+	recs, err := c.backend.Find(ctx, req.GetRunId(), Query{IDs: ids, SampleKeys: keys, Statuses: statuses,
+		WithExtra: req.GetIncludeExtra(), MaxExtraBytes: c.maxResponseBytes})
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -717,6 +771,14 @@ func (c *core) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesReq
 		pageSize = defaultPageSize
 	case pageSize > maxPageSize:
 		pageSize = maxPageSize
+	}
+	if chk.invalid == nil && chk.exhausted != nil && req.GetPageToken() != "" {
+		// A page token that is not one is INVALID_ARGUMENT, which comes
+		// before RESOURCE_EXHAUSTED (TS-5). Only the backend can tell, and
+		// it is asked with a filter that is within every limit.
+		if _, _, err := c.backend.List(ctx, "", Filter{}, req.GetPageToken(), 1); errors.Is(err, ErrBadCursor) {
+			return nil, toStatus(err)
+		}
 	}
 	if err := chk.err(); err != nil {
 		return nil, err

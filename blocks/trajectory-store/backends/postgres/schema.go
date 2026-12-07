@@ -30,10 +30,12 @@ const schemaLockKey int64 = 0x726c626c6f636b73 // "rlblocks"
 // is safe to repeat.
 var schemaStatements = []string{
 	// One row per trajectory: the fields that queries filter and order on,
-	// and two opaque values that belong to the server core.
+	// and two opaque values that belong to the server core. The ids compare
+	// by their bytes, which is the order the specification gives trajectory
+	// ids, whatever the collation of the database.
 	`CREATE TABLE IF NOT EXISTS trajectories (
-		run_id        text NOT NULL,
-		trajectory_id text NOT NULL,
+		run_id        text COLLATE "C" NOT NULL,
+		trajectory_id text COLLATE "C" NOT NULL,
 		sample_key    text NOT NULL,
 		task_id       text NOT NULL,
 		group_id      text NOT NULL,

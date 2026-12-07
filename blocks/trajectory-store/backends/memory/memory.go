@@ -167,30 +167,34 @@ func (b *Backend) Get(_ context.Context, key server.Key, withExtra bool) (*serve
 	return t.read(withExtra), nil
 }
 
-// selectRun returns copies of the records of one run that match.
-func (b *Backend) selectRun(runID string, withExtra bool, match func(rec *server.Record) bool) []*server.Record {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var out []*server.Record
-	for key, t := range b.trajectories {
-		if key.RunID == runID && match(&t.record) {
-			out = append(out, t.read(withExtra))
-		}
-	}
-	return out
-}
-
 func hasStatus(statuses []int32, st int32) bool {
 	return len(statuses) == 0 || slices.Contains(statuses, st)
 }
 
 // Find implements server.Backend.
 func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*server.Record, error) {
-	recs := b.selectRun(runID, q.WithExtra, func(rec *server.Record) bool {
-		byID := slices.Contains(q.IDs, rec.TrajectoryID)
-		byKey := rec.SampleKey != "" && slices.Contains(q.SampleKeys, rec.SampleKey)
-		return (byID || byKey) && hasStatus(q.Statuses, rec.Status)
-	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var (
+		found []*trajectory
+		extra int64
+	)
+	for key, t := range b.trajectories {
+		byID := slices.Contains(q.IDs, key.TrajectoryID)
+		byKey := t.record.SampleKey != "" && slices.Contains(q.SampleKeys, t.record.SampleKey)
+		if key.RunID == runID && (byID || byKey) && hasStatus(q.Statuses, t.record.Status) {
+			found = append(found, t)
+			extra += int64(len(t.extra))
+		}
+	}
+	// Refused before anything is copied.
+	if q.WithExtra && extra > q.MaxExtraBytes {
+		return nil, server.ErrTooLarge
+	}
+	recs := make([]*server.Record, 0, len(found))
+	for _, t := range found {
+		recs = append(recs, t.read(q.WithExtra))
+	}
 	sort.Slice(recs, func(i, j int) bool {
 		if !recs[i].CreateTime.Equal(recs[j].CreateTime) {
 			return recs[i].CreateTime.Before(recs[j].CreateTime)
@@ -204,7 +208,8 @@ func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*serv
 // so that callers do not take it for an id.
 const cursorPrefix = "v1."
 
-// List implements server.Backend. It returns records in order of trajectory id.
+// List implements server.Backend. It returns records in order of the bytes
+// of the trajectory id.
 func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor string, limit int) ([]*server.Record, string, error) {
 	after := ""
 	if cursor != "" {
@@ -215,8 +220,8 @@ func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor 
 		}
 		after = string(lastID)
 	}
-	recs := b.selectRun(runID, false, func(rec *server.Record) bool {
-		if rec.TrajectoryID <= after || !hasStatus(f.Statuses, rec.Status) {
+	matches := func(rec *server.Record) bool {
+		if rec.RunID != runID || rec.TrajectoryID <= after || !hasStatus(f.Statuses, rec.Status) {
 			return false
 		}
 		if (f.TaskID != "" && rec.TaskID != f.TaskID) || (f.GroupID != "" && rec.GroupID != f.GroupID) {
@@ -228,7 +233,15 @@ func (b *Backend) List(_ context.Context, runID string, f server.Filter, cursor 
 			}
 		}
 		return true
-	})
+	}
+	b.mu.Lock()
+	var recs []*server.Record
+	for _, t := range b.trajectories {
+		if matches(&t.record) {
+			recs = append(recs, t.read(false))
+		}
+	}
+	b.mu.Unlock()
 	sort.Slice(recs, func(i, j int) bool { return recs[i].TrajectoryID < recs[j].TrajectoryID })
 	next := ""
 	if len(recs) > limit {

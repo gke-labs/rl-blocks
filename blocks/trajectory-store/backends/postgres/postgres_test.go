@@ -37,6 +37,8 @@ func TestMapError(t *testing.T) {
 		{"constraint", &pgconn.PgError{Code: "23505"}, codes.InvalidArgument},
 		{"connection lost", &pgconn.PgError{Code: "08006"}, codes.Unavailable},
 		{"out of resources", &pgconn.PgError{Code: "53300"}, codes.Unavailable},
+		{"serialization failure", &pgconn.PgError{Code: "40001"}, codes.Unavailable},
+		{"deadlock", &pgconn.PgError{Code: "40P01"}, codes.Unavailable},
 		{"shutting down", fmt.Errorf("exec: %w", &pgconn.PgError{Code: "57P01"}), codes.Unavailable},
 		{"other database error", &pgconn.PgError{Code: "42P01"}, codes.Unknown},
 		{"cannot connect", errors.New("dial tcp: connection refused"), codes.Unavailable},

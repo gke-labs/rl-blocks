@@ -89,8 +89,9 @@ func mapError(err error) error {
 		case strings.HasPrefix(pgErr.Code, "22"), strings.HasPrefix(pgErr.Code, "23"):
 			// The database rejected the data itself. Retrying cannot help.
 			return status.Errorf(codes.InvalidArgument, "storage rejected the request: %s", pgErr.Message)
-		case strings.HasPrefix(pgErr.Code, "08"), strings.HasPrefix(pgErr.Code, "53"), strings.HasPrefix(pgErr.Code, "57"):
-			// Connection loss, out of resources, or shutdown.
+		case strings.HasPrefix(pgErr.Code, "08"), strings.HasPrefix(pgErr.Code, "40"), strings.HasPrefix(pgErr.Code, "53"), strings.HasPrefix(pgErr.Code, "57"):
+			// Connection loss, a serialization failure or deadlock, out of
+			// resources, or shutdown. A retry may get past each of them.
 			return server.Unavailable(err)
 		default:
 			return fmt.Errorf("%s (%s)", pgErr.Message, pgErr.Code)
@@ -103,14 +104,24 @@ func mapError(err error) error {
 	return server.Unavailable(err)
 }
 
-// recordColumns lists what scanRecord reads from "trajectories t". The extra
-// data can be large, so it is read only when the caller asked for it. The
-// checkpoints come along as three arrays, which saves a second query.
-func recordColumns(withExtra bool) string {
-	extra := "NULL::bytea"
-	if withExtra {
-		extra = "t.extra"
+// noExtra and withExtra are what recordColumns takes for the extra data. It
+// can be large, so it is read only when the caller asked for it.
+const (
+	noExtra     = "NULL::bytea"
+	storedExtra = "t.extra"
+)
+
+func extraColumn(with bool) string {
+	if with {
+		return storedExtra
 	}
+	return noExtra
+}
+
+// recordColumns lists what scanRecord reads from "trajectories t", with the
+// given expression for the extra data. The checkpoints come along as three
+// arrays, which saves a second query.
+func recordColumns(extra string) string {
 	const checkpoint = `ARRAY(SELECT c.%s FROM checkpoints c
 		WHERE c.run_id = t.run_id AND c.trajectory_id = t.trajectory_id ORDER BY c.num_turns)`
 	return `t.run_id, t.trajectory_id, t.sample_key, t.task_id, t.group_id, t.labels::text, t.status, t.create_time, t.blob, ` +
@@ -122,7 +133,9 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-func scanRecord(row scanner) (*server.Record, error) {
+// scanRecord reads the columns of recordColumns, and then any that the query
+// added after them into more.
+func scanRecord(row scanner, more ...any) (*server.Record, error) {
 	var (
 		rec      server.Record
 		labels   string
@@ -131,8 +144,9 @@ func scanRecord(row scanner) (*server.Record, error) {
 		refs     []string
 		times    []time.Time
 	)
-	if err := row.Scan(&rec.RunID, &rec.TrajectoryID, &rec.SampleKey, &rec.TaskID, &rec.GroupID, &labels, &st,
-		&rec.CreateTime, &rec.Blob, &rec.Extra, &numTurns, &refs, &times); err != nil {
+	dest := append([]any{&rec.RunID, &rec.TrajectoryID, &rec.SampleKey, &rec.TaskID, &rec.GroupID, &labels, &st,
+		&rec.CreateTime, &rec.Blob, &rec.Extra, &numTurns, &refs, &times}, more...)
+	if err := row.Scan(dest...); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(labels), &rec.Labels); err != nil {
@@ -145,11 +159,11 @@ func scanRecord(row scanner) (*server.Record, error) {
 	return &rec, nil
 }
 
-func scanRecords(rows pgx.Rows) ([]*server.Record, error) {
+func scanRecords(rows pgx.Rows, more ...any) ([]*server.Record, error) {
 	defer rows.Close()
 	var recs []*server.Record
 	for rows.Next() {
-		rec, err := scanRecord(rows)
+		rec, err := scanRecord(rows, more...)
 		if err != nil {
 			return nil, err
 		}
@@ -249,7 +263,7 @@ func lockRecord(ctx context.Context, dbtx pgx.Tx, key server.Key) (*server.Recor
 	// tables as they were when it started, so checkpoints read by the
 	// locking statement itself could be out of date.
 	batch := &pgx.Batch{}
-	batch.Queue(`SELECT `+recordColumns(false)+`
+	batch.Queue(`SELECT `+recordColumns(noExtra)+`
 		FROM trajectories t WHERE t.run_id = $1 AND t.trajectory_id = $2 FOR UPDATE OF t`, key.RunID, key.TrajectoryID)
 	batch.Queue(`SELECT num_turns, reference, create_time FROM checkpoints
 		WHERE run_id = $1 AND trajectory_id = $2 ORDER BY num_turns`, key.RunID, key.TrajectoryID)
@@ -337,7 +351,7 @@ func update(ctx context.Context, dbtx pgx.Tx, key server.Key, fn func(server.Tx)
 
 // Get implements server.Backend.
 func (b *Backend) Get(ctx context.Context, key server.Key, withExtra bool) (*server.Record, error) {
-	rec, err := scanRecord(b.pool.QueryRow(ctx, `SELECT `+recordColumns(withExtra)+`
+	rec, err := scanRecord(b.pool.QueryRow(ctx, `SELECT `+recordColumns(extraColumn(withExtra))+`
 		FROM trajectories t WHERE t.run_id = $1 AND t.trajectory_id = $2`, key.RunID, key.TrajectoryID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, server.ErrNotFound
@@ -351,15 +365,33 @@ func (b *Backend) Find(ctx context.Context, runID string, q server.Query) ([]*se
 	// cardinality NULL. Empty arrays behave as intended.
 	ids := append([]string{}, q.IDs...)
 	keys := append([]string{}, q.SampleKeys...)
-	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(q.WithExtra)+` FROM trajectories t
+	// The size of the extra data is known without reading it. Each row
+	// carries the total over all rows found, and its own extra data only
+	// when that total is within the budget. One statement does both, so the
+	// total is that of the very rows returned.
+	extra := noExtra
+	args := []any{runID, ids, keys, statusArray(q.Statuses)}
+	if q.WithExtra {
+		extra = `CASE WHEN sum(octet_length(t.extra)) OVER () <= $5::bigint THEN t.extra END`
+		args = append(args, q.MaxExtraBytes)
+	}
+	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(extra)+`, coalesce(sum(octet_length(t.extra)) OVER (), 0)::bigint
+		FROM trajectories t
 		WHERE t.run_id = $1 AND (t.trajectory_id = ANY($2::text[]) OR (t.sample_key <> '' AND t.sample_key = ANY($3::text[])))
 			AND (cardinality($4::smallint[]) = 0 OR t.status = ANY($4::smallint[]))
-		ORDER BY t.create_time, t.trajectory_id`, runID, ids, keys, statusArray(q.Statuses))
+		ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, args...)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	recs, err := scanRecords(rows)
-	return recs, mapError(err)
+	var total int64
+	recs, err := scanRecords(rows, &total)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	if q.WithExtra && total > q.MaxExtraBytes {
+		return nil, server.ErrTooLarge
+	}
+	return recs, nil
 }
 
 // The cursor of List is the last trajectory id of the previous page, encoded
@@ -382,7 +414,8 @@ func decodeCursor(cursor string) (string, error) {
 	return string(lastID), nil
 }
 
-// List implements server.Backend. It returns records in order of trajectory id.
+// List implements server.Backend. It returns records in order of the bytes
+// of the trajectory id.
 func (b *Backend) List(ctx context.Context, runID string, f server.Filter, cursor string, limit int) ([]*server.Record, string, error) {
 	where := []string{"t.run_id = $1"}
 	args := []any{runID}
@@ -411,12 +444,12 @@ func (b *Backend) List(ctx context.Context, runID string, f server.Filter, curso
 		if err != nil {
 			return nil, "", err
 		}
-		add("t.trajectory_id > $%d", lastID)
+		add(`t.trajectory_id > $%d COLLATE "C"`, lastID)
 	}
 	// One more than the limit tells whether another page follows.
 	args = append(args, limit+1)
-	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(false)+` FROM trajectories t WHERE `+strings.Join(where, " AND ")+
-		fmt.Sprintf(" ORDER BY t.trajectory_id LIMIT $%d", len(args)), args...)
+	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(noExtra)+` FROM trajectories t WHERE `+strings.Join(where, " AND ")+
+		fmt.Sprintf(` ORDER BY t.trajectory_id COLLATE "C" LIMIT $%d`, len(args)), args...)
 	if err != nil {
 		return nil, "", mapError(err)
 	}

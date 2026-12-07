@@ -102,7 +102,7 @@ func main() {
 	}
 	maxBytes := *maxMsgMB << 20
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxBytes), grpc.MaxSendMsgSize(maxBytes))
-	pb.RegisterTrajectoryStoreServer(srv, server.New(backend))
+	pb.RegisterTrajectoryStoreServer(srv, server.New(backend, server.MaxResponseBytes(int64(maxBytes))))
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(srv, healthSrv)
 	reflection.Register(srv)
