@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"sort"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -79,8 +78,7 @@ func checkGetNotFound(e *env) {
 	}
 }
 
-// lookupFixture creates the trajectories that the GetSummaries checks look
-// up, one after the other so that their creation times are in this order:
+// lookupFixture creates the trajectories that the GetSummaries checks look up:
 //
 //	id   sample key  status
 //	t4   k4          PENDING
@@ -91,8 +89,6 @@ func checkGetNotFound(e *env) {
 func lookupFixture(e *env) {
 	for _, tr := range []struct{ id, key string }{{"t4", "k4"}, {"t3", "k3"}, {"t2", "shared"}, {"t1", "shared"}, {"t0", ""}} {
 		e.mustRegister(tr.id, &pb.RegisterTrajectoryRequest{SampleKey: tr.key})
-		// Long enough apart for a store whose clock is coarse.
-		time.Sleep(5 * time.Millisecond)
 	}
 	e.writer("t2")
 	e.mustFinish("t3", completed)
@@ -105,22 +101,37 @@ func lookupFixture(e *env) {
 	e.ok(err, "RegisterTrajectory")
 }
 
-// lookup calls GetSummaries and returns the ids found and the two missing
-// lists, each as printed by fmt.
-func (e *env) lookup(ids, keys []string, statuses ...pb.TrajectoryStatus) (found, missingIDs, missingKeys string) {
+// lookup calls GetSummaries and returns the ids found, in the order of the
+// response, and the two missing lists as printed by fmt.
+//
+// It fails the check unless the response is in the order of TS-100. The
+// suite does not know the store's clock, so it takes the create_time values
+// from the response itself: they must not decrease, and where two are equal
+// the ids must be in the order of their bytes, which is how Go compares
+// strings.
+func (e *env) lookup(ids, keys []string, statuses ...pb.TrajectoryStatus) (found []string, missingIDs, missingKeys string) {
 	resp, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: ids, SampleKeys: keys, Statuses: statuses})
 	e.ok(err, "GetSummaries")
-	got := []string{}
+	found = []string{}
 	for i, sum := range resp.GetSummaries() {
-		got = append(got, sum.GetTrajectoryId())
+		found = append(found, sum.GetTrajectoryId())
+		e.that(sum.GetCreateTime().IsValid(), "GetSummaries returned %q without a create_time", sum.GetTrajectoryId())
 		if i > 0 {
 			prev := resp.GetSummaries()[i-1]
 			a, b := prev.GetCreateTime().AsTime(), sum.GetCreateTime().AsTime()
 			e.that(a.Before(b) || (a.Equal(b) && prev.GetTrajectoryId() < sum.GetTrajectoryId()),
-				"GetSummaries returned %q before %q, which is not the order of create_time and then trajectory id", prev.GetTrajectoryId(), sum.GetTrajectoryId())
+				"GetSummaries returned %q (create_time %v) before %q (create_time %v), which is not the order of create_time and then of the bytes of the id",
+				prev.GetTrajectoryId(), a, sum.GetTrajectoryId(), b)
 		}
 	}
-	return fmt.Sprint(got), fmt.Sprint(resp.GetMissingTrajectoryIds()), fmt.Sprint(resp.GetMissingSampleKeys())
+	return found, fmt.Sprint(resp.GetMissingTrajectoryIds()), fmt.Sprint(resp.GetMissingSampleKeys())
+}
+
+// sorted prints a copy of ids in sorted order, to compare them as a set.
+func sorted(ids []string) string {
+	ids = append([]string{}, ids...)
+	sort.Strings(ids)
+	return fmt.Sprint(ids)
 }
 
 func checkSummaries(e *env) {
@@ -132,36 +143,44 @@ func checkSummaries(e *env) {
 		statuses []pb.TrajectoryStatus
 		want     string
 	}{
-		{"ids in reverse order of creation", []string{"t0", "t1", "t2", "t3", "t4"}, nil, nil, "[t4 t3 t2 t1 t0]"},
-		{"a sample key that two trajectories share", nil, []string{"shared"}, nil, "[t2 t1]"},
-		{"ids and keys that match the same trajectories, with repeats", []string{"t1", "t3", "t1"}, []string{"k3", "shared", "k3"}, nil, "[t3 t2 t1]"},
+		{"every id", []string{"t0", "t1", "t2", "t3", "t4"}, nil, nil, "[t0 t1 t2 t3 t4]"},
+		{"a sample key that two trajectories share", nil, []string{"shared"}, nil, "[t1 t2]"},
+		{"ids and keys that match the same trajectories, with repeats", []string{"t1", "t3", "t1"}, []string{"k3", "shared", "k3"}, nil, "[t1 t2 t3]"},
 		{"an empty sample key, which must not match a trajectory without one", []string{"t4"}, []string{""}, nil, "[t4]"},
 		{"nothing", nil, nil, nil, "[]"},
 		{"an id and a key that exist only in another run", []string{"t9", "t3"}, []string{"k9"}, nil, "[t3]"},
-		{"a status filter", []string{"t0", "t1", "t2", "t3", "t4"}, nil, []pb.TrajectoryStatus{completed}, "[t3 t1]"},
-		{"a status filter with two statuses, by key and id", []string{"t0"}, []string{"shared", "k4"}, []pb.TrajectoryStatus{running, infraFailed, running}, "[t2 t0]"},
+		{"a status filter", []string{"t0", "t1", "t2", "t3", "t4"}, nil, []pb.TrajectoryStatus{completed}, "[t1 t3]"},
+		{"a status filter with two statuses, by key and id", []string{"t0"}, []string{"shared", "k4"}, []pb.TrajectoryStatus{running, infraFailed, running}, "[t0 t2]"},
 		{"a status filter that excludes every match", []string{"t4"}, []string{"k3"}, []pb.TrajectoryStatus{cancelled}, "[]"},
 	} {
 		found, _, _ := e.lookup(tc.ids, tc.keys, tc.statuses...)
-		e.that(found == tc.want, "GetSummaries with %s returned %s, want %s", tc.what, found, tc.want)
+		e.that(sorted(found) == tc.want, "GetSummaries with %s returned %v, want the trajectories %s", tc.what, found, tc.want)
 	}
-	// Trajectories created at the same moment still come back in one order.
-	var wg sync.WaitGroup
-	ids := []string{}
-	for i := 0; i < 40; i++ {
-		id := fmt.Sprintf("burst-%02d", i)
-		ids = append(ids, id)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = e.register(id, nil)
-		}()
+	// Many trajectories created at once, so that some may share a
+	// create_time. Their ids differ in case, which the order of bytes and
+	// the order of a dictionary treat differently. lookup checks the order.
+	var (
+		wg  sync.WaitGroup
+		ids []string
+	)
+	for i := 0; i < 15; i++ {
+		for _, prefix := range []string{"B", "a", "A", "b"} {
+			id := fmt.Sprintf("%s-%02d", prefix, i)
+			ids = append(ids, id)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = e.register(id, nil)
+			}()
+		}
 	}
 	wg.Wait()
 	first, _, _ := e.lookup(ids, nil)
+	e.that(len(first) == len(ids), "GetSummaries returned %d of %d trajectories", len(first), len(ids))
+	// The order belongs to the trajectories, not to the request.
 	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
 	second, _, _ := e.lookup(ids, nil)
-	e.that(first == second, "GetSummaries returned the same trajectories in two orders: %s and %s", first, second)
+	e.that(fmt.Sprint(first) == fmt.Sprint(second), "GetSummaries returned the same trajectories in two orders: %v and %v", first, second)
 }
 
 func checkSummariesMissing(e *env) {
@@ -207,7 +226,7 @@ func checkStatusFilter(e *env) {
 	}
 	// Every real status is accepted.
 	found, _, _ := e.lookup([]string{"a"}, nil, pending, running, completed, truncated, infraFailed, cancelled)
-	e.that(found == "[a]", "GetSummaries with every status in the filter returned %s, want [a]", found)
+	e.that(sorted(found) == "[a]", "GetSummaries with every status in the filter returned %v, want [a]", found)
 }
 
 // listed calls ListTrajectories until the last page and returns the sorted
@@ -364,7 +383,7 @@ func checkListPaging(e *env) {
 	resp, err = e.list(&pb.ListTrajectoriesRequest{Labels: map[string]string{"parity": "none"}})
 	e.ok(err, "ListTrajectories")
 	e.that(len(resp.GetSummaries()) == 0 && resp.GetNextPageToken() == "", "ListTrajectories with no match returned %d summaries and the next page token %q", len(resp.GetSummaries()), resp.GetNextPageToken())
-	// A real token is not a trajectory id in disguise, and a made-up string is refused.
+	// A string that is not a page token is refused.
 	resp, err = e.list(&pb.ListTrajectoriesRequest{PageSize: 10})
 	e.ok(err, "ListTrajectories")
 	e.that(resp.GetNextPageToken() != "", "ListTrajectories with more matches than page_size returned no next page token")

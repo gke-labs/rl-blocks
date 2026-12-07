@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 )
@@ -225,6 +226,10 @@ func checkAppendRequired(e *env) {
 	for id, tok := range map[string]string{"open": token, "pending": "token", "finished": finishedToken, "unknown": "token"} {
 		_, err := e.append(id, tok, nil)
 		e.code(err, fmt.Sprintf("AppendTurn without a turn on the trajectory %q", id), codes.InvalidArgument)
+		for _, index := range []int{-1, -2, -1 << 31} {
+			_, err = e.append(id, tok, turn(index, ""))
+			e.code(err, fmt.Sprintf("AppendTurn with index %d on the trajectory %q", index, id), codes.InvalidArgument)
+		}
 	}
 	e.that(e.summary("open").GetNumTurns() == 1, "a rejected AppendTurn changed the number of turns")
 }
@@ -321,14 +326,14 @@ func checkAppendReplacesLast(e *env) {
 
 func checkAppendOutOfRange(e *env) {
 	token := e.writer("a")
-	for _, index := range []int{1, -1, 7} {
+	for _, index := range []int{1, 7} {
 		_, err := e.append("a", token, turn(index, ""))
 		e.code(err, fmt.Sprintf("AppendTurn with index %d on a trajectory with no turns", index), codes.OutOfRange)
 	}
 	for i := 0; i < 4; i++ {
 		e.mustAppend("a", token, turn(i, "v1"))
 	}
-	for _, index := range []int{5, 2, 0, -1, 1 << 30} {
+	for _, index := range []int{5, 2, 0, 1 << 30} {
 		_, err := e.append("a", token, turn(index, "v2"))
 		e.code(err, fmt.Sprintf("AppendTurn with index %d on a trajectory with 4 turns", index), codes.OutOfRange)
 	}
@@ -340,22 +345,30 @@ func checkAppendOutOfRange(e *env) {
 }
 
 func checkTurnTime(e *env) {
-	created := e.mustOpen("a")
-	token := created.GetWriteToken()
-	e.mustAppend("a", token, turn(0, "v1"))
-	e.mustAppend("a", token, turn(1, "v1"))
+	// The suite does not know the store's clock. It checks that the store
+	// sets a time of its own, and that only writing a turn changes its time.
+	callers := timestamppb.New(time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC))
+	stamped := func(index int, version string) *pb.Turn {
+		t := turn(index, version)
+		t.CreateTime = callers
+		return t
+	}
+	storeSet := func(t *pb.Turn, when string) {
+		e.that(t.GetCreateTime().IsValid() && t.GetCreateTime().AsTime().Unix() > 0 && !t.GetCreateTime().AsTime().Equal(callers.AsTime()),
+			"turn %d %s carries the create_time %v, which the store did not set", t.GetIndex(), when, t.GetCreateTime())
+	}
+	token := e.writer("a")
+	e.mustAppend("a", token, stamped(0, "v1"))
+	e.mustAppend("a", token, stamped(1, "v1"))
 	turns := e.turns("a")
-	first, second := turns[0].GetCreateTime(), turns[1].GetCreateTime()
-	e.that(first.IsValid() && second.IsValid(), "a stored turn has no create_time")
-	e.that(!first.AsTime().Before(created.GetSummary().GetCreateTime().AsTime()), "a turn has a create_time before that of its trajectory")
-	e.that(!second.AsTime().Before(first.AsTime()), "turn 1 has a create_time before that of turn 0")
-	// Long enough for any clock to move.
-	time.Sleep(50 * time.Millisecond)
-	e.mustAppend("a", token, turn(1, "v2"))
+	storeSet(turns[0], "after it was appended")
+	storeSet(turns[1], "after it was appended")
+	first := turns[0].GetCreateTime()
+	e.mustAppend("a", token, stamped(1, "v2"))
+	e.mustAppend("a", token, stamped(2, "v2"))
 	turns = e.turns("a")
-	e.that(turns[1].GetCreateTime().AsTime().After(second.AsTime()), "the create_time of a replaced turn is not the time of the replacement: before %v, after %v",
-		second.AsTime(), turns[1].GetCreateTime().AsTime())
-	e.that(turns[0].GetCreateTime().AsTime().Equal(first.AsTime()), "replacing turn 1 changed the create_time of turn 0")
+	storeSet(turns[1], "after it was replaced")
+	e.that(proto.Equal(turns[0].GetCreateTime(), first), "writing turns 1 and 2 changed the create_time of turn 0")
 }
 
 func checkConcurrentWriters(e *env) {
@@ -617,7 +630,6 @@ func checkPolicyVersionsAfterChange(e *env) {
 
 func checkCheckpoint(e *env) {
 	token := e.writer("a", "v1", "v1", "v1")
-	created := e.summary("a").GetCreateTime().AsTime()
 	// Recorded out of order, with and without the token.
 	e.ok(e.checkpoint("a", "", 3, "at-3"), "RecordCheckpoint")
 	e.ok(e.checkpoint("a", token, 0, "at-0"), "RecordCheckpoint for no turns")
@@ -625,17 +637,16 @@ func checkCheckpoint(e *env) {
 	list := func() string {
 		var refs []string
 		for _, cp := range e.summary("a").GetCheckpoints() {
-			e.that(cp.GetCreateTime().IsValid() && !cp.GetCreateTime().AsTime().Before(created), "a checkpoint has no create_time, or one before that of its trajectory")
+			e.that(cp.GetCreateTime().IsValid() && cp.GetCreateTime().AsTime().Unix() > 0, "the checkpoint for %d turns has no create_time", cp.GetNumTurns())
 			refs = append(refs, fmt.Sprint(cp.GetNumTurns(), "=", cp.GetReference()))
 		}
 		return fmt.Sprint(refs)
 	}
 	e.that(list() == "[0=at-0 2=at-2 3=at-3]", "the checkpoints are %s, want [0=at-0 2=at-2 3=at-3]", list())
-	first := e.summary("a").GetCheckpoints()[1].GetCreateTime().AsTime()
-	time.Sleep(50 * time.Millisecond)
+	untouched := e.summary("a").GetCheckpoints()[0].GetCreateTime()
 	e.ok(e.checkpoint("a", "", 2, "at-2-again"), "RecordCheckpoint for the same num_turns")
 	e.that(list() == "[0=at-0 2=at-2-again 3=at-3]", "after recording again for 2 turns the checkpoints are %s, want [0=at-0 2=at-2-again 3=at-3]", list())
-	e.that(e.summary("a").GetCheckpoints()[1].GetCreateTime().AsTime().After(first), "a replaced checkpoint does not carry the time it was recorded again")
+	e.that(proto.Equal(e.summary("a").GetCheckpoints()[0].GetCreateTime(), untouched), "recording again for 2 turns changed the create_time of the checkpoint for no turns")
 	// Checkpoints are part of every summary.
 	found, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a"}})
 	e.ok(err, "GetSummaries")
@@ -707,7 +718,7 @@ func checkFinish(e *env) {
 		e.ok(err, "GetTrajectory")
 		e.that(sum.GetStatus() == st && sum.Score != nil && sum.GetScore() == score && sum.GetOutcome() == "the reason" && sum.GetNumTurns() == 2,
 			"after FinishTrajectory as %s the summary is %v", st, sum)
-		e.that(sum.GetFinishTime().IsValid() && !sum.GetFinishTime().AsTime().Before(sum.GetCreateTime().AsTime()), "finish_time is not set, or is before create_time")
+		e.that(sum.GetFinishTime().IsValid(), "finish_time is not set on a finished trajectory")
 		e.that(len(sum.GetExtra()) == 2 && bytes.Equal(sum.GetExtra()["sample"], extra["sample"]) && bytes.Equal(sum.GetExtra()["more"], extra["more"]),
 			"the extra data of FinishTrajectory was not stored")
 		sum.Extra = nil

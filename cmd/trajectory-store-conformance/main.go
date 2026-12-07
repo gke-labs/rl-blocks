@@ -34,7 +34,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/conformance"
@@ -48,6 +50,7 @@ func main() {
 		phase   = flag.String("restart-phase", "", "write or verify, for the restart check. It selects the durable profile")
 		runID   = flag.String("run-id", "", "the run id the two restart phases share")
 		timeout = flag.Duration("timeout", 30*time.Minute, "how long the whole run may take")
+		wait    = flag.Duration("wait", 0, "how long to wait for the implementation to answer before the checks start")
 	)
 	flag.Parse()
 	log.SetFlags(0)
@@ -69,7 +72,11 @@ func main() {
 		log.Fatalf("connect to %s: %v", *target, err)
 	}
 	defer conn.Close()
-	report := conformance.Run(ctx, pb.NewTrajectoryStoreClient(conn), conformance.Options{Profile: *profile, RestartPhase: *phase, RunID: *runID})
+	client := pb.NewTrajectoryStoreClient(conn)
+	if err := waitUntilServing(ctx, client, *wait); err != nil {
+		log.Fatalf("%s did not answer within %v: %v", *target, *wait, err)
+	}
+	report := conformance.Run(ctx, client, conformance.Options{Profile: *profile, RestartPhase: *phase, RunID: *runID})
 
 	if *asJSON {
 		out, err := json.MarshalIndent(report, "", "  ")
@@ -82,6 +89,28 @@ func main() {
 	}
 	if !report.OK() {
 		os.Exit(1)
+	}
+}
+
+// waitUntilServing makes a harmless call until the implementation answers
+// it, for at most wait. An implementation that has just been started, or
+// whose storage has, answers UNAVAILABLE or not at all for a while.
+func waitUntilServing(ctx context.Context, client pb.TrajectoryStoreClient, wait time.Duration) error {
+	if wait <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := client.ListTrajectories(callCtx, &pb.ListTrajectoriesRequest{RunId: "conformance-wait", PageSize: 1})
+		cancel()
+		if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Second)
 	}
 }
 

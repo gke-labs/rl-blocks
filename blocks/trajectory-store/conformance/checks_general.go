@@ -93,9 +93,35 @@ func checkIDs(e *env) {
 		_, err = e.open("a", &pb.OpenTrajectoryRequest{SampleKey: req.SampleKey, TaskId: req.TaskId, GroupId: req.GroupId, Labels: req.Labels})
 		e.code(err, "OpenTrajectory with a NUL character in "+what, codes.InvalidArgument)
 	}
-	e.writer("a")
+	token := e.writer("a")
 	e.code(e.checkpoint("a", "", 0, "ref\x00"), "RecordCheckpoint with a NUL character in reference", codes.InvalidArgument)
-	_, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a", "b\x00"}})
+	_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, Outcome: "done\x00"})
+	e.code(err, "FinishTrajectory with a NUL character in outcome", codes.InvalidArgument)
+	for what, t := range map[string]*pb.Turn{
+		"policy_version":         {PolicyVersion: "v\x00"},
+		"model":                  {Model: "\x00"},
+		"a message role":         {InputMessages: []*pb.Message{{Role: "user\x00"}}},
+		"a message name":         {Output: &pb.Message{Name: "n\x00"}},
+		"a message tool_call_id": {InputMessages: []*pb.Message{{Role: "tool"}, {ToolCallId: "c\x00"}}},
+		"a tool call id":         {Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Id: "\x00"}}}},
+		"a tool call name":       {Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Name: "ok"}, {Name: "bash\x00"}}}},
+	} {
+		_, err := e.append("a", token, t)
+		e.code(err, "AppendTurn with a NUL character in "+what, codes.InvalidArgument)
+	}
+	// Content may hold one.
+	e.mustAppend("a", token, &pb.Turn{Error: "e\x00", InputMessages: []*pb.Message{{Content: "\x00"}},
+		Output: &pb.Message{ToolCalls: []*pb.ToolCall{{Arguments: "\x00"}}}, Extra: map[string][]byte{"k": {0}}})
+	// A label key must not be empty.
+	noKey := map[string]string{"": "v", "k": "v"}
+	_, err = e.register("a", &pb.RegisterTrajectoryRequest{Labels: noKey})
+	e.code(err, "RegisterTrajectory with an empty label key", codes.InvalidArgument)
+	_, err = e.open("a", &pb.OpenTrajectoryRequest{Labels: noKey})
+	e.code(err, "OpenTrajectory with an empty label key", codes.InvalidArgument)
+	_, err = e.list(&pb.ListTrajectoriesRequest{Labels: noKey})
+	e.code(err, "ListTrajectories with an empty label key", codes.InvalidArgument)
+	e.mustAppend("a", token, turn(1, ""))
+	_, err = e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a", "b\x00"}})
 	e.code(err, "GetSummaries with a NUL character in a trajectory id", codes.InvalidArgument)
 	_, err = e.summaries(&pb.GetSummariesRequest{SampleKeys: []string{"k\x00"}})
 	e.code(err, "GetSummaries with a NUL character in a sample key", codes.InvalidArgument)
@@ -136,29 +162,29 @@ func checkExactRoundTrip(e *env) {
 			{Role: "tool", ToolCallId: "call-0", Name: "bash"},
 		},
 		Output: &pb.Message{Role: "assistant", Content: "<not>&markup", ToolCalls: []*pb.ToolCall{
-			{Id: "call-1", Name: "bash", Arguments: "{\"command\": \"ls\\n\"}"},
+			{Id: "call-1", Name: "bash", Arguments: "{\"command\": \"ls\\n\x00\"}"},
 			{Id: "call-2"},
 		}},
-		Model: "a model\x00name",
+		Model: "a model/name é",
 		Usage: &pb.Usage{PromptTokens: math.MaxInt32, CompletionTokens: 1, LatencyMs: math.MaxInt64},
-		Error: "context length exceeded",
+		Error: "context length exceeded\x00 by 7",
 		Tokens: &pb.TokenRecord{
 			InputPrefixLen: 7,
 			InputTokenIds:  []int32{0, -1, math.MaxInt32},
 			OutputTokenIds: []int32{5, 6, 7},
 			OutputLogprobs: []float32{-0.25, float32(math.Inf(-1)), 0},
 		},
-		PolicyVersion: "step 7\x00é",
+		PolicyVersion: "step 7 é",
 		Extra:         map[string][]byte{"": {1}, "binary": {0, 255, 1, 254}, "key\x00": []byte("value")},
 	}
 	e.mustAppend("a", token, full)
 	turns := e.turns("a")
 	e.that(len(turns) == 1 && sameTurn(turns[0], full), "a turn did not come back as written: got %v", turns)
 
-	labels := map[string]string{"": "empty key", "k": "", "é": "世"}
+	labels := map[string]string{"k": "", "é": "世", "a b": "<&>"}
 	e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "sample é/7", TaskId: "task\ttab", GroupId: "group \U0001F600", Labels: labels})
 	score := -1e-300
-	outcome := "timed out\x00 after 3 tries é"
+	outcome := "timed out after 3 tries é"
 	extra := map[string][]byte{"sample": pattern(1000), "": {0}}
 	_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: truncated, Score: &score, Outcome: outcome, Extra: extra})
 	e.ok(err, "FinishTrajectory")
@@ -192,8 +218,16 @@ func checkErrorOrder(e *env) {
 	_, err = e.finish("unknown", &pb.FinishTrajectoryRequest{Status: running})
 	e.code(err, "FinishTrajectory with status RUNNING on an unknown trajectory", codes.InvalidArgument)
 	// It still does when the request is also over any limit there may be.
-	_, err = e.summaries(&pb.GetSummariesRequest{TrajectoryIds: make([]string, 50000), Statuses: []pb.TrajectoryStatus{0}})
+	many := make([]string, 50000)
+	for i := range many {
+		many[i] = fmt.Sprint("id-", i)
+	}
+	_, err = e.summaries(&pb.GetSummariesRequest{TrajectoryIds: many, Statuses: []pb.TrajectoryStatus{0}})
 	e.code(err, "GetSummaries with 50000 ids and a bad status filter", codes.InvalidArgument)
+	_, err = e.list(&pb.ListTrajectoriesRequest{TaskId: strings.Repeat("x", 1<<16), PageToken: "this is not a page token"})
+	e.code(err, "ListTrajectories with a task id of 64 KiB and a page token that is not one", codes.InvalidArgument)
+	_, err = e.append("open", token, &pb.Turn{Index: -1, PolicyVersion: strings.Repeat("x", 1<<16)})
+	e.code(err, "AppendTurn with a negative index and a policy version of 64 KiB", codes.InvalidArgument)
 
 	// RESOURCE_EXHAUSTED, when the implementation has such a limit, comes
 	// before NOT_FOUND.
@@ -357,7 +391,7 @@ func checkTimes(e *env) {
 	e.mustAppend("a", token, past)
 	step(e.summary("a"), "AppendTurn")
 	stored := e.turns("a")[0].GetCreateTime()
-	e.that(stored.IsValid() && !stored.AsTime().Before(created.GetCreateTime().AsTime()),
+	e.that(stored.IsValid() && !stored.AsTime().Equal(past.GetCreateTime().AsTime()),
 		"the store kept the create_time a caller sent on a turn, or set none: %v", stored)
 	e.ok(e.checkpoint("a", token, 1, "ref"), "RecordCheckpoint")
 	step(e.summary("a"), "RecordCheckpoint")
@@ -367,7 +401,7 @@ func checkTimes(e *env) {
 	step(e.summary("a"), "TruncateTrajectory")
 	fin := e.mustFinish("a", completed).GetSummary()
 	step(fin, "FinishTrajectory")
-	e.that(fin.GetFinishTime().IsValid() && !fin.GetFinishTime().AsTime().Before(created.GetCreateTime().AsTime()), "finish_time is not set, or is earlier than create_time")
+	e.that(fin.GetFinishTime().IsValid(), "finish_time is not set on a finished trajectory")
 	step(e.summary("a"), "a read")
 }
 
@@ -470,10 +504,13 @@ func checkNameLength(e *env) {
 	e.ok(err, "RegisterTrajectory with ids, a sample key and a label of 256 bytes")
 	open, err := e.c.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: run, TrajectoryId: id})
 	e.ok(err, "OpenTrajectory with ids of 256 bytes")
-	_, err = e.c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: id, WriteToken: open.GetWriteToken(), Turn: turn(0, "v1")})
-	e.ok(err, "AppendTurn with ids of 256 bytes")
+	long := turn(0, name256("version-"))
+	long.Model = name256("model-")
+	_, err = e.c.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: id, WriteToken: open.GetWriteToken(), Turn: long})
+	e.ok(err, "AppendTurn with ids, a policy version and a model of 256 bytes")
 	sum, turns, err := e.get(&pb.GetTrajectoryRequest{RunId: run, TrajectoryId: id})
 	e.ok(err, "GetTrajectory with ids of 256 bytes")
+	e.that(len(turns) == 1 && sameTurn(turns[0], long) && sum.GetLastPolicyVersion() == long.GetPolicyVersion(), "a policy version and a model of 256 bytes did not come back as written")
 	e.that(len(turns) == 1 && sum.GetRunId() == run && sum.GetTrajectoryId() == id && sum.GetSampleKey() == key && sum.GetTaskId() == task &&
 		sum.GetGroupId() == group && fmt.Sprint(sum.GetLabels()) == fmt.Sprint(labels), "values of 256 bytes did not come back as written: %v", sum)
 	found, err := e.c.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: []string{id}, SampleKeys: []string{key}})
@@ -494,6 +531,17 @@ func checkNameLength(e *env) {
 	} {
 		_, err := e.c.RegisterTrajectory(ctx, req)
 		e.code(err, "RegisterTrajectory with "+what+" of 64 KiB", codes.OK, codes.ResourceExhausted)
+	}
+	token := e.writer("e")
+	for what, t := range map[string]*pb.Turn{"a policy version": {PolicyVersion: huge}, "a model": {Model: huge}} {
+		_, err := e.append("e", token, t)
+		e.code(err, "AppendTurn with "+what+" of 64 KiB", codes.OK, codes.ResourceExhausted)
+		if err != nil {
+			e.that(e.summary("e").GetNumTurns() == 0, "an AppendTurn refused with RESOURCE_EXHAUSTED stored a turn")
+		} else {
+			_, err = e.truncate("e", token, 0)
+			e.ok(err, "TruncateTrajectory")
+		}
 	}
 }
 
@@ -533,8 +581,9 @@ func checkLookupCount(e *env) {
 		}
 		return out
 	}
-	resp, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: lookups("id", 600), SampleKeys: lookups("key", 400)})
-	e.ok(err, "GetSummaries with 600 ids and 400 sample keys")
+	// Empty strings are ignored, and so do not count.
+	resp, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: append(lookups("id", 600), make([]string, 500)...), SampleKeys: append(make([]string, 500), lookups("key", 400)...)})
+	e.ok(err, "GetSummaries with 600 ids, 400 sample keys and 1000 empty strings")
 	e.that(len(resp.GetSummaries()) == 1 && len(resp.GetMissingTrajectoryIds()) == 599 && len(resp.GetMissingSampleKeys()) == 399,
 		"GetSummaries with 600 ids and 400 sample keys returned %d summaries, %d missing ids and %d missing keys, want 1, 599 and 399",
 		len(resp.GetSummaries()), len(resp.GetMissingTrajectoryIds()), len(resp.GetMissingSampleKeys()))
@@ -544,6 +593,61 @@ func checkLookupCount(e *env) {
 	e.code(err, "GetSummaries with 1001 ids and sample keys", codes.OK, codes.ResourceExhausted)
 	_, err = e.summaries(&pb.GetSummariesRequest{TrajectoryIds: lookups("id", 50000)})
 	e.code(err, "GetSummaries with 50000 ids", codes.OK, codes.ResourceExhausted)
+}
+
+func checkTextLength(e *env) {
+	// 4096 bytes each, with a character of two bytes at the end.
+	reference, outcome := strings.Repeat("r", 4094)+"é", strings.Repeat("o", 4094)+"é"
+	token := e.writer("a", "v1")
+	e.ok(e.checkpoint("a", token, 1, reference), "RecordCheckpoint with a reference of 4096 bytes")
+	_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, Outcome: outcome})
+	e.ok(err, "FinishTrajectory with an outcome of 4096 bytes")
+	sum := e.summary("a")
+	e.that(len(sum.GetCheckpoints()) == 1 && sum.GetCheckpoints()[0].GetReference() == reference, "a reference of 4096 bytes did not come back as written")
+	e.that(sum.GetOutcome() == outcome, "an outcome of 4096 bytes did not come back as written")
+
+	// Past the minimum, an implementation accepts the value or refuses it
+	// with RESOURCE_EXHAUSTED, and a refusal changes nothing.
+	huge := strings.Repeat("x", mib)
+	e.writer("b", "v1")
+	err = e.checkpoint("b", "", 1, huge)
+	e.code(err, "RecordCheckpoint with a reference of 1 MiB", codes.OK, codes.ResourceExhausted)
+	if err != nil {
+		e.that(len(e.summary("b").GetCheckpoints()) == 0, "a RecordCheckpoint refused with RESOURCE_EXHAUSTED was stored")
+	}
+	_, err = e.finish("b", &pb.FinishTrajectoryRequest{Status: completed, Outcome: huge})
+	e.code(err, "FinishTrajectory with an outcome of 1 MiB", codes.OK, codes.ResourceExhausted)
+	if err != nil {
+		e.that(e.summary("b").GetStatus() == running, "a FinishTrajectory refused with RESOURCE_EXHAUSTED changed the trajectory")
+	}
+}
+
+func checkCheckpointCount(e *env) {
+	token := e.writer("a")
+	for i := 0; i < 100; i++ {
+		e.mustAppend("a", token, turn(i, "v1"))
+	}
+	// One for each number of turns from 0 to 99.
+	for n := int32(0); n < 100; n++ {
+		e.ok(e.checkpoint("a", token, n, fmt.Sprint("at-", n)), fmt.Sprintf("RecordCheckpoint number %d on one trajectory", n+1))
+	}
+	stored := func() []*pb.Checkpoint { return e.mustOpen("a").GetSummary().GetCheckpoints() }
+	cps := stored()
+	e.that(len(cps) == 100, "after 100 checkpoints were recorded the summary holds %d", len(cps))
+	for n, cp := range cps {
+		e.that(int(cp.GetNumTurns()) == n && cp.GetReference() == fmt.Sprint("at-", n), "checkpoint %d of 100 is %v", n, cp)
+	}
+	// Recording again for a number of turns adds none, so it is never over a limit.
+	e.ok(e.checkpoint("a", "", 50, "again"), "RecordCheckpoint for a number of turns that has one, with 100 stored")
+	// Past the minimum, an implementation accepts the checkpoint or refuses
+	// it with RESOURCE_EXHAUSTED, and a refusal changes nothing.
+	err := e.checkpoint("a", "", 100, "at-100")
+	e.code(err, "RecordCheckpoint number 101 on one trajectory", codes.OK, codes.ResourceExhausted)
+	want := 101
+	if err != nil {
+		want = 100
+	}
+	e.that(len(stored()) == want, "after RecordCheckpoint number 101 gave %v the summary holds %d checkpoints, want %d", err, len(stored()), want)
 }
 
 // restartTurn is turn i of the trajectory that the restart check leaves open.

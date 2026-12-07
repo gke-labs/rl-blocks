@@ -91,12 +91,10 @@ steps:
       - -ceu
       - |
         # One store on PostgreSQL and one that keeps everything in memory.
+        # The conformance command waits until each answers.
         docker run -d --network cloudbuild --name store \
           -e TRAJECTORY_STORE_POSTGRES_URL=postgres://postgres:test@pg:5432/postgres ${_IMAGE}:${BUILD_ID}
         docker run -d --network cloudbuild --name store-memory ${_IMAGE}:${BUILD_ID} --backend memory
-        sleep 5
-        docker logs store
-        docker logs store-memory
 
   - id: conformance-postgres
     name: gcr.io/cloud-builders/docker
@@ -104,13 +102,17 @@ steps:
     args:
       - -ceu
       - |
-        # The durable profile: the store is restarted between the two phases.
+        # The durable profile. Between the two phases the store is killed
+        # without a chance to shut down, and its PostgreSQL is restarted.
         docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
-          --target store:9090 --restart-phase write --run-id ci-${BUILD_ID}
-        docker restart store
-        sleep 5
+          --target store:9090 --wait 2m --restart-phase write --run-id ci-${BUILD_ID}
+        docker kill --signal KILL store
+        docker restart pg
+        for i in $(seq 60); do docker exec pg pg_isready -U postgres && break; sleep 1; done
+        docker start store
         docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
-          --target store:9090 --restart-phase verify --run-id ci-${BUILD_ID}
+          --target store:9090 --wait 2m --restart-phase verify --run-id ci-${BUILD_ID}
+        docker logs store
 
   - id: conformance-memory
     name: gcr.io/cloud-builders/docker
@@ -119,7 +121,8 @@ steps:
       - -ceu
       - |
         docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
-          --target store-memory:9090 --profile core
+          --target store-memory:9090 --wait 2m --profile core
+        docker logs store-memory
 
   - id: python-client-check
     name: python:3.12-slim
