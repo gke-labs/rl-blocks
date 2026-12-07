@@ -1,6 +1,6 @@
 # rl-blocks Python clients
 
-Python clients for the rl-blocks services. Today this is the Trajectory Store client.
+Python clients for the rl-blocks blocks. Today this is the Trajectory Store client.
 
 ```python
 from rl_blocks.trajectory_store import TrajectoryStoreClient, Turn, Message, TokenRecord
@@ -18,4 +18,5 @@ writer.append(Turn(
 
 The modules under `rl_blocks/trajectory_store/v1alpha1/` ending in `_pb2` are generated from
 `proto/rl_blocks/trajectory_store/v1alpha1/trajectory_store.proto`. Do not edit them by hand.
-See [docs/trajectory-store.md](../docs/trajectory-store.md) for the API.
+See [docs/trajectory-store.md](../docs/trajectory-store.md) for the user guide and
+[the specification](../blocks/trajectory-store/SPEC.md) for the rules of every call.

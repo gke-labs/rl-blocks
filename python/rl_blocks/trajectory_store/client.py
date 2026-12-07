@@ -32,7 +32,7 @@ _MAX_MESSAGE_BYTES = 64 << 20
 
 
 class StaleWriterError(Exception):
-    """Another writer has taken the trajectory over. Stop writing to it."""
+    """The call ended with ABORTED: the write token is not the current one. Stop writing."""
 
 
 class FinishedError(Exception):
@@ -112,8 +112,8 @@ class TrajectoryStoreClient:
             run_id=run_id, trajectory_id=trajectory_id, sample_key=sample_key, task_id=task_id, group_id=group_id, labels=labels
         )
         resp = self._stub.OpenTrajectory(req, timeout=self._timeout)
-        token = resp.write_token if resp.HasField("write_token") else None
-        return TrajectoryWriter(self, run_id, trajectory_id, token, resp.summary)
+        # An empty token means the trajectory is finished and has no writer.
+        return TrajectoryWriter(self, run_id, trajectory_id, resp.write_token or None, resp.summary)
 
     def finish(
         self,
@@ -124,7 +124,7 @@ class TrajectoryStoreClient:
         score: float | None = None,
         outcome: str = "",
         extra: Mapping[str, bytes] | None = None,
-        write_token: int | None = None,
+        write_token: str | None = None,
     ) -> pb.FinishTrajectoryResponse:
         """Closes a trajectory. The owner of an episode can do this without a write token.
 
@@ -133,10 +133,9 @@ class TrajectoryStoreClient:
         different status raises ``FinishedError``.
         """
         req = pb.FinishTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, status=status, outcome=outcome, extra=extra
+            run_id=run_id, trajectory_id=trajectory_id, status=status, outcome=outcome, extra=extra,
+            write_token=write_token or "",
         )
-        if write_token is not None:
-            req.write_token = write_token
         if score is not None:
             req.score = score
         try:
@@ -145,14 +144,13 @@ class TrajectoryStoreClient:
             raise _translate(err) from err
 
     def record_checkpoint(
-        self, run_id: str, trajectory_id: str, num_turns: int, reference: str, *, write_token: int | None = None
+        self, run_id: str, trajectory_id: str, num_turns: int, reference: str, *, write_token: str | None = None
     ) -> None:
-        """Notes that a sandbox snapshot matches the state after ``num_turns`` turns."""
+        """Notes that a snapshot kept outside the store matches the state after ``num_turns`` turns."""
         req = pb.RecordCheckpointRequest(
-            run_id=run_id, trajectory_id=trajectory_id, num_turns=num_turns, reference=reference
+            run_id=run_id, trajectory_id=trajectory_id, num_turns=num_turns, reference=reference,
+            write_token=write_token or "",
         )
-        if write_token is not None:
-            req.write_token = write_token
         try:
             self._stub.RecordCheckpoint(req, timeout=self._timeout)
         except grpc.RpcError as err:
@@ -196,7 +194,7 @@ class TrajectoryStoreClient:
         statuses: Iterable["pb.TrajectoryStatus"] = (),
         include_extra: bool = False,
     ) -> pb.GetSummariesResponse:
-        """Looks up specific trajectories by id or by sample key, oldest first."""
+        """Looks up specific trajectories by id or by sample key."""
         req = pb.GetSummariesRequest(
             run_id=run_id, trajectory_ids=trajectory_ids, sample_keys=sample_keys, statuses=list(statuses),
             include_extra=include_extra,
@@ -230,10 +228,11 @@ class TrajectoryStoreClient:
 class TrajectoryWriter:
     """The writer of one trajectory, as returned by ``TrajectoryStoreClient.open``."""
 
-    def __init__(self, client: TrajectoryStoreClient, run_id: str, trajectory_id: str, write_token: int | None, summary):
+    def __init__(self, client: TrajectoryStoreClient, run_id: str, trajectory_id: str, write_token: str | None, summary):
         self._client = client
         self.run_id = run_id
         self.trajectory_id = trajectory_id
+        #: An opaque string, or ``None`` when the trajectory was already finished at open.
         self.write_token = write_token
         #: The trajectory as it was when opened. ``summary.num_turns`` tells a restarted
         #: writer how much is already stored.
@@ -249,7 +248,7 @@ class TrajectoryWriter:
             raise FinishedError(f"trajectory {self.trajectory_id!r} is finished and can only be read")
 
     def append(self, turn: pb.Turn) -> int:
-        """Saves one turn and returns the number of turns stored. Durable on return."""
+        """Saves one turn and returns the number of turns stored."""
         self._require_open()
         req = pb.AppendTurnRequest(
             run_id=self.run_id, trajectory_id=self.trajectory_id, write_token=self.write_token, turn=turn
