@@ -74,9 +74,9 @@ To use a PostgreSQL you already run, skip `postgres.yaml` and put its connection
 
 ## Check an install
 
-The image carries the conformance suite as `/trajectory-store-conformance`. It checks every requirement of the specification against the running store and prints the result for each. It leaves its test data in the store, under run ids that start with the `--run-id` you give.
+The image carries the conformance suite as `/trajectory-store-conformance`. It checks, against the running store, every requirement that the specification marks as checked, and prints the result for each. Its last line names the requirements it did not check. It leaves its test data in the store, under run ids that start with the `--run-id` you give.
 
-Run its two phases with a restart of the store in between. This also confirms that nothing is lost across the restart:
+Run its two phases with a restart of the store in between. This also confirms that nothing is lost across the restart. For a stricter check, delete the store's pod without a grace period and restart PostgreSQL as well:
 
 ```bash
 kubectl -n rl-blocks run conformance-write --rm -i --restart=Never --image=REGISTRY/trajectory-store:TAG \
