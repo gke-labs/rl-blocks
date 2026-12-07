@@ -71,7 +71,7 @@ A request carries two kinds of strings.
 | Kind | Strings | Rule |
 |---|---|---|
 | Names | Run id, trajectory id, sample key, task id, group id, label key, label value, checkpoint reference, outcome, and a turn's `policy_version` and `model` | Must not hold a NUL character (TS-1) |
-| Content | Every field of a message and of a tool call (`role`, `name`, `content`, `tool_call_id`, and a tool call's `id`, `name` and `arguments`), the `error` of a turn, and the bytes of `extra` data | May hold anything, NUL included, and is returned exactly (TS-4) |
+| Content | Every field of a message and of a tool call (`role`, `name`, `content`, `tool_call_id`, and a tool call's `id`, `name` and `arguments`), the `error` of a turn, and the keys and values of `extra` data | May hold anything, NUL included, and is returned exactly (TS-4). The keys of `extra` data count toward TS-12 |
 
 Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives.
 
@@ -81,7 +81,7 @@ An implementation must accept at least the following. It may accept more. A requ
 
 | # | Limit | Minimum | Checked |
 |---|---|---|---|
-| TS-10 | Size of one request or response message | 32 MiB | yes |
+| TS-10 | Size of one request or response message | 32 MiB | yes, for responses |
 | TS-11 | Size of one turn, serialized | 16 MiB | yes |
 | TS-12 | Total size of a trajectory's `extra` data, keys plus values | 16 MiB | yes |
 | TS-13 | Length of a run id, a trajectory id, a task id, a group id, a sample key, a label key, a label value, or a turn's `policy_version` or `model`, in bytes of UTF-8 | 256 | yes |

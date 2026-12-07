@@ -186,10 +186,12 @@ class TrajectoryStoreServicer(object):
         write token is not checked in that case. Finishing again with another
         status gives FAILED_PRECONDITION.
 
-        Other errors:
-        INVALID_ARGUMENT  the status is not a finished status.
-        NOT_FOUND         the trajectory does not exist.
-        ABORTED           a write token was given and is not the current one.
+        Other errors, in the order they are checked:
+        INVALID_ARGUMENT    the status is not a finished status.
+        RESOURCE_EXHAUSTED  the outcome or the extra data is larger than the
+        store accepts.
+        NOT_FOUND           the trajectory does not exist.
+        ABORTED             a write token was given and is not the current one.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
