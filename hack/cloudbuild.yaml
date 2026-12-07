@@ -102,12 +102,12 @@ steps:
     args:
       - -ceu
       - |
-        # The durable profile. Between the two phases the store is killed
-        # without a chance to shut down, and its PostgreSQL is restarted.
+        # The durable profile. Between the two phases the store and its
+        # PostgreSQL are both killed without a chance to shut down.
         docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
           --target store:9090 --wait 2m --restart-phase write --run-id ci-${BUILD_ID}
-        docker kill --signal KILL store
-        docker restart pg
+        docker kill --signal KILL store pg
+        docker start pg
         for i in $(seq 60); do docker exec pg pg_isready -U postgres && break; sleep 1; done
         docker start store
         docker run --rm --network cloudbuild --entrypoint /trajectory-store-conformance ${_IMAGE}:${BUILD_ID} \
