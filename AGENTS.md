@@ -1,22 +1,33 @@
 # rl-blocks
 
-rl-blocks is a set of composable, single-purpose services for reinforcement learning post-training of foundation models. Each service sits behind one small interface defined in `proto/`.
+rl-blocks is a set of composable, single-purpose building blocks for reinforcement learning post-training of foundation models. Each block is one small interface with a specification, a conformance suite and implementations. [docs/blocks.md](docs/blocks.md) is the definition of a block. Read it first.
 
 These instructions apply to every coding agent that works in this repository. `CLAUDE.md` imports this file.
 
+## Which task is this?
+
+| Task | Follow |
+|---|---|
+| Implementing a block on your own infrastructure, in your own repository | [implement-block](.agents/skills/implement-block/SKILL.md). The rest of this file is about changing this repository and does not apply |
+| Changing this repository | The constraints and the workflow below |
+
 ## Constraints
 
-- **The proto files are the source of truth.** Every interface is defined under `proto/`. Within a version, changes are additive only: do not remove or renumber fields, and do not change what an existing field means.
+- **The spec is normative.** Each block's `blocks/<block>/SPEC.md` says what an implementation must do. Where it and the code disagree, the code is wrong.
+- **The proto files are the source of truth for the interface.** Every interface is defined under `proto/`. Within a version, changes are additive only: do not remove or renumber fields, and do not change what an existing field means.
 - **Generated files are read-only.** Never hand-edit `*.pb.go` or `*_pb2*.py*`. Change the proto file and regenerate with `hack/cloudbuild.yaml`.
-- **Services hold no references to each other.** A service never calls another service. Only clients and adapters hold addresses.
-- **A service does not interpret what it stores or forwards** unless its interface says so.
+- **The rules of a block live in one place.** For a block with a backend seam that is its server core, `blocks/<block>/server/`. A backend stores and returns data and applies no rule.
+- **Every requirement that can be checked has a check** in the block's conformance suite, `blocks/<block>/conformance/`. The suite uses the generated client only.
+- **Blocks hold no references to each other.** A block never calls an implementation of another block. Only clients and adapters hold addresses.
+- **A block does not interpret what it stores or forwards** unless its spec says so.
+- **Nothing in a proto file, a spec or `docs/blocks.md` names a vendor, a product or a storage engine.**
 - **Every source file carries the Apache 2.0 license header.**
 
 ## Workflow
 
 1. **Understand the change before writing code.** Establish what it is for, which interfaces and stored formats it touches, and how it will be verified. Ask about anything that is missing.
-2. **For a change to an interface or a stored format, write the design down first.** Put it in the service's document under `docs/`, in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md).
-3. **Implement the agreed scope.** Add or update tests for the behavior the change states. Do not add tests only for coverage.
+2. **For a change to an interface or a stored format, write the design down first.** A change to an interface starts with the block's `SPEC.md`: the requirement text, then the proto file, then the conformance suite, then the implementations. Put it in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md).
+3. **Implement the agreed scope.** Behavior that a caller can observe is tested in the conformance suite, under its requirement number. Other tests cover only what the suite cannot see. Do not add tests only for coverage.
 4. **Before opening or updating a pull request,** follow [verify](.agents/skills/verify/SKILL.md), then [code-review](.agents/skills/code-review/SKILL.md). Fix or answer every finding. Report the commands you ran and their results, including failures and checks that could not run.
 5. **A maintainer merges.** Agents do not merge.
 
@@ -40,7 +51,9 @@ Build, code generation and tests run in containers and need no local toolchain:
 gcloud builds submit --config hack/cloudbuild.yaml .
 ```
 
-The Go tests need a real PostgreSQL and read its address from `TEST_POSTGRES_URL`.
+The pipeline regenerates code from the proto files, runs the Go tests, builds the image, and runs the conformance suite and the Python client check against a running store on each backend.
+
+`go test ./...` runs the conformance suite against the server core on the in-memory backend. It also runs it on PostgreSQL when `TEST_POSTGRES_URL` holds the address of one, and fails without one when `REQUIRE_POSTGRES` is set.
 
 ## Pull requests and commits
 
