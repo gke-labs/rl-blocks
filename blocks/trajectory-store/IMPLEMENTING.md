@@ -67,7 +67,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | A backend never changes what it is given and keeps no reference to it after the call returns, which for a `Tx` is `Update`. What it returns belongs to the caller | The core reuses and changes records freely |
 | `Find` filters exactly as described and orders by creation time, then by the bytes of the trajectory id | Requirements TS-100 and TS-101 |
 | `Find` and `List` load no record beyond their byte budget, which counts everything a record carries | One call must not be able to exhaust the server's memory, and the core must be able to send what it gets |
-| `List` returns each matching record once across its cursors, and refuses a cursor it did not issue whatever the filter | Requirement TS-112 |
+| `List` returns each matching record once across its cursors, and refuses a cursor that is not well-formed whatever the filter | Requirement TS-112 |
 | Times come back to the microsecond. The core produces none finer | Requirements TS-8 and TS-100 |
 
 ### How the core uses it
@@ -83,16 +83,16 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | A backend returns | The core reports |
 |---|---|
 | `server.ErrNotFound` from `Get` | `NOT_FOUND` |
-| `server.ErrBadCursor` from `List` | `INVALID_ARGUMENT` |
+| `server.ErrBadCursor` from `List`, for a cursor that is not well-formed | `INVALID_ARGUMENT` |
 | `server.ErrTooLarge` from `Find` | `RESOURCE_EXHAUSTED` |
-| An error that carries a gRPC status | That status. Use it when you know the right code, such as `INVALID_ARGUMENT` for data your storage cannot hold |
+| An error that carries a gRPC status | That status. Use it when you know the right code, such as `DATA_LOSS` for stored data that cannot be read. Do not use `INVALID_ARGUMENT`: the core checks every input before it calls the backend, so data that your storage rejects is a fault of the store, and `INTERNAL` says so |
 | An error wrapped with `server.Unavailable(err)` | `UNAVAILABLE`, which tells callers to retry. Use it for lost connections, timeouts and conflicts that a retry gets past |
 | An error that wraps `context.Canceled` or `context.DeadlineExceeded` | `CANCELLED` or `DEADLINE_EXCEEDED`, whatever else the error carries. The caller gave up, the storage did not fail |
 | Any other error | `INTERNAL`. Callers do not retry it, so wrap what a retry may get past |
 
 ### Serving it
 
-Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes. Configure the gRPC server to accept and send messages of at least 32 MiB (TS-10), and pass the size it can send as `server.MaxResponseBytes`. The core hands it to the backend as the byte budget of `Find` and `List`.
+Build a server from your backend with `server.New(backend)` and register it on a gRPC server. [`cmd/trajectory-store`](../../cmd/trajectory-store) shows the few lines this takes. Configure the gRPC server to accept and send messages of at least 32 MiB (TS-10), and pass the size it can send as `server.MaxResponseBytes`. The core hands it to the backend as the byte budget of `Find` and `List`. `server.MaxConcurrentReads` sets how many `GetSummaries` and `ListTrajectories` calls build a response at one time, which bounds the memory that reads take.
 
 ## Prove that it conforms
 
