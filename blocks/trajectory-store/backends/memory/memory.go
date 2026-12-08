@@ -199,6 +199,16 @@ func (t *trajectory) size(withExtra bool) int64 {
 
 // Find implements server.Backend.
 func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*server.Record, error) {
+	// Sets, built before the lock is taken, so that the scan under the lock
+	// costs one lookup per trajectory however many ids the query holds.
+	ids := make(map[string]bool, len(q.IDs))
+	for _, id := range q.IDs {
+		ids[id] = true
+	}
+	keys := make(map[string]bool, len(q.SampleKeys))
+	for _, key := range q.SampleKeys {
+		keys[key] = true
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var (
@@ -206,8 +216,8 @@ func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*serv
 		total int64
 	)
 	for key, t := range b.trajectories {
-		byID := slices.Contains(q.IDs, key.TrajectoryID)
-		byKey := t.record.SampleKey != "" && slices.Contains(q.SampleKeys, t.record.SampleKey)
+		byID := ids[key.TrajectoryID]
+		byKey := t.record.SampleKey != "" && keys[t.record.SampleKey]
 		if key.RunID == runID && (byID || byKey) && hasStatus(q.Statuses, t.record.Status) {
 			found = append(found, t)
 			total += t.size(q.WithExtra)

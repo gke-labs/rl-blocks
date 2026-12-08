@@ -73,7 +73,7 @@ A request carries two kinds of strings.
 | Names | Run id, trajectory id, sample key, task id, group id, label key, label value, checkpoint reference, outcome, and a turn's `policy_version` and `model` | Must not hold a NUL character (TS-1) |
 | Content | Every field of a message and of a tool call (`role`, `name`, `content`, `tool_call_id`, and a tool call's `id`, `name` and `arguments`), the `error` of a turn, and the keys and values of `extra` data | May hold anything, NUL included, and is returned exactly (TS-4). The keys of `extra` data count toward TS-12 |
 
-Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives.
+Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives. Tokens are not proof of anything: an implementation need not be able to tell a token it issued from a string of the same form.
 
 ## Limits
 
@@ -204,7 +204,7 @@ Browses a run.
 |---|---|---|
 | TS-110 | Only trajectories that match every filter given must be returned: task id, group id, one of the statuses, and all of the labels. TS-102 applies to the status filter | yes |
 | TS-111 | A page must hold at most `page_size` summaries, at most 100 when it is 0, and at most 1000 when it is larger than 1000. A negative `page_size` must give `INVALID_ARGUMENT` | yes |
-| TS-112 | `next_page_token` is an opaque string, empty on the last page. Following the tokens with the same filters must return every matching trajectory exactly once, provided none is created or changes status meanwhile. The order is the implementation's choice. A string that is not a page token must give `INVALID_ARGUMENT` | yes |
+| TS-112 | `next_page_token` is an opaque string, empty on the last page. Following the tokens with the same filters must return every matching trajectory exactly once, provided none is created or changes status meanwhile. The order is the implementation's choice. A string that is not a well-formed page token must give `INVALID_ARGUMENT`. What a well-formed token that the implementation did not issue gives is not specified | yes |
 
 ## Retrying after an unknown outcome
 
@@ -224,7 +224,7 @@ A caller that gets `UNAVAILABLE` or `DEADLINE_EXCEEDED`, or loses the response, 
 | Code | Meaning | What a caller does |
 |---|---|---|
 | `INVALID_ARGUMENT` | The request can never succeed as sent | Fix the request |
-| `RESOURCE_EXHAUSTED` | The request or the response is larger than the implementation allows | Send or ask for less per call |
+| `RESOURCE_EXHAUSTED` | The request or the response is larger, or the trajectory holds more, than the implementation allows | For a size, send or ask for less per call. For a count of turns, labels or checkpoints, the trajectory is full: stop adding to it |
 | `NOT_FOUND` | The trajectory does not exist | |
 | `FAILED_PRECONDITION` | The trajectory is finished | Stop writing to it |
 | `ABORTED` | The write token is stale, or a read overlapped a change | A replaced writer stops writing. A reader reads again |

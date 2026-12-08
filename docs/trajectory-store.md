@@ -72,7 +72,9 @@ Callers connect to `trajectory-store.rl-blocks.svc:9090`.
 
 To use a PostgreSQL you already run, skip `postgres.yaml` and put its connection URL in the `url` key of the Secret. The store creates its tables when it starts, in a schema of its own, so it can share a database with other software.
 
-There are no migrations yet. The store records the version of its tables in the schema. A store that finds tables of another version, or tables without a version, does not start: it exits with an error that says the tables are from another version of the store. Drop the schema, which deletes its trajectories, or set `--postgres-schema` to a new one.
+There are no migrations yet. The store records the version of its tables in the schema. A store that finds tables of another version, tables without a version, or a version without all of its tables does not start: it exits with an error that says the tables are from another version of the store.
+
+**Upgrading from an earlier build.** A build whose tables differ does not read the old ones. It refuses to start with that error, and the tables must be reset: drop the schema, which deletes its trajectories, or set `--postgres-schema` to a new one. Builds from before the store recorded a version left tables without one, so the first upgrade from such a build always needs the reset.
 
 ## Check an install
 
@@ -99,10 +101,13 @@ The [implementing guide](../blocks/trajectory-store/IMPLEMENTING.md#prove-that-i
 | `--postgres-url` | `TRAJECTORY_STORE_POSTGRES_URL` | none, required by the `postgres` backend | PostgreSQL connection URL |
 | `--postgres-schema` | `TRAJECTORY_STORE_POSTGRES_SCHEMA` | `rl_blocks` | Schema that holds the store's tables |
 | `--listen` | `TRAJECTORY_STORE_LISTEN` | `:9090` | Address to serve gRPC on |
-| `--max-message-mb` | | `64` | Largest gRPC message accepted or sent, in MiB. At least 32, which the specification requires |
+| `--max-message-mb` | | `32` | Largest gRPC message accepted or sent, in MiB. At least 32, which the specification requires |
+| `--max-concurrent-reads` | | `8` | How many `GetSummaries` and `ListTrajectories` calls build a response at one time. Further calls wait |
 | `--startup-timeout` | | `2m` | How long to keep retrying the database at startup |
 
 The limits of this implementation are the minimums of the specification, with two exceptions: the message size, which `--max-message-mb` sets, and the number of turns in one trajectory, which is 100,000.
+
+Memory: a read that returns a full response holds it about three times over while it is built and sent, so reads can take up to 3 x `--max-message-mb` x `--max-concurrent-reads`. That is 768 MiB with the defaults. Writes add the turns in flight, at most 16 MiB each. The memory limit in `deploy/trajectory-store/trajectory-store.yaml` is 2 GiB, which fits the defaults. Raise it when you raise either flag.
 
 The store serves the standard gRPC health service. The default service reports whether the backend is reachable. The service named `liveness` reports that the process is running.
 

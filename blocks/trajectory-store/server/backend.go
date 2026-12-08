@@ -118,8 +118,9 @@ type Backend interface {
 	// ends the page after the record that takes its size past maxBytes, and
 	// loads none beyond it. A page holds at least one record when any
 	// matches. The order and the content of the cursor are the backend's
-	// choice. A cursor it did not issue gives ErrBadCursor, whatever the
-	// filter.
+	// choice. A cursor that is not well-formed gives ErrBadCursor, whatever
+	// the filter. A backend need not tell a well-formed cursor that it did
+	// not issue from one that it did.
 	List(ctx context.Context, runID string, f Filter, cursor string, limit int, maxBytes int64) (records []*Record, next string, err error)
 
 	// Turns returns stored turns in index order, starting at index from. It
@@ -167,8 +168,8 @@ type Tx interface {
 var (
 	// ErrNotFound is what Get returns for a trajectory that does not exist.
 	ErrNotFound = errors.New("trajectory not found")
-	// ErrBadCursor is what List returns for a cursor it did not issue.
-	ErrBadCursor = errors.New("not a cursor of this backend")
+	// ErrBadCursor is what List returns for a cursor that is not well-formed.
+	ErrBadCursor = errors.New("not a well-formed cursor of this backend")
 	// ErrTooLarge is what Find returns when the records found are larger
 	// than Query.MaxBytes.
 	ErrTooLarge = errors.New("the records found are larger than the limit")

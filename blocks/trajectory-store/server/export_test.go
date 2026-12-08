@@ -23,15 +23,16 @@ var ToStatus = toStatus
 // SetMaxTurns changes the largest number of turns in one trajectory, and
 // returns a function that puts the value back.
 func SetMaxTurns(n int32) (restore func()) {
-	old := maxTurns
-	maxTurns = n
-	return func() { maxTurns = old }
+	old := maxTurns.Swap(n)
+	return func() { maxTurns.Store(old) }
 }
 
 // SetTurnBatch changes how many turns and bytes GetTrajectory reads from the
 // backend at a time, and returns a function that puts the values back.
 func SetTurnBatch(turns int, bytes int64) (restore func()) {
-	oldTurns, oldBytes := turnBatchSize, turnBatchBytes
-	turnBatchSize, turnBatchBytes = turns, bytes
-	return func() { turnBatchSize, turnBatchBytes = oldTurns, oldBytes }
+	oldTurns, oldBytes := turnBatchSize.Swap(int64(turns)), turnBatchBytes.Swap(bytes)
+	return func() {
+		turnBatchSize.Store(oldTurns)
+		turnBatchBytes.Store(oldBytes)
+	}
 }

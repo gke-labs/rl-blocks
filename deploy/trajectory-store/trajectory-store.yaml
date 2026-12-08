@@ -89,10 +89,16 @@ spec:
               service: liveness
             periodSeconds: 10
             failureThreshold: 6
+          # The memory limit covers the store's defaults: 8 concurrent reads
+          # that each hold a response of 32 MiB about three times over, and
+          # room for turns being written. docs/trajectory-store.md says how
+          # to size it for other settings.
           resources:
             requests:
               cpu: 500m
               memory: 256Mi
+            limits:
+              memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

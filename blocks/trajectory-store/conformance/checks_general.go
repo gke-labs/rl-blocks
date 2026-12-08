@@ -327,6 +327,36 @@ func checkFailureChangesNothing(e *env) {
 	_, err = e.append("a", token, turn(3, "v1"))
 	e.that(err != nil, "an AppendTurn on a finished trajectory succeeded")
 	unchanged(sum, turns, "an AppendTurn on a finished trajectory")
+	// A call that is refused for what the trajectory already holds, when
+	// the implementation has such a limit: labels that, merged with those
+	// stored, are more than a trajectory may carry.
+	labels := func(from, to int) map[string]string {
+		m := map[string]string{}
+		for i := from; i < to; i++ {
+			m[fmt.Sprintf("label-%d", i)] = fmt.Sprint(i)
+		}
+		return m
+	}
+	e.mustRegister("full", &pb.RegisterTrajectoryRequest{Labels: labels(0, 32)})
+	fullToken := e.writer("full", "v1")
+	before := e.summary("full")
+	opened, err := e.open("full", &pb.OpenTrajectoryRequest{TaskId: "other", Labels: labels(32, 33)})
+	e.code(err, "OpenTrajectory with a label 33", codes.OK, codes.ResourceExhausted)
+	if err != nil {
+		e.that(proto.Equal(e.summary("full"), before), "an OpenTrajectory refused with RESOURCE_EXHAUSTED changed the trajectory: before %v, after %v", before, e.summary("full"))
+		e.mustAppend("full", fullToken, turn(1, "v1"))
+	} else {
+		fullToken = opened.GetWriteToken()
+	}
+	before = e.summary("full")
+	_, err = e.register("full", &pb.RegisterTrajectoryRequest{TaskId: "another", Labels: labels(33, 60)})
+	e.code(err, "RegisterTrajectory with labels 34 to 60", codes.OK, codes.ResourceExhausted)
+	if err != nil {
+		e.that(proto.Equal(e.summary("full"), before), "a RegisterTrajectory refused with RESOURCE_EXHAUSTED changed the trajectory: before %v, after %v", before, e.summary("full"))
+		_, err = e.append("full", fullToken, turn(7, "v1"))
+		e.code(err, "AppendTurn with a wrong index and the token from before a refused RegisterTrajectory", codes.OutOfRange)
+	}
+
 	// A call on a trajectory that does not exist must not create it.
 	_, err = e.append("unknown", token, turn(0, "v1"))
 	e.code(err, "AppendTurn on an unknown trajectory", codes.NotFound)

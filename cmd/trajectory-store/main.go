@@ -79,10 +79,14 @@ func main() {
 		backendName = flag.String("backend", envOr("TRAJECTORY_STORE_BACKEND", "postgres"), "where trajectories are kept: postgres, or memory, which loses them when the process stops")
 		postgresURL = flag.String("postgres-url", os.Getenv("TRAJECTORY_STORE_POSTGRES_URL"), "PostgreSQL connection URL (or TRAJECTORY_STORE_POSTGRES_URL)")
 		schema      = flag.String("postgres-schema", envOr("TRAJECTORY_STORE_POSTGRES_SCHEMA", postgres.DefaultSchema), "PostgreSQL schema that holds the store's tables")
-		maxMsgMB    = flag.Int("max-message-mb", 64, "largest gRPC message accepted or sent, in MiB. The specification asks for at least 32")
+		maxMsgMB    = flag.Int("max-message-mb", 32, "largest gRPC message accepted or sent, in MiB. The specification asks for at least 32")
+		maxReads    = flag.Int("max-concurrent-reads", 8, "how many GetSummaries and ListTrajectories calls build a response at one time. Each can hold a few times --max-message-mb of memory")
 		startupWait = flag.Duration("startup-timeout", 2*time.Minute, "how long to keep retrying the database at startup")
 	)
 	flag.Parse()
+	if *maxReads < 1 {
+		log.Fatalf("--max-concurrent-reads %d is below 1", *maxReads)
+	}
 	if *maxMsgMB < 32 {
 		log.Fatalf("--max-message-mb %d is below 32: the specification asks every implementation for messages of at least 32 MiB (TS-10)", *maxMsgMB)
 	}
@@ -107,7 +111,7 @@ func main() {
 	}
 	maxBytes := *maxMsgMB << 20
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxBytes), grpc.MaxSendMsgSize(maxBytes))
-	pb.RegisterTrajectoryStoreServer(srv, server.New(backend, server.MaxResponseBytes(int64(maxBytes))))
+	pb.RegisterTrajectoryStoreServer(srv, server.New(backend, server.MaxResponseBytes(int64(maxBytes)), server.MaxConcurrentReads(*maxReads)))
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(srv, healthSrv)
 	reflection.Register(srv)

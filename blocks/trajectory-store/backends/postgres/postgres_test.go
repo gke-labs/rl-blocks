@@ -35,8 +35,10 @@ func TestMapError(t *testing.T) {
 		err  error
 		want codes.Code
 	}{
-		{"bad data", &pgconn.PgError{Code: "22021"}, codes.InvalidArgument},
-		{"constraint", &pgconn.PgError{Code: "23505"}, codes.InvalidArgument},
+		// The core validates every input, so data that the database rejects
+		// is a fault of the store. Without a status the core says INTERNAL.
+		{"bad data", &pgconn.PgError{Code: "22021"}, codes.Unknown},
+		{"constraint", &pgconn.PgError{Code: "23505"}, codes.Unknown},
 		{"connection lost", &pgconn.PgError{Code: "08006"}, codes.Unavailable},
 		{"out of resources", &pgconn.PgError{Code: "53300"}, codes.Unavailable},
 		{"serialization failure", &pgconn.PgError{Code: "40001"}, codes.Unavailable},
@@ -95,6 +97,19 @@ func TestSchemaVersion(t *testing.T) {
 	}
 	if err := reopen(); !errors.Is(err, ErrSchemaMismatch) {
 		t.Errorf("open on a schema of another version: got %v, want ErrSchemaMismatch", err)
+	}
+	if _, err := first.pool.Exec(ctx, "UPDATE schema_version SET version = version - 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen(); err != nil {
+		t.Fatalf("open after the version was put back: %v", err)
+	}
+	// The right version with a table missing is not a schema of this version.
+	if _, err := first.pool.Exec(ctx, "DROP TABLE turns"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen(); !errors.Is(err, ErrSchemaMismatch) {
+		t.Errorf("open on a schema with a table missing: got %v, want ErrSchemaMismatch", err)
 	}
 	// Tables without a version are what a build from before versions leaves.
 	if _, err := first.pool.Exec(ctx, "DROP TABLE schema_version"); err != nil {

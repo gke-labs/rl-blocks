@@ -91,14 +91,14 @@ func mapError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch {
-		case strings.HasPrefix(pgErr.Code, "22"), strings.HasPrefix(pgErr.Code, "23"):
-			// The database rejected the data itself. Retrying cannot help.
-			return status.Errorf(codes.InvalidArgument, "storage rejected the request: %s", pgErr.Message)
 		case strings.HasPrefix(pgErr.Code, "08"), strings.HasPrefix(pgErr.Code, "40"), strings.HasPrefix(pgErr.Code, "53"), strings.HasPrefix(pgErr.Code, "57"):
 			// Connection loss, a serialization failure or deadlock, out of
 			// resources, or shutdown. A retry may get past each of them.
 			return server.Unavailable(err)
 		default:
+			// Everything else, including data that the database rejects. The
+			// core checks every input before it calls the backend, so
+			// rejected data is a fault of the store and not of the caller.
 			return fmt.Errorf("%s (%s)", pgErr.Message, pgErr.Code)
 		}
 	}
@@ -339,7 +339,7 @@ func update(ctx context.Context, dbtx pgx.Tx, key server.Key, fn func(server.Tx)
 		}
 		labelJSON, err := json.Marshal(labels)
 		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "labels: %v", err)
+			return fmt.Errorf("encode labels: %w", err)
 		}
 		// The last parameter says whether the row existed, and so is locked.
 		// A row that did not exist cannot be locked, and two transactions may
@@ -407,28 +407,39 @@ func (b *Backend) Find(ctx context.Context, runID string, q server.Query) ([]*se
 	const match = `t.run_id = $1 AND (t.trajectory_id = ANY($2::text[]) OR (t.sample_key <> '' AND t.sample_key = ANY($3::text[])))
 		AND (cardinality($4::smallint[]) = 0 OR t.status = ANY($4::smallint[]))`
 	total := `SELECT coalesce(sum(` + recordSize(q.WithExtra) + `), 0)::bigint FROM trajectories t WHERE ` + match
-	// One statement adds up the sizes and returns the records, so the sizes
-	// are those of the very records returned. It returns no record at all
-	// when they are over the budget.
-	rows, err := b.pool.Query(ctx, `SELECT `+recordColumns(extraColumn(q.WithExtra))+` FROM trajectories t
-		WHERE `+match+` AND (`+total+`) <= $5::bigint
-		ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, append(args, q.MaxBytes)...)
+	// The two statements run in one transaction that reads one snapshot, so
+	// the total is that of the very records the second one returns. The
+	// second returns no record at all when they are over the budget.
+	var (
+		size int64
+		recs []*server.Record
+	)
+	snapshot := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, b.pool, snapshot, func(dbtx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		batch.Queue(total, args...)
+		batch.Queue(`SELECT `+recordColumns(extraColumn(q.WithExtra))+` FROM trajectories t
+			WHERE `+match+` AND (`+total+`) <= $5::bigint
+			ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, append(args[:len(args):len(args)], q.MaxBytes)...)
+		results := dbtx.SendBatch(ctx, batch)
+		defer results.Close()
+		if err := results.QueryRow().Scan(&size); err != nil {
+			return err
+		}
+		rows, err := results.Query()
+		if err != nil {
+			return err
+		}
+		if recs, err = scanRecords(rows); err != nil {
+			return err
+		}
+		return results.Close()
+	})
 	if err != nil {
 		return nil, mapError(err)
 	}
-	recs, err := scanRecords(rows)
-	if err != nil {
-		return nil, mapError(err)
-	}
-	if len(recs) == 0 {
-		// Nothing matched, or what matched is over the budget.
-		var size int64
-		if err := b.pool.QueryRow(ctx, total, args...).Scan(&size); err != nil {
-			return nil, mapError(err)
-		}
-		if size > q.MaxBytes {
-			return nil, server.ErrTooLarge
-		}
+	if size > q.MaxBytes {
+		return nil, server.ErrTooLarge
 	}
 	return recs, nil
 }
@@ -474,7 +485,7 @@ func (b *Backend) List(ctx context.Context, runID string, f server.Filter, curso
 	if len(f.Labels) > 0 {
 		labelJSON, err := json.Marshal(f.Labels)
 		if err != nil {
-			return nil, "", status.Errorf(codes.InvalidArgument, "labels: %v", err)
+			return nil, "", fmt.Errorf("encode labels: %w", err)
 		}
 		add("t.labels @> $%d::jsonb", string(labelJSON))
 	}

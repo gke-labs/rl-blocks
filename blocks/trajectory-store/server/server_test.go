@@ -131,14 +131,15 @@ func TestTurnBatches(t *testing.T) {
 // turns of a read, which is when a change can split a read in two.
 type interrupted struct {
 	server.Backend
-	batches        atomic.Int32
-	afterFirstRead func()
+	batches atomic.Int32
+	// afterFirstRead is set by the test and called by the server.
+	afterFirstRead atomic.Pointer[func()]
 }
 
 func (b *interrupted) Turns(ctx context.Context, key server.Key, from int32, maxTurns int, maxBytes int64) ([][]byte, error) {
 	turns, err := b.Backend.Turns(ctx, key, from, maxTurns, maxBytes)
-	if b.batches.Add(1) == 1 && b.afterFirstRead != nil {
-		b.afterFirstRead()
+	if change := b.afterFirstRead.Load(); b.batches.Add(1) == 1 && change != nil && *change != nil {
+		(*change)()
 	}
 	return turns, err
 }
@@ -170,7 +171,7 @@ func TestReadNoticesChangedTurns(t *testing.T) {
 		}
 		// read reads the whole trajectory, with change run after the first batch.
 		read := func(change func()) (int, error) {
-			backend.afterFirstRead = change
+			backend.afterFirstRead.Store(&change)
 			backend.batches.Store(0)
 			stream, err := client.GetTrajectory(ctx, &pb.GetTrajectoryRequest{RunId: run, TrajectoryId: "a"})
 			if err != nil {
@@ -261,8 +262,8 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 			if status.Code(err) != tc.want {
 				t.Errorf("GetSummaries of %v with include_extra %v: got %v, want %v", tc.ids, tc.includeExtra, err, tc.want)
 			}
-			if tc.want == codes.ResourceExhausted && backend.bytes != 0 {
-				t.Errorf("GetSummaries of %v: the backend returned %d bytes with its refusal", tc.ids, backend.bytes)
+			if tc.want == codes.ResourceExhausted && backend.bytes.Load() != 0 {
+				t.Errorf("GetSummaries of %v: the backend returned %d bytes with its refusal", tc.ids, backend.bytes.Load())
 			}
 		}
 		// A listing still returns everything, in pages that each stop after
@@ -273,8 +274,8 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if backend.bytes > budget+4000 {
-				t.Errorf("the backend returned a page of %d bytes for a budget of %d", backend.bytes, budget)
+			if backend.bytes.Load() > budget+4000 {
+				t.Errorf("the backend returned a page of %d bytes for a budget of %d", backend.bytes.Load(), budget)
 			}
 			for _, sum := range page.GetSummaries() {
 				seen[sum.GetTrajectoryId()] = true
@@ -287,28 +288,30 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 			t.Errorf("the listing returned %d of 5 trajectories", len(seen))
 		}
 		// c, d and e cannot share a page, so the listing took more than one.
-		if backend.lists < 2 {
-			t.Errorf("the listing took %d page, want more than one", backend.lists)
+		if backend.lists.Load() < 2 {
+			t.Errorf("the listing took %d page, want more than one", backend.lists.Load())
 		}
 	})
 }
 
 // measured is a backend that notes how many bytes of checkpoint references
 // and extra data Find or List returned last, and how often List was called.
+// The server writes the counters and the test reads them, so they are atomic.
 type measured struct {
 	server.Backend
-	bytes int
-	lists int
+	bytes atomic.Int64
+	lists atomic.Int64
 }
 
 func (b *measured) measure(recs []*server.Record) {
-	b.bytes = 0
+	n := 0
 	for _, rec := range recs {
-		b.bytes += len(rec.Extra)
+		n += len(rec.Extra)
 		for _, cp := range rec.Checkpoints {
-			b.bytes += len(cp.Reference)
+			n += len(cp.Reference)
 		}
 	}
+	b.bytes.Store(int64(n))
 }
 
 func (b *measured) Find(ctx context.Context, runID string, q server.Query) ([]*server.Record, error) {
@@ -320,8 +323,68 @@ func (b *measured) Find(ctx context.Context, runID string, q server.Query) ([]*s
 func (b *measured) List(ctx context.Context, runID string, f server.Filter, cursor string, limit int, maxBytes int64) ([]*server.Record, string, error) {
 	recs, next, err := b.Backend.List(ctx, runID, f, cursor, limit, maxBytes)
 	b.measure(recs)
-	b.lists++
+	b.lists.Add(1)
 	return recs, next, err
+}
+
+// Find decides from one view of the data whether what it found fits the
+// budget. A record that grows and shrinks around the budget while Find runs
+// is either returned or refused. It is never left out of a successful
+// answer, which the core would report as a trajectory that does not exist.
+func TestFindNeverLosesARecordAtTheBudget(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend server.Backend) {
+		ctx := context.Background()
+		key := server.Key{RunID: fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano()), TrajectoryID: "a"}
+		// setReference gives the trajectory one checkpoint reference of n bytes.
+		setReference := func(n int) error {
+			return backend.Update(ctx, key, func(tx server.Tx) error {
+				tx.Put(&server.Record{Key: key, Status: 1, CreateTime: time.Now(), Blob: []byte("{}")})
+				tx.PutCheckpoint(0, strings.Repeat("r", n), time.Now())
+				return nil
+			})
+		}
+		if err := setReference(10); err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		writer := make(chan error, 1)
+		go func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					writer <- nil
+					return
+				default:
+				}
+				// Under the budget of 2000 bytes, then over it.
+				if err := setReference(10 + 4000*(i%2)); err != nil {
+					writer <- err
+					return
+				}
+			}
+		}()
+		found, refused := 0, 0
+		for i := 0; i < 400; i++ {
+			recs, err := backend.Find(ctx, key.RunID, server.Query{IDs: []string{"a"}, MaxBytes: 2000})
+			switch {
+			case errors.Is(err, server.ErrTooLarge):
+				refused++
+			case err != nil:
+				t.Fatal(err)
+			case len(recs) != 1:
+				t.Fatalf("Find returned %d records and no error for a trajectory that exists", len(recs))
+			case len(recs[0].Checkpoints) != 1 || len(recs[0].Checkpoints[0].Reference) != 10:
+				t.Fatalf("Find returned a record over its budget")
+			default:
+				found++
+			}
+		}
+		close(stop)
+		if err := <-writer; err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("returned %d times, refused %d times", found, refused)
+	})
 }
 
 // A trajectory takes turns up to the core's limit and no more, and replacing
