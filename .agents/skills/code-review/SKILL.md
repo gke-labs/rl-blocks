@@ -9,13 +9,23 @@ A reviewer with no prior context reads the change and reports whether it meets t
 
 ## Steps
 
-1. Identify the change: the diff against `main`, and the documents under `docs/` and the proto files that state what the code should do.
-2. Start one reviewer as a subagent with a fresh context. Give it only: how to see the diff, read access to this repository, and the bar below. Do not pass on the conversation, your own summary, or what you expect it to find.
-3. The reviewer verifies each finding against the code before reporting it.
-4. Fix each finding, or say why not. After fixes, run the review again with a new reviewer. Stop after three rounds and report what remains.
-5. Put a summary of the findings and their resolutions in the pull request description.
+1. Identify the change: a base ref, normally `main`, and a head ref.
+2. Start the reviewer as described under "The reviewer" below, with [the reviewer prompt](reviewer-prompt.md) and the two refs. Nothing else.
+3. Fix each finding, or say why not. After fixes, review again with a new reviewer. Stop after three rounds and report what remains.
+4. Put in the pull request description: a summary of the findings and their resolutions, how many rounds ran, and which model reviewed.
 
-If you cannot start a subagent with a fresh context, say so and stop.
+If you cannot start a reviewer that meets "The reviewer", say so and stop.
+
+## The reviewer
+
+The value of this review is that the reviewer knows nothing the repository does not say. Each rule below protects that.
+
+- **A new session each time.** Never continue a reviewer from an earlier round, and never reuse the session that wrote the code.
+- **Started in a clean checkout of this repository,** so that the only instructions and memory it loads are this repository's. A helper running inside the writer's session can inherit that session's memory, and does not qualify unless it is known to start empty.
+- **The prompt is the reviewer prompt file, word for word.** Do not add a summary, the history of the change, what earlier reviews found, where to look, or what to leave out. Anything the reviewer should know belongs in the repository, where the next reader will find it too.
+- **Limits you have accepted go in the documents, not in the prompt.** If a finding is known and accepted, state it in the spec or the code. A reviewer that then reports it is telling you the documents do not say it clearly.
+- **A different model from the one that wrote the code, when one is available.** A fresh context catches what was never written down. A different model also catches what the writer's model tends to get wrong.
+- **Read only.**
 
 ## The bar
 

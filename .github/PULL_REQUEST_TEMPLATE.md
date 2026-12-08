@@ -8,7 +8,7 @@
 
 ## Fresh-context review
 
-<!-- Summary of the code-review findings and how each was resolved, or why the review was not run. -->
+<!-- Summary of the code-review findings and how each was resolved, how many rounds ran and which model reviewed. Or why the review was not run. -->
 
 ## AI use
 
