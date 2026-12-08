@@ -19,6 +19,7 @@ Each block is one small interface with a specification, a conformance suite and 
 | `api/` | Go code generated from `proto/` |
 | `cmd/` | Go commands: the servers and the conformance commands |
 | `python/` | Python clients |
+| `integrations/` | Adapters that connect an RL framework to the blocks. [Miles](docs/miles.md) |
 | `deploy/` | Kubernetes manifests |
 | `images/` | Dockerfiles |
 | `docs/` | The block pattern and the user guides |
