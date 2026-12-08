@@ -38,10 +38,15 @@ type state struct {
 	Opens     int64 `json:"opens,omitempty"`
 	Takeovers int32 `json:"takeovers,omitempty"`
 	NumTurns  int32 `json:"num_turns,omitempty"`
-	// Versions holds the policy version of every stored turn, in turn order,
-	// as runs of equal versions. It answers the policy version fields of the
-	// summary without reading turns back.
-	Versions []versionRun `json:"versions,omitempty"`
+	// FirstVersion and LastVersion are the policy versions of the first and
+	// of the last stored turn. ChangeAt is the index of the first turn whose
+	// version differs from the first turn's, or nil when every turn shares
+	// one version. These three answer the policy version fields of the
+	// summary, and they keep the state the same size however long the
+	// trajectory is and however often its version changes.
+	FirstVersion string `json:"first_version,omitempty"`
+	LastVersion  string `json:"last_version,omitempty"`
+	ChangeAt     *int32 `json:"change_at,omitempty"`
 	// Revision grows whenever stored turns are replaced or dropped. A read
 	// compares it before and after to learn whether it saw one state.
 	Revision int64 `json:"revision,omitempty"`
@@ -54,12 +59,6 @@ type state struct {
 	FinishTime int64 `json:"finish_time,omitempty"`
 }
 
-// versionRun is Count consecutive turns that share one policy version.
-type versionRun struct {
-	Version string `json:"v"`
-	Count   int32  `json:"n"`
-}
-
 func decodeState(blob []byte) (*state, error) {
 	st := &state{}
 	if err := json.Unmarshal(blob, st); err != nil {
@@ -68,29 +67,43 @@ func decodeState(blob []byte) (*state, error) {
 	return st, nil
 }
 
-// pushVersion records the policy version of a turn added at the end.
-func (st *state) pushVersion(version string) {
-	if n := len(st.Versions); n > 0 && st.Versions[n-1].Version == version {
-		st.Versions[n-1].Count++
+// setTurnVersion records the policy version of the turn written at index,
+// which is the last turn afterwards: either a new turn or a replacement of
+// the last one. NumTurns already counts it.
+func (st *state) setTurnVersion(index int32, version string) {
+	if index == 0 {
+		st.FirstVersion, st.LastVersion, st.ChangeAt = version, version, nil
 		return
 	}
-	st.Versions = append(st.Versions, versionRun{Version: version, Count: 1})
+	// A replaced turn may have been the first to differ. The turns before
+	// it all share the first version, so the question starts over.
+	if st.ChangeAt != nil && *st.ChangeAt == index {
+		st.ChangeAt = nil
+	}
+	if st.ChangeAt == nil && version != st.FirstVersion {
+		st.ChangeAt = &index
+	}
+	st.LastVersion = version
 }
 
-// keepVersions forgets the policy versions of every turn at or after keep.
-func (st *state) keepVersions(keep int32) {
-	var kept []versionRun
-	for _, run := range st.Versions {
-		if keep <= 0 {
-			break
+// keepVersions updates the policy versions for a truncation to keep turns.
+// lastKept returns the policy version of the last turn that is kept. It is
+// called only when the kept turns hold more than one version, because only
+// then does the state not know it.
+func (st *state) keepVersions(keep int32, lastKept func() (string, error)) error {
+	switch {
+	case keep == 0:
+		st.FirstVersion, st.LastVersion, st.ChangeAt = "", "", nil
+	case st.ChangeAt == nil || *st.ChangeAt >= keep:
+		st.LastVersion, st.ChangeAt = st.FirstVersion, nil
+	default:
+		version, err := lastKept()
+		if err != nil {
+			return err
 		}
-		if run.Count > keep {
-			run.Count = keep
-		}
-		keep -= run.Count
-		kept = append(kept, run)
+		st.LastVersion = version
 	}
-	st.Versions = kept
+	return nil
 }
 
 // now is the time the core stamps on what it writes. Microseconds are the
@@ -127,7 +140,9 @@ func summary(rec *Record, st *state) (*pb.TrajectorySummary, error) {
 		Status:              pb.TrajectoryStatus(rec.Status),
 		Outcome:             st.Outcome,
 		NumTurns:            st.NumTurns,
-		MixedPolicyVersions: len(st.Versions) > 1,
+		FirstPolicyVersion:  st.FirstVersion,
+		LastPolicyVersion:   st.LastVersion,
+		MixedPolicyVersions: st.ChangeAt != nil,
 		Takeovers:           st.Takeovers,
 		CreateTime:          timestamppb.New(rec.CreateTime),
 		UpdateTime:          timestamppb.New(time.UnixMicro(st.UpdateTime)),
@@ -135,10 +150,6 @@ func summary(rec *Record, st *state) (*pb.TrajectorySummary, error) {
 	if st.ScoreBits != nil {
 		score := math.Float64frombits(*st.ScoreBits)
 		sum.Score = &score
-	}
-	if n := len(st.Versions); n > 0 {
-		sum.FirstPolicyVersion = st.Versions[0].Version
-		sum.LastPolicyVersion = st.Versions[n-1].Version
 	}
 	if st.FinishTime != 0 {
 		sum.FinishTime = timestamppb.New(time.UnixMicro(st.FinishTime))

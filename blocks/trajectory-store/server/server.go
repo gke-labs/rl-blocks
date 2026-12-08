@@ -463,7 +463,6 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 			// The last turn is replaced. A reader that is part way through
 			// must learn of it, and a snapshot taken after this turn no
 			// longer matches the record (TS-45).
-			st.keepVersions(index)
 			st.Revision++
 			tx.DeleteCheckpointsFrom(st.NumTurns)
 		default:
@@ -471,7 +470,7 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 				"turn index %d is neither the next turn nor the last one: trajectory %q has %d turns",
 				index, key.TrajectoryID, st.NumTurns)
 		}
-		st.pushVersion(turn.GetPolicyVersion())
+		st.setTurnVersion(turn.GetIndex(), turn.GetPolicyVersion())
 		turn.CreateTime = timestamppb.New(now)
 		payload, err := proto.Marshal(turn)
 		if err != nil {
@@ -514,7 +513,22 @@ func (c *core) TruncateTrajectory(ctx context.Context, req *pb.TruncateTrajector
 		// A snapshot taken after more turns than are kept no longer matches
 		// the record.
 		tx.DeleteCheckpointsFrom(keep + 1)
-		st.keepVersions(keep)
+		// The state knows the version of the new last turn unless the kept
+		// turns hold more than one. Then it is read from that turn.
+		err := st.keepVersions(keep, func() (string, error) {
+			payload, err := tx.Turn(keep - 1)
+			if err != nil {
+				return "", err
+			}
+			last := &pb.Turn{}
+			if payload == nil || proto.Unmarshal(payload, last) != nil {
+				return "", status.Errorf(codes.DataLoss, "stored turn %d of trajectory %q is missing or cannot be decoded", keep-1, key.TrajectoryID)
+			}
+			return last.GetPolicyVersion(), nil
+		})
+		if err != nil {
+			return err
+		}
 		st.NumTurns = keep
 		st.Revision++
 		numTurns = keep

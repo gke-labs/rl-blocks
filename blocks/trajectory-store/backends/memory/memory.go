@@ -77,10 +77,18 @@ func (t *trajectory) read(withExtra bool) *server.Record {
 // only when the callback succeeds.
 type tx struct {
 	record  *server.Record
+	turns   [][]byte // as stored before the update
 	changes []func(t *trajectory)
 }
 
 func (x *tx) Record() *server.Record { return x.record }
+
+func (x *tx) Turn(index int32) ([]byte, error) {
+	if index < 0 || int(index) >= len(x.turns) {
+		return nil, nil
+	}
+	return bytes.Clone(x.turns[index]), nil
+}
 
 func (x *tx) Put(rec *server.Record) {
 	stored := *rec
@@ -139,7 +147,7 @@ func (b *Backend) Update(_ context.Context, key server.Key, fn func(server.Tx) e
 	t := b.trajectories[key]
 	x := &tx{}
 	if t != nil {
-		x.record = t.read(false)
+		x.record, x.turns = t.read(false), t.turns
 	}
 	if err := fn(x); err != nil {
 		return err

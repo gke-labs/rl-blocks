@@ -33,7 +33,7 @@ The backend interface is a convenience of this repository, not part of the stand
 | Turns | run id, trajectory id, turn index | One opaque blob per turn |
 | Checkpoints | run id, trajectory id, number of turns | A reference string and a time |
 
-The indexed fields are: sample key, task id, group id, labels, status and creation time. Everything else about a trajectory is inside the blob, including what the core needs to apply the rules: the current write token, the takeover count, the policy version of each stored turn, and a revision number that the core raises whenever turns are replaced or dropped.
+The indexed fields are: sample key, task id, group id, labels, status and creation time. Everything else about a trajectory is inside the blob, including what the core needs to apply the rules: the current write token, the takeover count, the policy versions of the first and the last turn, and a revision number that the core raises whenever turns are replaced or dropped.
 
 ### The interface
 
@@ -43,6 +43,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 |---|---|
 | `Update(key, fn)` | Runs `fn` on one trajectory and applies what it changed, all together. May run `fn` more than once |
 | `Tx.Record` | The stored record with its checkpoints, as it was before the update, or nil |
+| `Tx.Turn` | The stored payload of one turn, as it was before the update. The core reads one turn this way when it truncates a trajectory whose turns carry more than one policy version |
 | `Tx.Put` | Creates the record or replaces its indexed fields and blob |
 | `Tx.SetExtra` | Replaces the extra data, or clears it |
 | `Tx.PutTurn`, `Tx.DeleteTurnsFrom` | Stores one turn. Drops the turns from an index on |
@@ -74,7 +75,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 - **Every write call is one `Update`.** The core reads the record, applies the spec's checks, and writes the record back with the turn, checkpoint or extra data that the call changes.
 - **An `Update` whose outcome is unknown is safe to repeat.** The caller retries when the core reports `UNAVAILABLE`. The spec's section on retrying says what a repeat of each call does.
 - **Reading a trajectory** is one `Get`, then `Turns` in batches, then one more `Get`. If the revision number in the blob changed in between, turns were replaced or dropped and the core ends the stream with `ABORTED`, which is how it meets TS-92.
-- **Policy versions** are kept in the blob, one entry per run of equal versions. The core never needs to read turns back to answer TS-60 to TS-62.
+- **Policy versions** are kept in the blob as three values: the first version, the last version, and the index of the first turn whose version differs from the first. The blob therefore stays the same size however long the trajectory is. The core reads a turn back in one case only, through `Tx.Turn`: a truncation that keeps turns of more than one version, where it needs the version of the new last turn.
 - **The limits on a request** are checked by the core before it calls the backend, so a backend sees only names and references within them. Three limits depend on what is stored: the labels a trajectory has after a merge, its checkpoints and its turns. The core checks those inside `Update`, before it writes anything.
 
 ### Errors

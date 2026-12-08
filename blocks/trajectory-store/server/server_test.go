@@ -352,6 +352,43 @@ func TestTurnLimit(t *testing.T) {
 	}
 }
 
+// The state that the core keeps per trajectory stays the same size however
+// often the policy version changes, so a summary is always small enough to
+// send and an append costs the same on turn 1000 as on turn 1.
+func TestStateStaysSmall(t *testing.T) {
+	backend := memory.New()
+	client := conformancetest.Start(t, server.New(backend))
+	ctx := context.Background()
+	key := server.Key{RunID: "run", TrajectoryID: "a"}
+	open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: key.RunID, TrajectoryId: key.TrajectoryID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobSize := func() int {
+		rec, err := backend.Get(ctx, key, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rec.Blob)
+	}
+	var after10 int
+	for i := int32(0); i < 300; i++ {
+		// A version of its own on every turn, of a fixed length.
+		_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: key.RunID, TrajectoryId: key.TrajectoryID, WriteToken: open.GetWriteToken(),
+			Turn: &pb.Turn{Index: i, PolicyVersion: fmt.Sprintf("version-%04d", i)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 9 {
+			after10 = blobSize()
+		}
+	}
+	// The counters gain a digit or two. Nothing else may grow.
+	if after300 := blobSize(); after300 > after10+8 {
+		t.Errorf("the state is %d bytes after 10 turns and %d after 300: it grows with the trajectory", after10, after300)
+	}
+}
+
 // The core turns what a backend returns into the status a caller sees.
 func TestBackendErrors(t *testing.T) {
 	for _, tc := range []struct {

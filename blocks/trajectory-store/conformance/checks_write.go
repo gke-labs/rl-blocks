@@ -623,6 +623,37 @@ func checkPolicyVersionsAfterChange(e *env) {
 	e.versions("a", "after starting over with a v4 turn", "v4", "v4", false)
 	e.mustAppend("a", token, turn(0, "v5"))
 	e.versions("a", "after replacing the only turn with a v5 turn", "v5", "v5", false)
+
+	// Dropping turns of a trajectory with several versions, down to a point
+	// after the first change of version and then to one before it.
+	token = e.writer("b", "v1", "v1", "v2", "v3", "v2", "v1")
+	for _, tc := range []struct {
+		keep        int32
+		first, last string
+		mixed       bool
+	}{
+		{5, "v1", "v2", true},
+		{4, "v1", "v3", true},
+		{3, "v1", "v2", true},
+		{2, "v1", "v1", false},
+		{1, "v1", "v1", false},
+	} {
+		_, err = e.truncate("b", token, tc.keep)
+		e.ok(err, "TruncateTrajectory")
+		e.versions("b", fmt.Sprintf("after keeping %d turns of v1, v1, v2, v3, v2, v1", tc.keep), tc.first, tc.last, tc.mixed)
+	}
+	// Replacing the turn that was the first to differ.
+	token = e.writer("c", "v1", "v2")
+	e.mustAppend("c", token, turn(1, "v3"))
+	e.versions("c", "after replacing the v2 turn of v1, v2 with a v3 turn", "v1", "v3", true)
+	e.mustAppend("c", token, turn(2, "v1"))
+	e.versions("c", "with versions v1, v3, v1", "v1", "v1", true)
+	e.mustAppend("c", token, turn(2, "v3"))
+	_, err = e.truncate("c", token, 2)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("c", "after keeping 2 turns of v1, v3, v3", "v1", "v3", true)
+	e.mustAppend("c", token, turn(1, "v1"))
+	e.versions("c", "after replacing the v3 turn of v1, v3 with a v1 turn", "v1", "v1", false)
 }
 
 func checkCheckpoint(e *env) {

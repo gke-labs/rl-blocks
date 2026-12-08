@@ -45,8 +45,10 @@ type Backend struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects to PostgreSQL, creates the schema and tables when needed and
-// returns a ready backend. The caller owns Close.
+// Open connects to PostgreSQL, creates the schema and tables when there are
+// none and returns a ready backend. It returns an error that wraps
+// ErrSchemaMismatch when the tables it finds are from another version. The
+// caller owns Close.
 func Open(ctx context.Context, postgresURL, schema string) (*Backend, error) {
 	if schema == "" {
 		schema = DefaultSchema
@@ -196,10 +198,24 @@ func (e *fnError) Error() string { return e.err.Error() }
 // tx implements server.Tx. It collects the changes, and Update applies them
 // after the callback returns.
 type tx struct {
-	key server.Key
-	rec *server.Record
-	put *server.Record
-	ops []statement
+	ctx  context.Context
+	dbtx pgx.Tx
+	key  server.Key
+	rec  *server.Record
+	put  *server.Record
+	ops  []statement
+}
+
+// Turn reads inside the transaction that holds the trajectory's row lock.
+// Nothing the callback changed has been sent yet, so it sees what is stored.
+func (t *tx) Turn(index int32) ([]byte, error) {
+	var payload []byte
+	err := t.dbtx.QueryRow(t.ctx, `SELECT payload FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index = $3`,
+		t.key.RunID, t.key.TrajectoryID, index).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return payload, err
 }
 
 type statement struct {
@@ -310,7 +326,7 @@ func update(ctx context.Context, dbtx pgx.Tx, key server.Key, fn func(server.Tx)
 	if err != nil {
 		return err
 	}
-	t := &tx{key: key, rec: rec}
+	t := &tx{ctx: ctx, dbtx: dbtx, key: key, rec: rec}
 	if err := fn(t); err != nil {
 		return &fnError{err: err}
 	}
