@@ -13,10 +13,10 @@
 # limitations under the License.
 
 # Image for the trajectory store. It also carries the conformance command.
-# Build from the repository root:
-#   docker build -f images/trajectory-store/Dockerfile -t trajectory-store .
-ARG GO_VERSION=1.27
-FROM golang:${GO_VERSION} AS build
+# Build it with "make image", which passes the Go image that
+# hack/versions.env names.
+ARG GO_IMAGE
+FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -26,6 +26,11 @@ COPY blocks/ blocks/
 RUN CGO_ENABLED=0 go build -trimpath -o /out/trajectory-store ./cmd/trajectory-store \
  && CGO_ENABLED=0 go build -trimpath -o /out/trajectory-store-conformance ./cmd/trajectory-store-conformance
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# The binaries are static, so the image holds nothing else but the root
+# certificates, for a PostgreSQL that is reached over TLS. It runs as a user
+# that is not root.
+FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/trajectory-store /out/trajectory-store-conformance /
+USER 65532:65532
 ENTRYPOINT ["/trajectory-store"]

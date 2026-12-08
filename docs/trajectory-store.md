@@ -46,7 +46,7 @@ When something fails:
 Build the image from the repository root and push it to a registry your cluster can pull from:
 
 ```bash
-docker build -f images/trajectory-store/Dockerfile -t REGISTRY/trajectory-store:TAG .
+make image IMAGE=REGISTRY/trajectory-store:TAG
 docker push REGISTRY/trajectory-store:TAG
 ```
 
@@ -113,7 +113,7 @@ Turns and extra data can be large, and gRPC clients receive at most 4 MiB by def
 
 ## Development
 
-Code generation, build and tests run in containers through [`hack/cloudbuild.yaml`](../hack/cloudbuild.yaml). [AGENTS.md](../AGENTS.md) describes it.
+Code generation, build and tests run in containers and need only `make`, `bash` and Docker. `make ci` runs everything. [AGENTS.md](../AGENTS.md) lists the single targets.
 
 | Path | Contents |
 |---|---|

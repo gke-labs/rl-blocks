@@ -20,6 +20,8 @@ Usage: python hack/python_client_check.py <host:port>
 import sys
 import time
 
+import grpc
+
 from rl_blocks import trajectory_store as ts
 
 
@@ -42,7 +44,10 @@ def turn(i: int) -> ts.Turn:
 def main() -> None:
     target = sys.argv[1]
     run_id = f"python-check-{time.time_ns()}"
-    with ts.TrajectoryStoreClient(target) as store:
+    # A store that was just started may not be listening yet.
+    channel = grpc.insecure_channel(target)
+    grpc.channel_ready_future(channel).result(timeout=120)
+    with ts.TrajectoryStoreClient(target, channel=channel) as store:
         store.register(run_id, "a", sample_key="r0_g0_s0", task_id="task", group_id="g0", labels={"training_step": "0"})
 
         first = store.open(run_id, "a")

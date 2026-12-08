@@ -59,8 +59,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: trajectory-store
-          # Replace with the image you built from images/trajectory-store/Dockerfile.
-          image: trajectory-store:latest
+          # Replace with the image you built with "make image" and pushed.
+          image: trajectory-store:dev
           args: ["--listen=:9090"]
           env:
             - name: TRAJECTORY_STORE_POSTGRES_URL

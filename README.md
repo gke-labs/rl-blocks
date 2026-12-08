@@ -22,7 +22,7 @@ Each block is one small interface with a specification, a conformance suite and 
 | `deploy/` | Kubernetes manifests |
 | `images/` | Dockerfiles |
 | `docs/` | The block pattern and the user guides |
-| `hack/` | Build and test scripts |
+| `Makefile`, `hack/` | The build and test entry point, its scripts and the pinned tool versions |
 | `.agents/skills/` | Step-by-step workflows for coding agents |
 
 ## Contributing

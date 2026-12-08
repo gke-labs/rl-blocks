@@ -15,7 +15,7 @@ These instructions apply to every coding agent that works in this repository. `C
 
 - **The spec is normative.** Each block's `blocks/<block>/SPEC.md` says what an implementation must do. Where it and the code disagree, the code is wrong.
 - **The proto files are the source of truth for the interface.** Every interface is defined under `proto/`. Within a version, changes are additive only: do not remove or renumber fields, and do not change what an existing field means.
-- **Generated files are read-only.** Never hand-edit `*.pb.go` or `*_pb2*.py*`. Change the proto file and regenerate with `hack/cloudbuild.yaml`.
+- **Generated files are read-only.** Never hand-edit `*.pb.go` or `*_pb2*.py*`. Change the proto file and regenerate with `make generate`.
 - **The rules of a block live in one place.** For a block with a backend seam that is its server core, `blocks/<block>/server/`. A backend stores and returns data and applies no rule.
 - **Every requirement that can be checked has a check** in the block's conformance suite, `blocks/<block>/conformance/`. The suite uses the generated client only.
 - **Blocks hold no references to each other.** A block never calls an implementation of another block. Only clients and adapters hold addresses.
@@ -45,13 +45,24 @@ If you cannot start a reviewer with a fresh context, say so and stop the review.
 
 ## Commands
 
-Build, code generation and tests run in containers and need no local toolchain:
+Build, code generation and tests run in containers. They need only `make`, `bash` and Docker, and no local toolchain:
 
 ```
-gcloud builds submit --config hack/cloudbuild.yaml .
+make ci
 ```
 
-The pipeline regenerates code from the proto files, runs the Go tests, builds the image, and runs the conformance suite and the Python client check against a running store on each backend.
+`make ci` runs these targets in order. Each can be run alone.
+
+| Target | What it does |
+|---|---|
+| `make generate` | Writes the Go and Python code generated from the proto files into the tree |
+| `make verify` | Checks formatting, `go vet`, `go.mod`, and that the generated files are what the proto files generate |
+| `make test` | Runs the Go tests against a PostgreSQL started for them |
+| `make image` | Builds the image, tagged `trajectory-store:dev` unless `IMAGE` says otherwise |
+| `make conformance` | Runs the conformance suite against the image: the durable profile on PostgreSQL, with both containers killed between the two phases, and the core profile on the in-memory backend |
+| `make python-check` | Runs the Python client check on the oldest supported and the latest runtimes, against both stores |
+
+`make clean` removes the containers, the network and the caches that the targets leave. The versions of every tool are pinned in `hack/versions.env`.
 
 `go test ./...` runs the conformance suite against the server core on the in-memory backend. It also runs it on PostgreSQL when `TEST_POSTGRES_URL` holds the address of one, and fails without one when `REQUIRE_POSTGRES` is set.
 
