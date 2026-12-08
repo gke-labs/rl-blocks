@@ -1,0 +1,57 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The single entry point for building and checking this repository. It needs
+# only make, bash and Docker: every other tool runs in a container. The tool
+# versions are in hack/versions.env.
+#
+#   make ci        everything below, in order
+#   make generate  write the Go and Python code generated from the proto files
+#   make verify    gofmt, go vet, go.mod and the generated files are up to date
+#   make test      the Go tests, against a PostgreSQL started for them
+#   make image     build the image, tagged $(IMAGE)
+#   make conformance   the conformance suite against the image on both backends
+#   make python-check  the Python client against both stores
+#   make clean     remove the containers, the network and the caches
+
+# The tag of the image. Override it to build for a registry:
+#   make image IMAGE=registry.example/trajectory-store:v1
+IMAGE ?= trajectory-store:dev
+export IMAGE
+
+.PHONY: ci generate verify test image conformance python-check clean
+
+ci:
+	hack/ci.sh
+
+generate:
+	hack/generate.sh
+
+verify:
+	hack/verify.sh
+
+test:
+	hack/test.sh
+
+image:
+	hack/image.sh
+
+conformance:
+	hack/conformance.sh
+
+python-check:
+	hack/python-check.sh
+
+clean:
+	hack/clean.sh

@@ -49,7 +49,7 @@ For proto changes, the reference is the [API Improvement Proposals](https://aip.
 
 - Tests check the behavior that matters and would fail if that behavior broke.
 - New behavior and each fixed bug has a test. Error paths and concurrent paths are covered where they are the point of the change.
-- Tests run in the repository's build pipeline. A test that nothing runs does not count.
+- Tests run in `make ci`. A test that nothing runs does not count.
 - Tests are not added only to raise coverage.
 
 ### 5. Security and operations
@@ -57,7 +57,7 @@ For proto changes, the reference is the [API Improvement Proposals](https://aip.
 - Input from callers is validated. No injection paths.
 - No secrets in the repository or in logs.
 - Nothing lets one caller exhaust the service for others without a limit.
-- Manifests have probes, resource requests and a restrictive security context. Dependencies and images are pinned where the pipeline relies on them.
+- Manifests have probes, resource requests and a restrictive security context. Dependencies and images are pinned where the build relies on them.
 
 ### 6. Clarity
 

@@ -226,9 +226,9 @@ class OpenTrajectoryResponse(_message.Message):
     __slots__ = ("write_token", "summary")
     WRITE_TOKEN_FIELD_NUMBER: _ClassVar[int]
     SUMMARY_FIELD_NUMBER: _ClassVar[int]
-    write_token: int
+    write_token: str
     summary: TrajectorySummary
-    def __init__(self, write_token: _Optional[int] = ..., summary: _Optional[_Union[TrajectorySummary, _Mapping]] = ...) -> None: ...
+    def __init__(self, write_token: _Optional[str] = ..., summary: _Optional[_Union[TrajectorySummary, _Mapping]] = ...) -> None: ...
 
 class AppendTurnRequest(_message.Message):
     __slots__ = ("run_id", "trajectory_id", "write_token", "turn")
@@ -238,9 +238,9 @@ class AppendTurnRequest(_message.Message):
     TURN_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_id: str
-    write_token: int
+    write_token: str
     turn: Turn
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[int] = ..., turn: _Optional[_Union[Turn, _Mapping]] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[str] = ..., turn: _Optional[_Union[Turn, _Mapping]] = ...) -> None: ...
 
 class AppendTurnResponse(_message.Message):
     __slots__ = ("num_turns",)
@@ -256,9 +256,9 @@ class TruncateTrajectoryRequest(_message.Message):
     NUM_TURNS_TO_KEEP_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_id: str
-    write_token: int
+    write_token: str
     num_turns_to_keep: int
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[int] = ..., num_turns_to_keep: _Optional[int] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[str] = ..., num_turns_to_keep: _Optional[int] = ...) -> None: ...
 
 class TruncateTrajectoryResponse(_message.Message):
     __slots__ = ("num_turns",)
@@ -275,10 +275,10 @@ class RecordCheckpointRequest(_message.Message):
     REFERENCE_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_id: str
-    write_token: int
+    write_token: str
     num_turns: int
     reference: str
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[int] = ..., num_turns: _Optional[int] = ..., reference: _Optional[str] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[str] = ..., num_turns: _Optional[int] = ..., reference: _Optional[str] = ...) -> None: ...
 
 class RecordCheckpointResponse(_message.Message):
     __slots__ = ()
@@ -302,12 +302,12 @@ class FinishTrajectoryRequest(_message.Message):
     EXTRA_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     trajectory_id: str
-    write_token: int
+    write_token: str
     status: TrajectoryStatus
     score: float
     outcome: str
     extra: _containers.ScalarMap[str, bytes]
-    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[int] = ..., status: _Optional[_Union[TrajectoryStatus, str]] = ..., score: _Optional[float] = ..., outcome: _Optional[str] = ..., extra: _Optional[_Mapping[str, bytes]] = ...) -> None: ...
+    def __init__(self, run_id: _Optional[str] = ..., trajectory_id: _Optional[str] = ..., write_token: _Optional[str] = ..., status: _Optional[_Union[TrajectoryStatus, str]] = ..., score: _Optional[float] = ..., outcome: _Optional[str] = ..., extra: _Optional[_Mapping[str, bytes]] = ...) -> None: ...
 
 class FinishTrajectoryResponse(_message.Message):
     __slots__ = ("summary", "already_finished")

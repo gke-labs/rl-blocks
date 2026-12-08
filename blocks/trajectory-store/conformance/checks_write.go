@@ -1,0 +1,807 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package conformance
+
+import (
+	"bytes"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
+)
+
+// The requirements on the calls that write.
+
+func checkRegisterCreates(e *env) {
+	sum := e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}})
+	e.that(sum.GetStatus() == pending, "a trajectory created by RegisterTrajectory has status %s, want PENDING", sum.GetStatus())
+	e.that(sum.GetRunId() == e.run && sum.GetTrajectoryId() == "a" && sum.GetSampleKey() == "key" && sum.GetTaskId() == "task" &&
+		sum.GetGroupId() == "group" && len(sum.GetLabels()) == 1 && sum.GetLabels()["k"] == "v", "the summary does not carry the fields of the request: %v", sum)
+	e.that(sum.GetNumTurns() == 0 && sum.GetTakeovers() == 0 && sum.Score == nil && sum.GetFinishTime() == nil, "a new trajectory is not empty: %v", sum)
+	e.that(proto.Equal(e.summary("a"), sum), "a read does not return the summary that RegisterTrajectory returned")
+	// No token is involved: the trajectory stays PENDING and any token is foreign to it.
+	_, err := e.append("a", "token", turn(0, ""))
+	e.code(err, "AppendTurn with a made-up token on a PENDING trajectory", codes.Aborted)
+	e.that(e.mustRegister("b", nil).GetStatus() == pending, "a trajectory created by an empty RegisterTrajectory is not PENDING")
+}
+
+// description is the descriptive fields of a summary, for comparing.
+func description(sum *pb.TrajectorySummary) string {
+	return fmt.Sprintf("sample_key=%q task_id=%q group_id=%q labels=%q", sum.GetSampleKey(), sum.GetTaskId(), sum.GetGroupId(), sum.GetLabels())
+}
+
+// mergeSteps is a sequence of descriptive fields and what the trajectory
+// must hold after each, by TS-21.
+var mergeSteps = []struct {
+	key, task, group string
+	labels           map[string]string
+	want             string
+}{
+	{"key", "task", "", map[string]string{"a": "1", "b": "2"}, `sample_key="key" task_id="task" group_id="" labels=map["a":"1" "b":"2"]`},
+	{"", "", "group", nil, `sample_key="key" task_id="task" group_id="group" labels=map["a":"1" "b":"2"]`},
+	{"key2", "", "", map[string]string{"b": "3", "c": "4"}, `sample_key="key2" task_id="task" group_id="group" labels=map["a":"1" "b":"3" "c":"4"]`},
+	{"", "task2", "group2", map[string]string{"a": ""}, `sample_key="key2" task_id="task2" group_id="group2" labels=map["a":"" "b":"3" "c":"4"]`},
+	{"", "", "", map[string]string{}, `sample_key="key2" task_id="task2" group_id="group2" labels=map["a":"" "b":"3" "c":"4"]`},
+}
+
+func checkRegisterMerges(e *env) {
+	for i, step := range mergeSteps {
+		sum := e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: step.key, TaskId: step.task, GroupId: step.group, Labels: step.labels})
+		e.that(description(sum) == step.want, "after step %d RegisterTrajectory returned %s, want %s", i, description(sum), step.want)
+		e.that(description(e.summary("a")) == step.want, "after step %d the trajectory holds %s, want %s", i, description(e.summary("a")), step.want)
+	}
+}
+
+func checkRegisterRepeat(e *env) {
+	req := func() *pb.RegisterTrajectoryRequest {
+		return &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}}
+	}
+	first := e.mustRegister("a", req())
+	e.that(sameSummary(e.mustRegister("a", req()), first), "repeating RegisterTrajectory on a PENDING trajectory changed it")
+	token := e.writer("a", "v1", "v2")
+	e.ok(e.checkpoint("a", token, 1, "ref"), "RecordCheckpoint")
+	before := e.summary("a")
+	again := e.mustRegister("a", req())
+	e.that(sameSummary(again, before), "repeating RegisterTrajectory on a RUNNING trajectory changed it: before %v, after %v", before, again)
+	e.that(sameSummary(e.summary("a"), before), "repeating RegisterTrajectory changed the stored trajectory")
+	e.mustAppend("a", token, turn(2, "v2"))
+}
+
+func checkRegisterFinished(e *env) {
+	e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", Labels: map[string]string{"k": "v"}})
+	e.writer("a", "v1")
+	e.mustFinish("a", completed)
+	before := e.summary("a")
+	sum, err := e.register("a", &pb.RegisterTrajectoryRequest{SampleKey: "key2", TaskId: "task2", GroupId: "group2", Labels: map[string]string{"k": "v2", "new": "1"}})
+	e.ok(err, "RegisterTrajectory on a finished trajectory")
+	e.that(proto.Equal(sum, before), "RegisterTrajectory on a finished trajectory did not return the stored summary: stored %v, returned %v", before, sum)
+	e.that(proto.Equal(e.summary("a"), before), "RegisterTrajectory changed a finished trajectory")
+}
+
+func checkOpen(e *env) {
+	resp := e.mustOpen("new")
+	e.that(resp.GetWriteToken() != "", "OpenTrajectory on a new trajectory returned no write token")
+	e.that(resp.GetSummary().GetStatus() == running && resp.GetSummary().GetTrajectoryId() == "new" && resp.GetSummary().GetRunId() == e.run,
+		"OpenTrajectory on a new trajectory returned %v, want status RUNNING", resp.GetSummary())
+	e.that(e.summary("new").GetStatus() == running, "a trajectory created by OpenTrajectory is stored as %s, want RUNNING", e.summary("new").GetStatus())
+	e.mustAppend("new", resp.GetWriteToken(), turn(0, ""))
+
+	e.mustRegister("registered", nil)
+	resp = e.mustOpen("registered")
+	e.that(resp.GetWriteToken() != "" && resp.GetSummary().GetStatus() == running, "OpenTrajectory on a PENDING trajectory returned %v, want a token and status RUNNING", resp)
+	e.that(e.summary("registered").GetStatus() == running, "a PENDING trajectory is stored as %s after OpenTrajectory, want RUNNING", e.summary("registered").GetStatus())
+	e.mustAppend("registered", resp.GetWriteToken(), turn(0, ""))
+}
+
+// rejected fails the check unless every write that takes a token gives
+// ABORTED for this one.
+func (e *env) rejected(id, token, what string) {
+	n := e.summary(id).GetNumTurns()
+	_, err := e.append(id, token, turn(int(n), ""))
+	e.code(err, "AppendTurn with "+what, codes.Aborted)
+	_, err = e.truncate(id, token, 0)
+	e.code(err, "TruncateTrajectory with "+what, codes.Aborted)
+	e.code(e.checkpoint(id, token, 0, "ref"), "RecordCheckpoint with "+what, codes.Aborted)
+	_, err = e.finish(id, &pb.FinishTrajectoryRequest{Status: completed, WriteToken: token})
+	e.code(err, "FinishTrajectory with "+what, codes.Aborted)
+}
+
+func checkOpenFences(e *env) {
+	first := e.writer("a", "v1")
+	second := e.writer("a")
+	e.that(second != first, "a second OpenTrajectory returned the first token again")
+	e.rejected("a", first, "the token of an earlier OpenTrajectory")
+	e.mustAppend("a", second, turn(1, "v1"))
+	third := e.writer("a")
+	e.rejected("a", first, "the token of the first of three OpenTrajectory calls")
+	e.rejected("a", second, "the token of the second of three OpenTrajectory calls")
+	e.mustAppend("a", third, turn(2, "v1"))
+	e.that(len(e.turns("a")) == 3, "the trajectory holds %d turns, want the 3 written with current tokens", len(e.turns("a")))
+}
+
+func checkTokensUnique(e *env) {
+	const workers, opens = 8, 25
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		tokens []string
+		errs   []error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < opens; i++ {
+				resp, err := e.open("a", nil)
+				mu.Lock()
+				tokens, errs = append(tokens, resp.GetWriteToken()), append(errs, err)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, token := range tokens {
+		e.ok(errs[i], "OpenTrajectory")
+		e.that(token != "", "OpenTrajectory returned no write token")
+		e.that(!seen[token], "a write token was issued twice in %d concurrent OpenTrajectory calls", workers*opens)
+		seen[token] = true
+	}
+	e.that(len(seen) == workers*opens, "%d OpenTrajectory calls returned %d tokens", workers*opens, len(seen))
+	// Then one after the other.
+	for i := 0; i < 50; i++ {
+		token := e.writer("a")
+		e.that(!seen[token], "a write token was issued twice")
+		seen[token] = true
+	}
+}
+
+func checkOpenSummary(e *env) {
+	e.mustRegister("a", nil)
+	resp := e.mustOpen("a")
+	e.that(resp.GetSummary().GetTakeovers() == 0 && resp.GetSummary().GetNumTurns() == 0, "the first OpenTrajectory returned %v, want no takeovers and no turns", resp.GetSummary())
+	for i := 0; i < 3; i++ {
+		e.mustAppend("a", resp.GetWriteToken(), turn(i, "v1"))
+	}
+	// RegisterTrajectory issues no token, so it is no takeover.
+	e.mustRegister("a", &pb.RegisterTrajectoryRequest{TaskId: "task"})
+	for takeovers := int32(1); takeovers <= 3; takeovers++ {
+		resp = e.mustOpen("a")
+		e.that(resp.GetSummary().GetNumTurns() == 3, "OpenTrajectory reports %d turns, want the 3 stored", resp.GetSummary().GetNumTurns())
+		e.that(resp.GetSummary().GetTakeovers() == takeovers, "OpenTrajectory number %d reports %d takeovers, want %d", takeovers+1, resp.GetSummary().GetTakeovers(), takeovers)
+		e.that(e.summary("a").GetTakeovers() == takeovers, "the stored summary reports %d takeovers, want %d", e.summary("a").GetTakeovers(), takeovers)
+	}
+	e.mustAppend("a", resp.GetWriteToken(), turn(3, "v1"))
+	e.that(e.mustOpen("a").GetSummary().GetNumTurns() == 4, "OpenTrajectory does not report a turn stored after the previous open")
+}
+
+func checkOpenFinished(e *env) {
+	e.writer("a", "v1")
+	e.mustFinish("a", infraFailed)
+	before := e.summary("a")
+	resp, err := e.open("a", &pb.OpenTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}})
+	e.ok(err, "OpenTrajectory on a finished trajectory")
+	e.that(resp.GetWriteToken() == "", "OpenTrajectory on a finished trajectory returned a write token")
+	e.that(proto.Equal(resp.GetSummary(), before), "OpenTrajectory on a finished trajectory did not return the stored summary: stored %v, returned %v", before, resp.GetSummary())
+	e.that(proto.Equal(e.summary("a"), before), "OpenTrajectory changed a finished trajectory")
+}
+
+func checkOpenDescribes(e *env) {
+	for i, step := range mergeSteps {
+		resp, err := e.open("a", &pb.OpenTrajectoryRequest{SampleKey: step.key, TaskId: step.task, GroupId: step.group, Labels: step.labels})
+		e.ok(err, "OpenTrajectory")
+		e.that(description(resp.GetSummary()) == step.want, "after step %d OpenTrajectory returned %s, want %s", i, description(resp.GetSummary()), step.want)
+		e.that(description(e.summary("a")) == step.want, "after step %d the trajectory holds %s, want %s", i, description(e.summary("a")), step.want)
+	}
+}
+
+func checkAppendRequired(e *env) {
+	token := e.writer("open", "v1")
+	e.mustRegister("pending", nil)
+	finishedToken := e.writer("finished", "v1")
+	e.mustFinish("finished", completed)
+	for _, id := range []string{"open", "pending", "finished", "unknown"} {
+		_, err := e.append(id, "", turn(1, ""))
+		e.code(err, fmt.Sprintf("AppendTurn without a write token on the trajectory %q", id), codes.InvalidArgument)
+	}
+	for id, tok := range map[string]string{"open": token, "pending": "token", "finished": finishedToken, "unknown": "token"} {
+		_, err := e.append(id, tok, nil)
+		e.code(err, fmt.Sprintf("AppendTurn without a turn on the trajectory %q", id), codes.InvalidArgument)
+		for _, index := range []int{-1, -2, -1 << 31} {
+			_, err = e.append(id, tok, turn(index, ""))
+			e.code(err, fmt.Sprintf("AppendTurn with index %d on the trajectory %q", index, id), codes.InvalidArgument)
+		}
+	}
+	e.that(e.summary("open").GetNumTurns() == 1, "a rejected AppendTurn changed the number of turns")
+}
+
+func checkAppendNotFound(e *env) {
+	_, err := e.append("unknown", "token", turn(0, ""))
+	e.code(err, "AppendTurn on an unknown trajectory", codes.NotFound)
+	// The same trajectory id in another run does not count.
+	token := e.writer("a")
+	_, err = e.c.AppendTurn(e.ctx, &pb.AppendTurnRequest{RunId: e.run + "-other", TrajectoryId: "a", WriteToken: token, Turn: turn(0, "")})
+	e.code(err, "AppendTurn on a trajectory id that exists only in another run", codes.NotFound)
+}
+
+func checkAppendFinished(e *env) {
+	for i, st := range []pb.TrajectoryStatus{completed, truncated, infraFailed, cancelled} {
+		id := fmt.Sprint("t", i)
+		token := e.writer(id, "v1")
+		e.mustFinish(id, st)
+		_, err := e.append(id, token, turn(1, "v1"))
+		e.code(err, fmt.Sprintf("AppendTurn on a trajectory finished as %s", st), codes.FailedPrecondition)
+		_, err = e.append(id, token, turn(0, "v1"))
+		e.code(err, fmt.Sprintf("AppendTurn that replaces the last turn of a trajectory finished as %s", st), codes.FailedPrecondition)
+		e.that(e.summary(id).GetNumTurns() == 1, "a finished trajectory gained a turn")
+	}
+}
+
+func checkAppendStaleToken(e *env) {
+	stale := e.writer("a", "v1")
+	current := e.writer("a")
+	// Tokens are opaque, so the suite does not look inside one. The current
+	// token with anything after it is not the current token, whatever
+	// tokens look like.
+	for what, token := range map[string]string{
+		"a stale token": stale,
+		"the current token with a token after it": current + stale,
+		"the current token with a character more": current + "x",
+	} {
+		_, err := e.append("a", token, turn(1, "v1"))
+		e.code(err, "AppendTurn with "+what, codes.Aborted)
+		_, err = e.append("a", token, turn(0, "v2"))
+		e.code(err, "AppendTurn that replaces the last turn with "+what, codes.Aborted)
+	}
+	e.that(e.summary("a").GetNumTurns() == 1 && e.summary("a").GetLastPolicyVersion() == "v1", "an AppendTurn that gave ABORTED changed the trajectory")
+	e.mustAppend("a", current, turn(1, "v1"))
+	// A trajectory that was never opened has no current token.
+	e.mustRegister("pending", nil)
+	_, err := e.append("pending", stale, turn(0, ""))
+	e.code(err, "AppendTurn on a trajectory that was never opened", codes.Aborted)
+}
+
+func checkAppend(e *env) {
+	token := e.writer("a")
+	for i := 0; i < 5; i++ {
+		t := turn(i, "v1")
+		n := e.mustAppend("a", token, t)
+		e.that(int(n) == i+1, "AppendTurn of turn %d returned num_turns %d, want %d", i, n, i+1)
+		e.that(int(e.summary("a").GetNumTurns()) == i+1, "after turn %d the summary has num_turns %d, want %d", i, e.summary("a").GetNumTurns(), i+1)
+	}
+	turns := e.turns("a")
+	e.that(len(turns) == 5, "5 turns were appended and %d are stored", len(turns))
+	for i, t := range turns {
+		e.that(sameTurn(t, turn(i, "v1")), "turn %d is not the turn that was appended", i)
+	}
+}
+
+func checkAppendReplacesLast(e *env) {
+	token := e.writer("a", "v1", "v1", "v1")
+	for n, ref := range []string{"at-0", "at-1", "at-2", "at-3"} {
+		e.ok(e.checkpoint("a", token, int32(n), ref), "RecordCheckpoint")
+	}
+	replacement := turn(2, "v2")
+	replacement.Output.Content = "replaced"
+	n := e.mustAppend("a", token, replacement)
+	e.that(n == 3, "AppendTurn that replaces the last turn returned num_turns %d, want 3", n)
+	turns := e.turns("a")
+	e.that(len(turns) == 3, "the trajectory holds %d turns after its last turn was replaced, want 3", len(turns))
+	e.that(sameTurn(turns[2], replacement), "the last turn is not the replacement")
+	e.that(sameTurn(turns[0], turn(0, "v1")) && sameTurn(turns[1], turn(1, "v1")), "replacing the last turn changed an earlier turn")
+	var kept []string
+	for _, cp := range e.summary("a").GetCheckpoints() {
+		kept = append(kept, cp.GetReference())
+	}
+	e.that(fmt.Sprint(kept) == "[at-0 at-1 at-2]", "after the last of 3 turns was replaced the checkpoints are %v, want [at-0 at-1 at-2]", kept)
+	// The replaced turn can be replaced again, and the trajectory goes on.
+	e.mustAppend("a", token, turn(2, "v3"))
+	e.that(e.mustAppend("a", token, turn(3, "v3")) == 4, "AppendTurn after a replacement did not append")
+	// A single turn is the last turn too.
+	token = e.writer("b", "v1")
+	e.that(e.mustAppend("b", token, turn(0, "v2")) == 1, "replacing the only turn changed the number of turns")
+}
+
+func checkAppendOutOfRange(e *env) {
+	token := e.writer("a")
+	for _, index := range []int{1, 7} {
+		_, err := e.append("a", token, turn(index, ""))
+		e.code(err, fmt.Sprintf("AppendTurn with index %d on a trajectory with no turns", index), codes.OutOfRange)
+	}
+	for i := 0; i < 4; i++ {
+		e.mustAppend("a", token, turn(i, "v1"))
+	}
+	for _, index := range []int{5, 2, 0, 1 << 30} {
+		_, err := e.append("a", token, turn(index, "v2"))
+		e.code(err, fmt.Sprintf("AppendTurn with index %d on a trajectory with 4 turns", index), codes.OutOfRange)
+	}
+	turns := e.turns("a")
+	e.that(len(turns) == 4, "a rejected AppendTurn changed the number of turns to %d", len(turns))
+	for i, t := range turns {
+		e.that(sameTurn(t, turn(i, "v1")), "a rejected AppendTurn changed turn %d", i)
+	}
+}
+
+func checkTurnTime(e *env) {
+	// The suite does not know the store's clock. It checks that the store
+	// sets a time of its own, and that only writing a turn changes its time.
+	callers := timestamppb.New(time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC))
+	stamped := func(index int, version string) *pb.Turn {
+		t := turn(index, version)
+		t.CreateTime = callers
+		return t
+	}
+	storeSet := func(t *pb.Turn, when string) {
+		e.that(t.GetCreateTime().IsValid() && t.GetCreateTime().AsTime().Unix() > 0 && !t.GetCreateTime().AsTime().Equal(callers.AsTime()),
+			"turn %d %s carries the create_time %v, which the store did not set", t.GetIndex(), when, t.GetCreateTime())
+	}
+	token := e.writer("a")
+	e.mustAppend("a", token, stamped(0, "v1"))
+	e.mustAppend("a", token, stamped(1, "v1"))
+	turns := e.turns("a")
+	storeSet(turns[0], "after it was appended")
+	storeSet(turns[1], "after it was appended")
+	first := turns[0].GetCreateTime()
+	e.mustAppend("a", token, stamped(1, "v2"))
+	e.mustAppend("a", token, stamped(2, "v2"))
+	turns = e.turns("a")
+	storeSet(turns[1], "after it was replaced")
+	e.that(proto.Equal(turns[0].GetCreateTime(), first), "writing turns 1 and 2 changed the create_time of turn 0")
+}
+
+func checkConcurrentWriters(e *env) {
+	const workers, rounds = 8, 15
+	// Every call takes a ticket when it starts and when it returns. The
+	// tickets order the calls well enough to tell which token was current.
+	type opened struct {
+		start, end int64
+		token      string
+	}
+	type written struct {
+		start int64
+		token string
+		index int32 // -1 for a truncation
+	}
+	var (
+		clock    atomic.Int64
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		opens    []opened
+		writes   []written
+		problems []string
+	)
+	problem := func(format string, args ...any) {
+		mu.Lock()
+		problems = append(problems, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				start := clock.Add(1)
+				resp, err := e.open("a", nil)
+				end := clock.Add(1)
+				if err != nil {
+					problem("OpenTrajectory: %v", err)
+					return
+				}
+				token := resp.GetWriteToken()
+				mu.Lock()
+				opens = append(opens, opened{start, end, token})
+				mu.Unlock()
+				// While its token is current, a writer is alone, so it
+				// knows the number of turns. It appends twice, replaces the
+				// last turn, drops it, and appends again.
+				n := resp.GetSummary().GetNumTurns()
+				for step := 0; step < 5; step++ {
+					t := turn(int(n), "v1")
+					t.Model = token
+					start := clock.Add(1)
+					done := written{start, token, n}
+					switch step {
+					case 2:
+						t.Index, done.index = n-1, n-1
+						_, err = e.append("a", token, t)
+					case 3:
+						done.index = -1
+						if _, err = e.truncate("a", token, n-1); err == nil {
+							n--
+						}
+					default:
+						if _, err = e.append("a", token, t); err == nil {
+							n++
+						}
+					}
+					if status.Code(err) == codes.Aborted {
+						break // Another writer took over.
+					}
+					if err != nil {
+						problem("a write with a token that should be current or stale, step %d: %v", step, err)
+						return
+					}
+					mu.Lock()
+					writes = append(writes, done)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	e.that(len(problems) == 0, "%d problems, the first: %s", len(problems), fmt.Sprint(problems))
+
+	// No write succeeded with a token after a later OpenTrajectory returned.
+	byToken := map[string]opened{}
+	for _, o := range opens {
+		_, twice := byToken[o.token]
+		e.that(!twice && o.token != "", "a write token was empty or issued twice")
+		byToken[o.token] = o
+	}
+	for _, w := range writes {
+		own := byToken[w.token]
+		for _, later := range opens {
+			e.that(!(later.start > own.end && later.end < w.start),
+				"a write succeeded with a token after a later OpenTrajectory had returned another")
+		}
+	}
+	// The stored turns are 0 to n-1, and each is one that a writer was told
+	// had been stored.
+	sum, turns, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a"})
+	e.ok(err, "GetTrajectory")
+	e.that(int(sum.GetNumTurns()) == len(turns), "the summary counts %d turns and %d are stored", sum.GetNumTurns(), len(turns))
+	acknowledged := map[string]bool{}
+	for _, w := range writes {
+		acknowledged[fmt.Sprint(w.index, " ", w.token)] = true
+	}
+	for i, t := range turns {
+		e.that(int(t.GetIndex()) == i, "position %d holds the turn with index %d: the turns are not contiguous", i, t.GetIndex())
+		e.that(acknowledged[fmt.Sprint(t.GetIndex(), " ", t.GetModel())], "turn %d is stored but its write was never acknowledged", i)
+	}
+	e.that(int(sum.GetTakeovers()) == workers*rounds-1, "%d OpenTrajectory calls gave %d takeovers", workers*rounds, sum.GetTakeovers())
+}
+
+func checkTruncateErrors(e *env) {
+	stale := e.writer("a", "v1", "v1")
+	token := e.writer("a")
+	e.mustRegister("pending", nil)
+	finishedToken := e.writer("finished", "v1")
+	e.mustFinish("finished", completed)
+
+	for _, id := range []string{"a", "pending", "finished", "unknown"} {
+		_, err := e.truncate(id, "", 0)
+		e.code(err, fmt.Sprintf("TruncateTrajectory without a write token on the trajectory %q", id), codes.InvalidArgument)
+	}
+	for id, tok := range map[string]string{"a": token, "pending": "token", "finished": finishedToken, "unknown": "token"} {
+		_, err := e.truncate(id, tok, -1)
+		e.code(err, fmt.Sprintf("TruncateTrajectory with a negative num_turns_to_keep on the trajectory %q", id), codes.InvalidArgument)
+	}
+	_, err := e.truncate("unknown", "token", 0)
+	e.code(err, "TruncateTrajectory on an unknown trajectory", codes.NotFound)
+	_, err = e.truncate("finished", finishedToken, 0)
+	e.code(err, "TruncateTrajectory on a finished trajectory", codes.FailedPrecondition)
+	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": token + stale} {
+		_, err = e.truncate("a", tok, 0)
+		e.code(err, "TruncateTrajectory with "+what, codes.Aborted)
+	}
+	_, err = e.truncate("pending", "token", 0)
+	e.code(err, "TruncateTrajectory on a trajectory that was never opened", codes.Aborted)
+	e.that(e.summary("a").GetNumTurns() == 2 && e.summary("finished").GetNumTurns() == 1, "a rejected TruncateTrajectory dropped turns")
+}
+
+func checkTruncate(e *env) {
+	token := e.writer("a", "v1", "v1", "v1", "v1", "v1")
+	keep := func(keep, want int32) {
+		resp, err := e.truncate("a", token, keep)
+		e.ok(err, "TruncateTrajectory")
+		e.that(resp.GetNumTurns() == want, "TruncateTrajectory keeping %d returned num_turns %d, want %d", keep, resp.GetNumTurns(), want)
+		turns := e.turns("a")
+		e.that(int32(len(turns)) == want && e.summary("a").GetNumTurns() == want, "after TruncateTrajectory keeping %d, %d turns are stored and the summary counts %d, want %d",
+			keep, len(turns), e.summary("a").GetNumTurns(), want)
+		for i, t := range turns {
+			e.that(sameTurn(t, turn(i, "v1")), "TruncateTrajectory changed turn %d, which it kept", i)
+		}
+	}
+	keep(3, 3)
+	// At or above the number stored, nothing changes.
+	before := e.summary("a")
+	keep(3, 3)
+	keep(4, 3)
+	keep(1<<30, 3)
+	e.that(proto.Equal(e.summary("a"), before), "a TruncateTrajectory at or above the number of turns stored changed the trajectory")
+	// The trajectory goes on from the turns that are kept.
+	e.that(e.mustAppend("a", token, turn(3, "v1")) == 4, "AppendTurn after a truncation did not append at the new end")
+	keep(0, 0)
+	e.that(e.mustAppend("a", token, turn(0, "v1")) == 1, "AppendTurn after a truncation to no turns did not append turn 0")
+}
+
+func checkTruncateCheckpoints(e *env) {
+	token := e.writer("a", "v1", "v1", "v1", "v1", "v1")
+	for _, n := range []int32{0, 1, 3, 4, 5} {
+		e.ok(e.checkpoint("a", token, n, fmt.Sprint("at-", n)), "RecordCheckpoint")
+	}
+	references := func() string {
+		var refs []string
+		for _, cp := range e.summary("a").GetCheckpoints() {
+			refs = append(refs, cp.GetReference())
+		}
+		return fmt.Sprint(refs)
+	}
+	_, err := e.truncate("a", token, 5)
+	e.ok(err, "TruncateTrajectory")
+	e.that(references() == "[at-0 at-1 at-3 at-4 at-5]", "a TruncateTrajectory that kept every turn left the checkpoints %s", references())
+	_, err = e.truncate("a", token, 3)
+	e.ok(err, "TruncateTrajectory")
+	e.that(references() == "[at-0 at-1 at-3]", "after TruncateTrajectory keeping 3 turns the checkpoints are %s, want [at-0 at-1 at-3]", references())
+	_, err = e.truncate("a", token, 0)
+	e.ok(err, "TruncateTrajectory")
+	e.that(references() == "[at-0]", "after TruncateTrajectory keeping no turns the checkpoints are %s, want [at-0]", references())
+}
+
+// versions fails the check unless the summary's policy version fields are
+// as given.
+func (e *env) versions(id, when, first, last string, mixed bool) {
+	sum := e.summary(id)
+	e.that(sum.GetFirstPolicyVersion() == first && sum.GetLastPolicyVersion() == last && sum.GetMixedPolicyVersions() == mixed,
+		"%s: first %q, last %q, mixed %v, want first %q, last %q, mixed %v", when,
+		sum.GetFirstPolicyVersion(), sum.GetLastPolicyVersion(), sum.GetMixedPolicyVersions(), first, last, mixed)
+}
+
+func checkPolicyVersions(e *env) {
+	token := e.writer("a")
+	e.versions("a", "with no turns", "", "", false)
+	e.mustAppend("a", token, turn(0, "a"))
+	e.versions("a", "with one turn of version a", "a", "a", false)
+	e.mustAppend("a", token, turn(1, "b"))
+	e.mustAppend("a", token, turn(2, "c"))
+	e.versions("a", "with turns of versions a, b, c", "a", "c", true)
+	e.writer("b", "", "v1")
+	e.versions("b", "with turns of an empty version and v1", "", "v1", true)
+}
+
+func checkMixedPolicyVersions(e *env) {
+	for i, tc := range []struct {
+		versions []string
+		mixed    bool
+	}{
+		{nil, false},
+		{[]string{"v1"}, false},
+		{[]string{"v1", "v1", "v1"}, false},
+		{[]string{"v1", "v1", "v2"}, true},
+		{[]string{"v1", "v2", "v1"}, true},
+		{[]string{"", ""}, false},
+		{[]string{"", "v1"}, true},
+		{[]string{"v1", ""}, true},
+		{[]string{"v1", "", "v1"}, true},
+	} {
+		id := fmt.Sprint("t", i)
+		e.writer(id, tc.versions...)
+		got := e.summary(id).GetMixedPolicyVersions()
+		e.that(got == tc.mixed, "with turns of versions %q mixed_policy_versions is %v, want %v", tc.versions, got, tc.mixed)
+	}
+}
+
+func checkPolicyVersionsAfterChange(e *env) {
+	token := e.writer("a", "v1", "v1", "v2")
+	e.versions("a", "with versions v1, v1, v2", "v1", "v2", true)
+	_, err := e.truncate("a", token, 2)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("a", "after dropping the only v2 turn", "v1", "v1", false)
+	e.mustAppend("a", token, turn(1, "v2"))
+	e.versions("a", "after replacing the last turn with a v2 turn", "v1", "v2", true)
+	e.mustAppend("a", token, turn(1, "v1"))
+	e.versions("a", "after replacing the last turn with a v1 turn", "v1", "v1", false)
+	e.mustAppend("a", token, turn(2, "v3"))
+	e.mustAppend("a", token, turn(3, "v1"))
+	e.versions("a", "with versions v1, v1, v3, v1", "v1", "v1", true)
+	_, err = e.truncate("a", token, 3)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("a", "after dropping the last turn of v1, v1, v3, v1", "v1", "v3", true)
+	_, err = e.truncate("a", token, 0)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("a", "after dropping every turn", "", "", false)
+	e.mustAppend("a", token, turn(0, "v4"))
+	e.versions("a", "after starting over with a v4 turn", "v4", "v4", false)
+	e.mustAppend("a", token, turn(0, "v5"))
+	e.versions("a", "after replacing the only turn with a v5 turn", "v5", "v5", false)
+
+	// Dropping turns of a trajectory with several versions, down to a point
+	// after the first change of version and then to one before it.
+	token = e.writer("b", "v1", "v1", "v2", "v3", "v2", "v1")
+	for _, tc := range []struct {
+		keep        int32
+		first, last string
+		mixed       bool
+	}{
+		{5, "v1", "v2", true},
+		{4, "v1", "v3", true},
+		{3, "v1", "v2", true},
+		{2, "v1", "v1", false},
+		{1, "v1", "v1", false},
+	} {
+		_, err = e.truncate("b", token, tc.keep)
+		e.ok(err, "TruncateTrajectory")
+		e.versions("b", fmt.Sprintf("after keeping %d turns of v1, v1, v2, v3, v2, v1", tc.keep), tc.first, tc.last, tc.mixed)
+	}
+	// Replacing the turn that was the first to differ.
+	token = e.writer("c", "v1", "v2")
+	e.mustAppend("c", token, turn(1, "v3"))
+	e.versions("c", "after replacing the v2 turn of v1, v2 with a v3 turn", "v1", "v3", true)
+	e.mustAppend("c", token, turn(2, "v1"))
+	e.versions("c", "with versions v1, v3, v1", "v1", "v1", true)
+	e.mustAppend("c", token, turn(2, "v3"))
+	_, err = e.truncate("c", token, 2)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("c", "after keeping 2 turns of v1, v3, v3", "v1", "v3", true)
+	e.mustAppend("c", token, turn(1, "v1"))
+	e.versions("c", "after replacing the v3 turn of v1, v3 with a v1 turn", "v1", "v1", false)
+}
+
+func checkCheckpoint(e *env) {
+	token := e.writer("a", "v1", "v1", "v1")
+	// Recorded out of order, with and without the token.
+	e.ok(e.checkpoint("a", "", 3, "at-3"), "RecordCheckpoint")
+	e.ok(e.checkpoint("a", token, 0, "at-0"), "RecordCheckpoint for no turns")
+	e.ok(e.checkpoint("a", "", 2, "at-2"), "RecordCheckpoint")
+	list := func() string {
+		var refs []string
+		for _, cp := range e.summary("a").GetCheckpoints() {
+			e.that(cp.GetCreateTime().IsValid() && cp.GetCreateTime().AsTime().Unix() > 0, "the checkpoint for %d turns has no create_time", cp.GetNumTurns())
+			refs = append(refs, fmt.Sprint(cp.GetNumTurns(), "=", cp.GetReference()))
+		}
+		return fmt.Sprint(refs)
+	}
+	e.that(list() == "[0=at-0 2=at-2 3=at-3]", "the checkpoints are %s, want [0=at-0 2=at-2 3=at-3]", list())
+	untouched := e.summary("a").GetCheckpoints()[0].GetCreateTime()
+	e.ok(e.checkpoint("a", "", 2, "at-2-again"), "RecordCheckpoint for the same num_turns")
+	e.that(list() == "[0=at-0 2=at-2-again 3=at-3]", "after recording again for 2 turns the checkpoints are %s, want [0=at-0 2=at-2-again 3=at-3]", list())
+	e.that(proto.Equal(e.summary("a").GetCheckpoints()[0].GetCreateTime(), untouched), "recording again for 2 turns changed the create_time of the checkpoint for no turns")
+	// Checkpoints are part of every summary.
+	found, err := e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a"}})
+	e.ok(err, "GetSummaries")
+	e.that(len(found.GetSummaries()) == 1 && len(found.GetSummaries()[0].GetCheckpoints()) == 3, "GetSummaries does not return the 3 checkpoints")
+	listed := e.listAll(&pb.ListTrajectoriesRequest{})
+	e.that(len(listed) == 1 && len(listed[0].GetCheckpoints()) == 3, "ListTrajectories does not return the 3 checkpoints")
+	e.that(len(e.mustOpen("a").GetSummary().GetCheckpoints()) == 3, "OpenTrajectory does not return the 3 checkpoints")
+}
+
+func checkCheckpointErrors(e *env) {
+	e.writer("a", "v1", "v1")
+	e.writer("finished", "v1")
+	e.mustFinish("finished", completed)
+	e.code(e.checkpoint("a", "", 1, ""), "RecordCheckpoint without a reference", codes.InvalidArgument)
+	e.code(e.checkpoint("a", "", -1, "ref"), "RecordCheckpoint with a negative num_turns", codes.InvalidArgument)
+	e.code(e.checkpoint("unknown", "", 0, "ref"), "RecordCheckpoint on an unknown trajectory", codes.NotFound)
+	e.code(e.checkpoint("finished", "", 1, "ref"), "RecordCheckpoint on a finished trajectory", codes.FailedPrecondition)
+	e.code(e.checkpoint("a", "", 3, "ref"), "RecordCheckpoint for 3 turns on a trajectory with 2", codes.OutOfRange)
+	e.that(len(e.summary("a").GetCheckpoints()) == 0 && len(e.summary("finished").GetCheckpoints()) == 0, "a rejected RecordCheckpoint was stored")
+	e.ok(e.checkpoint("a", "", 2, "ref"), "RecordCheckpoint for as many turns as are stored")
+	e.mustRegister("pending", nil)
+	e.ok(e.checkpoint("pending", "", 0, "ref"), "RecordCheckpoint for no turns on a PENDING trajectory")
+}
+
+func checkCheckpointToken(e *env) {
+	stale := e.writer("a", "v1")
+	current := e.writer("a")
+	e.ok(e.checkpoint("a", "", 0, "no-token"), "RecordCheckpoint without a write token")
+	e.ok(e.checkpoint("a", current, 1, "current-token"), "RecordCheckpoint with the current write token")
+	e.code(e.checkpoint("a", stale, 1, "stale-token"), "RecordCheckpoint with a stale write token", codes.Aborted)
+	e.code(e.checkpoint("a", current+stale, 1, "bad-token"), "RecordCheckpoint with a string that was never a token", codes.Aborted)
+	cps := e.summary("a").GetCheckpoints()
+	e.that(len(cps) == 2 && cps[0].GetReference() == "no-token" && cps[1].GetReference() == "current-token", "the checkpoints are %v, want no-token and current-token", cps)
+	e.mustRegister("pending", nil)
+	e.code(e.checkpoint("pending", stale, 0, "ref"), "RecordCheckpoint with a token on a trajectory that was never opened", codes.Aborted)
+}
+
+func checkFinishErrors(e *env) {
+	e.writer("a", "v1")
+	for _, st := range []pb.TrajectoryStatus{0, pending, running, 7, 99, -1} {
+		for _, id := range []string{"a", "unknown"} {
+			_, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: st})
+			e.code(err, fmt.Sprintf("FinishTrajectory with status %d on the trajectory %q", st, id), codes.InvalidArgument)
+		}
+	}
+	e.that(e.summary("a").GetStatus() == running, "a rejected FinishTrajectory changed the status")
+	for _, st := range []pb.TrajectoryStatus{completed, truncated, infraFailed, cancelled} {
+		_, err := e.finish("unknown", &pb.FinishTrajectoryRequest{Status: st})
+		e.code(err, fmt.Sprintf("FinishTrajectory as %s on an unknown trajectory", st), codes.NotFound)
+	}
+	_, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "unknown"})
+	e.code(err, "GetTrajectory after FinishTrajectory on an unknown trajectory", codes.NotFound)
+}
+
+func checkFinish(e *env) {
+	score := 0.25
+	extra := map[string][]byte{"sample": []byte("opaque"), "more": {0, 1, 2}}
+	for i, st := range []pb.TrajectoryStatus{completed, truncated, infraFailed, cancelled} {
+		id := fmt.Sprint("t", i)
+		token := e.writer(id, "v1", "v2")
+		if i%2 == 1 {
+			token = "" // The owner of an episode finishes without a token.
+		}
+		resp, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: st, WriteToken: token, Score: &score, Outcome: "the reason", Extra: extra})
+		e.ok(err, fmt.Sprintf("FinishTrajectory as %s", st))
+		e.that(!resp.GetAlreadyFinished(), "the first FinishTrajectory reports already_finished")
+		sum, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: id, SummaryOnly: true, IncludeExtra: true})
+		e.ok(err, "GetTrajectory")
+		e.that(sum.GetStatus() == st && sum.Score != nil && sum.GetScore() == score && sum.GetOutcome() == "the reason" && sum.GetNumTurns() == 2,
+			"after FinishTrajectory as %s the summary is %v", st, sum)
+		e.that(sum.GetFinishTime().IsValid(), "finish_time is not set on a finished trajectory")
+		e.that(len(sum.GetExtra()) == 2 && bytes.Equal(sum.GetExtra()["sample"], extra["sample"]) && bytes.Equal(sum.GetExtra()["more"], extra["more"]),
+			"the extra data of FinishTrajectory was not stored")
+		sum.Extra = nil
+		e.that(proto.Equal(resp.GetSummary(), sum), "FinishTrajectory returned %v, and the stored summary is %v", resp.GetSummary(), sum)
+	}
+	// Without a score, an outcome or extra data, on a trajectory that was never opened.
+	e.mustRegister("pending", nil)
+	sum := e.mustFinish("pending", cancelled).GetSummary()
+	e.that(sum.GetStatus() == cancelled && sum.Score == nil && sum.GetOutcome() == "" && sum.GetFinishTime().IsValid(), "FinishTrajectory on a PENDING trajectory returned %v", sum)
+	e.writer("open", "v1")
+	e.that(e.summary("pending").GetFinishTime() != nil && e.summary("open").GetFinishTime() == nil, "finish_time is not set exactly on the finished trajectories")
+}
+
+func checkFinishRepeat(e *env) {
+	stale := e.writer("a", "v1")
+	token := e.writer("a")
+	// A token that is not current stops the first finish.
+	for what, tok := range map[string]string{"a stale token": stale, "a string that was never a token": token + stale} {
+		_, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok})
+		e.code(err, "the first FinishTrajectory with "+what, codes.Aborted)
+	}
+	e.that(e.summary("a").GetStatus() == running, "a FinishTrajectory that gave ABORTED changed the status")
+	score, other := 1.0, 2.0
+	first, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: token, Score: &score, Outcome: "first", Extra: map[string][]byte{"k": []byte("first")}})
+	e.ok(err, "FinishTrajectory")
+	e.that(!first.GetAlreadyFinished(), "the first FinishTrajectory reports already_finished")
+	stored, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
+	e.ok(err, "GetTrajectory")
+	// The same status again, whatever else the request holds and whoever sends it.
+	for what, tok := range map[string]string{"no token": "", "the current token": token, "a stale token": stale, "a string that was never a token": token + stale} {
+		again, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok, Score: &other, Outcome: "second", Extra: map[string][]byte{"k": []byte("second")}})
+		e.ok(err, "FinishTrajectory with the same status and "+what)
+		e.that(again.GetAlreadyFinished(), "FinishTrajectory with the same status and %s does not report already_finished", what)
+		e.that(proto.Equal(again.GetSummary(), first.GetSummary()), "FinishTrajectory with the same status and %s returned %v, and the stored summary is %v", what, again.GetSummary(), first.GetSummary())
+		now, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
+		e.ok(err, "GetTrajectory")
+		e.that(proto.Equal(now, stored), "FinishTrajectory with the same status and %s changed the trajectory", what)
+	}
+}
+
+func checkFinishConflict(e *env) {
+	all := []pb.TrajectoryStatus{completed, truncated, infraFailed, cancelled}
+	for i, st := range all {
+		id := fmt.Sprint("t", i)
+		token := e.writer(id, "v1")
+		e.mustFinish(id, st)
+		before := e.summary(id)
+		for _, other := range all {
+			if other == st {
+				continue
+			}
+			for _, tok := range []string{"", token, token + token} {
+				_, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: other, WriteToken: tok, Outcome: "other"})
+				e.code(err, fmt.Sprintf("FinishTrajectory as %s on a trajectory finished as %s", other, st), codes.FailedPrecondition)
+			}
+		}
+		e.that(proto.Equal(e.summary(id), before), "a FinishTrajectory with another status changed the trajectory")
+	}
+}

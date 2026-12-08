@@ -1,33 +1,35 @@
 # rl-blocks
 
-rl-blocks is a set of composable, single-purpose services for reinforcement learning post-training of foundation models.
+rl-blocks is a set of composable, single-purpose building blocks for reinforcement learning post-training of foundation models.
 
-Each service does one job behind a small interface, so an existing RL framework can adopt one without taking the rest.
+Each block is one small interface with a specification, a conformance suite and at least two implementations. An existing RL framework can adopt one block without taking the rest, and anyone can implement a block on their own infrastructure. [What a block is](docs/blocks.md) defines the pattern.
 
-## Services
+## Blocks
 
-| Service | What it does | Status |
+| Block | What it does | Status |
 |---|---|---|
-| [Trajectory Store](docs/trajectory-store.md) | A durable record of agent episodes, saved turn by turn, so episodes and finished rollouts survive the loss of the processes that produced them | early development |
+| [Trajectory Store](docs/trajectory-store.md) | A durable record of agent episodes, saved one model call at a time, so episodes and finished rollouts survive the loss of the processes that produced them | early development |
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `proto/` | Service definitions. The source of truth for every interface |
+| `proto/` | Interface definitions. The source of truth for every interface |
+| `blocks/<block>/` | The block's specification, implementing guide, conformance suite, server core and backends |
 | `api/` | Go code generated from `proto/` |
-| `cmd/`, `internal/` | Go services |
+| `cmd/` | Go commands: the servers and the conformance commands |
 | `python/` | Python clients |
 | `deploy/` | Kubernetes manifests |
 | `images/` | Dockerfiles |
-| `docs/` | Documentation |
-| `hack/` | Build and test scripts |
+| `docs/` | The block pattern and the user guides |
+| `Makefile`, `hack/` | The build and test entry point, its scripts and the pinned tool versions |
+| `.agents/skills/` | Step-by-step workflows for coding agents |
 
 ## Contributing
 
 This project is licensed under the [Apache 2.0 License](LICENSE).
 
-We welcome contributions! Please see [docs/contributing.md](docs/contributing.md) for more information.
+We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for more information.
 
 We follow [Google's Open Source Community Guidelines](https://opensource.google.com/conduct/).
 

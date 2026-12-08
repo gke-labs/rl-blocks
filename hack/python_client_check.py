@@ -20,6 +20,8 @@ Usage: python hack/python_client_check.py <host:port>
 import sys
 import time
 
+import grpc
+
 from rl_blocks import trajectory_store as ts
 
 
@@ -42,11 +44,15 @@ def turn(i: int) -> ts.Turn:
 def main() -> None:
     target = sys.argv[1]
     run_id = f"python-check-{time.time_ns()}"
-    with ts.TrajectoryStoreClient(target) as store:
+    # A store that was just started may not be listening yet.
+    channel = grpc.insecure_channel(target)
+    grpc.channel_ready_future(channel).result(timeout=120)
+    with ts.TrajectoryStoreClient(target, channel=channel) as store:
         store.register(run_id, "a", sample_key="r0_g0_s0", task_id="task", group_id="g0", labels={"training_step": "0"})
 
         first = store.open(run_id, "a")
         assert not first.finished and first.summary.num_turns == 0
+        assert isinstance(first.write_token, str) and first.write_token
         assert first.append(turn(0)) == 1
 
         # A second writer takes over. The first can no longer write.
@@ -61,6 +67,14 @@ def main() -> None:
         for i in range(1, 5):
             second.append(turn(i))
         second.record_checkpoint(3, "snapshot://a/3")
+        # A checkpoint needs no token, and a token that is not current is refused.
+        store.record_checkpoint(run_id, "a", 2, "snapshot://a/2")
+        try:
+            store.record_checkpoint(run_id, "a", 2, "snapshot://a/other", write_token=first.write_token)
+        except ts.StaleWriterError:
+            pass
+        else:
+            raise AssertionError("a checkpoint with a stale token was not rejected")
         assert second.truncate(4) == 4
 
         summary, turns = store.get(run_id, "a")
@@ -68,7 +82,7 @@ def main() -> None:
         assert turns[2].output.tool_calls[0].name == "bash"
         assert list(turns[3].tokens.output_token_ids) == [3, 2, 3]
         assert abs(turns[3].tokens.output_logprobs[1] + 0.2) < 1e-6
-        assert summary.takeovers == 1 and summary.checkpoints[0].reference == "snapshot://a/3"
+        assert summary.takeovers == 1 and [c.reference for c in summary.checkpoints] == ["snapshot://a/2", "snapshot://a/3"]
 
         done = second.finish(ts.COMPLETED, score=1.0, outcome="tests passed", extra={"sample": b"opaque"})
         assert not done.already_finished and done.summary.status == ts.COMPLETED and done.summary.score == 1.0
@@ -82,7 +96,7 @@ def main() -> None:
         else:
             raise AssertionError("a finished trajectory was finished with another status")
         reopened = store.open(run_id, "a")
-        assert reopened.finished
+        assert reopened.finished and reopened.write_token is None
         # A handle on a finished trajectory cannot change the result. Repeating the
         # same finish, as a restarted writer would, is answered as already done.
         assert reopened.finish(ts.COMPLETED).already_finished
