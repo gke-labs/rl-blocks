@@ -130,11 +130,11 @@ From a Go test, when your implementation is in Go:
 ```go
 func TestConformance(t *testing.T) {
 	client := startYourServer(t) // a pb.TrajectoryStoreClient
-	conformance.RunT(t, client)
+	conformancetest.Run(t, client)
 }
 ```
 
-`RunT` checks the core profile and reports each requirement as a subtest. `conformance.StartT(t, impl)` serves a `pb.TrajectoryStoreServer` on a local port for the length of the test and returns a client for it.
+`conformancetest.Run` checks the core profile and reports each requirement as a subtest. `conformancetest.Start(t, impl)` serves a `pb.TrajectoryStoreServer` on a local port for the length of the test and returns a client for it. Both are in the package `conformance/conformancetest`, apart from the suite, so that a program that runs the suite does not link Go's testing package.
 
 An implementation conforms to a profile of `v1alpha1` when every check of that profile passes.
 

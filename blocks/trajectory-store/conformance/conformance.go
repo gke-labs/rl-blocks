@@ -22,14 +22,11 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"sort"
-	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -233,45 +230,6 @@ func outcome(failure string) (result, detail string) {
 		return StatusFail, failure
 	}
 	return StatusPass, ""
-}
-
-// RunT runs the core profile as subtests of t, one per requirement.
-func RunT(t *testing.T, client pb.TrajectoryStoreClient) {
-	t.Helper()
-	report := Run(context.Background(), client, Options{})
-	for _, res := range report.Results {
-		t.Run(res.ID, func(t *testing.T) {
-			switch res.Status {
-			case StatusFail:
-				t.Errorf("%s: %s", res.Title, res.Detail)
-			case StatusSkip:
-				t.Skipf("%s: %s", res.Title, res.Detail)
-			}
-		})
-	}
-}
-
-// StartT serves impl on a local port for the length of the test and returns
-// a client for it. The server accepts and sends messages of 32 MiB, the
-// size that TS-10 asks of every implementation.
-func StartT(t *testing.T, impl pb.TrajectoryStoreServer) pb.TrajectoryStoreClient {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer(grpc.MaxRecvMsgSize(32<<20), grpc.MaxSendMsgSize(32<<20))
-	pb.RegisterTrajectoryStoreServer(srv, impl)
-	go func() { _ = srv.Serve(lis) }()
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		conn.Close()
-		srv.Stop()
-	})
-	return pb.NewTrajectoryStoreClient(conn)
 }
 
 // env is what one check works with: the client, and a run id of its own.

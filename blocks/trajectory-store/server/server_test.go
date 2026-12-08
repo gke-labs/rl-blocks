@@ -31,7 +31,7 @@ import (
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/memory"
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/postgres"
-	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/conformance"
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/conformance/conformancetest"
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/server"
 )
 
@@ -63,7 +63,7 @@ func eachBackend(t *testing.T, test func(t *testing.T, backend server.Backend)) 
 // test of everything a caller can observe.
 func TestConformance(t *testing.T) {
 	eachBackend(t, func(t *testing.T, backend server.Backend) {
-		conformance.RunT(t, conformance.StartT(t, server.New(backend)))
+		conformancetest.Run(t, conformancetest.Start(t, server.New(backend)))
 	})
 }
 
@@ -150,7 +150,7 @@ func TestReadNoticesChangedTurns(t *testing.T) {
 	defer server.SetTurnBatch(2, 1<<20)()
 	eachBackend(t, func(t *testing.T, inner server.Backend) {
 		backend := &interrupted{Backend: inner}
-		client := conformance.StartT(t, server.New(backend))
+		client := conformancetest.Start(t, server.New(backend))
 		ctx := context.Background()
 		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
 
@@ -222,7 +222,7 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 	eachBackend(t, func(t *testing.T, inner server.Backend) {
 		const budget = 5000
 		backend := &measured{Backend: inner}
-		client := conformance.StartT(t, server.New(backend, server.MaxResponseBytes(budget)))
+		client := conformancetest.Start(t, server.New(backend, server.MaxResponseBytes(budget)))
 		ctx := context.Background()
 		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
 		// Trajectories of 3000 to 4000 bytes each: a and b in their extra
@@ -329,7 +329,7 @@ func (b *measured) List(ctx context.Context, runID string, f server.Filter, curs
 // core keeps per trajectory.
 func TestTurnLimit(t *testing.T) {
 	defer server.SetMaxTurns(3)()
-	client := conformance.StartT(t, server.New(memory.New()))
+	client := conformancetest.Start(t, server.New(memory.New()))
 	ctx := context.Background()
 	open, err := client.OpenTrajectory(ctx, &pb.OpenTrajectoryRequest{RunId: "run", TrajectoryId: "a"})
 	if err != nil {
