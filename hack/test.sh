@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Runs the Go tests against a PostgreSQL started for them.
+# Runs the Go tests, with the race detector, against a PostgreSQL started
+# for them.
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -23,4 +24,4 @@ network_up
 postgres_up
 # shellcheck disable=SC2086
 go_run --network "$NETWORK" -e TEST_POSTGRES_URL="$POSTGRES_URL" -e REQUIRE_POSTGRES=1 -- \
-  go test -count=1 ${GOTESTFLAGS:-} ./...
+  go test -race -count=1 ${GOTESTFLAGS:-} ./...

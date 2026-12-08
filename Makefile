@@ -19,7 +19,7 @@
 #   make ci        everything below, in order
 #   make generate  write the Go and Python code generated from the proto files
 #   make verify    gofmt, go vet, go.mod and the generated files are up to date
-#   make test      the Go tests, against a PostgreSQL started for them
+#   make test      the Go tests with the race detector, against a PostgreSQL started for them
 #   make image     build the image, tagged $(IMAGE)
 #   make conformance   the conformance suite against the image on both backends
 #   make python-check  the Python client against both stores
