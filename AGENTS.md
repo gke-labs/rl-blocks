@@ -33,9 +33,9 @@ These instructions apply to every coding agent that works in this repository. `C
 
 ## Fresh-context review
 
-A reviewer must not have seen the conversation that produced the work. It receives only the design document or the diff, the files those refer to, and this repository's documents. This is what exposes assumptions that were never written down.
+A reviewer must know nothing that this repository does not say. It is a new session, started in a clean checkout, given a fixed prompt and nothing else, and it runs on a different model from the writer when one is available. The [code-review](.agents/skills/code-review/SKILL.md) skill states the rules.
 
-If you cannot start a reviewer with a fresh context, say so and stop the review. Do not review your own work in the same context and call it a review.
+If you cannot start such a reviewer, say so and stop. Do not review your own work in the same context and call it a review.
 
 ## What agents may do
 

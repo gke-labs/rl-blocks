@@ -9,12 +9,12 @@ Reviewers with no prior context read the design document and the source it refer
 
 ## Steps
 
-1. Take the path of the design document, for example a service's document under `docs/` or a proto file with its comments.
-2. Start each reviewer below as a separate subagent with a fresh context. Give it only: the document's path, read access to this repository, and its instructions from this file. Do not pass on the conversation, your own summary, or your opinion of the design.
+1. Take the path of the design document, for example a block's `SPEC.md` or a service's document under `docs/`.
+2. Start one reviewer per lens in the table below, each as described under "The reviewer" in the [code-review](../code-review/SKILL.md) skill, with [the reviewer prompt](reviewer-prompt.md), the document's path and its lens. Nothing else.
 3. Collect the findings. Do not drop or soften any.
 4. Present the findings to the author, most severe first. For each one the author decides: change the design, or say why not.
 
-If you cannot start subagents with a fresh context, say so and stop.
+If you cannot start reviewers that meet those rules, say so and stop.
 
 ## Reviewers
 
