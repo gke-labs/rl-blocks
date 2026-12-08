@@ -102,14 +102,14 @@ func ensureSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error 
 		return fmt.Errorf("create schema %q: %w", schema, err)
 	}
 	// The connection's search path is the schema, so the names resolve there.
-	var hasTables, hasVersion bool
-	err = conn.QueryRow(ctx, `SELECT
-		to_regclass('trajectories') IS NOT NULL OR to_regclass('turns') IS NOT NULL OR to_regclass('checkpoints') IS NOT NULL,
-		to_regclass('schema_version') IS NOT NULL`).Scan(&hasTables, &hasVersion)
+	var trajectories, turns, checkpoints, hasVersion bool
+	err = conn.QueryRow(ctx, `SELECT to_regclass('trajectories') IS NOT NULL, to_regclass('turns') IS NOT NULL,
+		to_regclass('checkpoints') IS NOT NULL, to_regclass('schema_version') IS NOT NULL`).
+		Scan(&trajectories, &turns, &checkpoints, &hasVersion)
 	if err != nil {
 		return fmt.Errorf("look for existing tables: %w", err)
 	}
-	if !hasTables && !hasVersion {
+	if !trajectories && !turns && !checkpoints && !hasVersion {
 		// All or nothing, so that a start that is cut short leaves no tables
 		// without a version.
 		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
@@ -128,11 +128,14 @@ func ensureSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error 
 		if err := conn.QueryRow(ctx, `SELECT max(version) FROM schema_version`).Scan(&version); err != nil {
 			return fmt.Errorf("read the schema version: %w", err)
 		}
-		if version != nil && *version == schemaVersion {
-			return nil
-		}
-		if version != nil {
+		switch {
+		case version == nil:
+		case *version != schemaVersion:
 			found = fmt.Sprintf("version %d", *version)
+		case trajectories && turns && checkpoints:
+			return nil
+		default:
+			found = fmt.Sprintf("version %d but not all of its tables", *version)
 		}
 	}
 	return fmt.Errorf("%w: schema %q holds tables with %s and this build uses version %d. There are no migrations: drop the schema, or point the store at an empty one",

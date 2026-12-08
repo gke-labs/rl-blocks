@@ -24,6 +24,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -57,24 +58,39 @@ const (
 )
 
 // maxTurns is the largest number of turns in one trajectory. It is well
-// above the 10,000 that TS-14 asks for, and it bounds the state that the
-// core keeps per trajectory, which holds an entry per change of policy
-// version. A variable so that a test can lower it.
-var maxTurns int32 = 100000
+// above the 10,000 that TS-14 asks for. A variable so that a test can lower
+// it, and atomic because calls read it while a test sets it.
+var maxTurns atomic.Int32
 
 // GetTrajectory reads turns from the backend in batches of at most
 // turnBatchSize turns and about turnBatchBytes bytes, so that one reader
 // holds little memory however long the trajectory is. Variables so that
 // tests can lower them.
 var (
-	turnBatchSize        = 32
-	turnBatchBytes int64 = 8 << 20
+	turnBatchSize  atomic.Int64
+	turnBatchBytes atomic.Int64
 )
+
+func init() {
+	maxTurns.Store(100000)
+	turnBatchSize.Store(32)
+	turnBatchBytes.Store(8 << 20)
+}
+
+// defaultMaxConcurrentReads is how many GetSummaries and ListTrajectories
+// calls build a response at one time unless MaxConcurrentReads says
+// otherwise.
+const defaultMaxConcurrentReads = 8
 
 type core struct {
 	pb.UnimplementedTrajectoryStoreServer
 	backend          Backend
 	maxResponseBytes int64
+	// reads holds a slot for every GetSummaries or ListTrajectories call
+	// that is building a response. Each such call can hold a response of
+	// maxResponseBytes several times over, so their number bounds the
+	// memory that reads take.
+	reads chan struct{}
 }
 
 // Option changes how New builds the service.
@@ -91,8 +107,26 @@ func MaxResponseBytes(n int64) Option {
 
 // New returns the TrajectoryStore service on top of a backend. The caller
 // registers it on a gRPC server and owns the backend.
+// MaxConcurrentReads sets how many GetSummaries and ListTrajectories calls
+// build a response at one time. Further calls wait their turn, for as long
+// as their context allows. The default is 8.
+func MaxConcurrentReads(n int) Option {
+	return func(c *core) { c.reads = make(chan struct{}, max(n, 1)) }
+}
+
+// startRead waits for a slot to build a response in, and returns the
+// function that gives the slot back.
+func (c *core) startRead(ctx context.Context) (done func(), err error) {
+	select {
+	case c.reads <- struct{}{}:
+		return func() { <-c.reads }, nil
+	case <-ctx.Done():
+		return nil, toStatus(ctx.Err())
+	}
+}
+
 func New(backend Backend, opts ...Option) pb.TrajectoryStoreServer {
-	c := &core{backend: backend, maxResponseBytes: defaultMaxResponseBytes}
+	c := &core{backend: backend, maxResponseBytes: defaultMaxResponseBytes, reads: make(chan struct{}, defaultMaxConcurrentReads)}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -450,8 +484,8 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
 		// The limit comes before the state of the trajectory (TS-5).
 		// Replacing the last turn adds none.
-		if rec != nil && turn.GetIndex() == st.NumTurns && st.NumTurns >= maxTurns {
-			return status.Errorf(codes.ResourceExhausted, "trajectory %q has %d turns: the limit is %d", key.TrajectoryID, st.NumTurns, maxTurns)
+		if limit := maxTurns.Load(); rec != nil && turn.GetIndex() == st.NumTurns && st.NumTurns >= limit {
+			return status.Errorf(codes.ResourceExhausted, "trajectory %q has %d turns: the limit is %d", key.TrajectoryID, st.NumTurns, limit)
 		}
 		if err := writable(rec, st, key, req.GetWriteToken()); err != nil {
 			return err
@@ -680,7 +714,7 @@ func (c *core) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.TrajectoryS
 	// holds nothing open in the backend.
 	next := req.GetFromTurn()
 	for {
-		payloads, err := c.backend.Turns(ctx, key, next, turnBatchSize, turnBatchBytes)
+		payloads, err := c.backend.Turns(ctx, key, next, int(turnBatchSize.Load()), turnBatchBytes.Load())
 		if err != nil {
 			return toStatus(err)
 		}
@@ -748,6 +782,11 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
+	done, err := c.startRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	recs, err := c.backend.Find(ctx, req.GetRunId(), Query{IDs: ids, SampleKeys: keys, Statuses: statuses,
 		WithExtra: req.GetIncludeExtra(), MaxBytes: c.maxResponseBytes})
 	if err != nil {
@@ -798,6 +837,11 @@ func (c *core) ListTrajectories(ctx context.Context, req *pb.ListTrajectoriesReq
 	case pageSize > maxPageSize:
 		pageSize = maxPageSize
 	}
+	done, err := c.startRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	if chk.invalid == nil && chk.exhausted != nil && req.GetPageToken() != "" {
 		// A page token that is not one is INVALID_ARGUMENT, which comes
 		// before RESOURCE_EXHAUSTED (TS-5). Only the backend can tell, and
