@@ -99,7 +99,7 @@ The [implementing guide](../blocks/trajectory-store/IMPLEMENTING.md#prove-that-i
 | `--postgres-url` | `TRAJECTORY_STORE_POSTGRES_URL` | none, required by the `postgres` backend | PostgreSQL connection URL |
 | `--postgres-schema` | `TRAJECTORY_STORE_POSTGRES_SCHEMA` | `rl_blocks` | Schema that holds the store's tables |
 | `--listen` | `TRAJECTORY_STORE_LISTEN` | `:9090` | Address to serve gRPC on |
-| `--max-message-mb` | | `64` | Largest gRPC message accepted or sent, in MiB |
+| `--max-message-mb` | | `64` | Largest gRPC message accepted or sent, in MiB. At least 32, which the specification requires |
 | `--startup-timeout` | | `2m` | How long to keep retrying the database at startup |
 
 The limits of this implementation are the minimums of the specification, with two exceptions: the message size, which `--max-message-mb` sets, and the number of turns in one trajectory, which is 100,000.

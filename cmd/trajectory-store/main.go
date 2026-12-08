@@ -83,6 +83,9 @@ func main() {
 		startupWait = flag.Duration("startup-timeout", 2*time.Minute, "how long to keep retrying the database at startup")
 	)
 	flag.Parse()
+	if *maxMsgMB < 32 {
+		log.Fatalf("--max-message-mb %d is below 32: the specification asks every implementation for messages of at least 32 MiB (TS-10)", *maxMsgMB)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
