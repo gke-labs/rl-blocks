@@ -61,6 +61,8 @@ logger = logging.getLogger(__name__)
 
 # Store answers that will not change when the same turn is sent again.
 _PERMANENT = ("INVALID_ARGUMENT", "RESOURCE_EXHAUSTED", "NOT_FOUND", "DATA_LOSS")
+# Turns of one session kept in memory while the store cannot be written. Past this the session is not saved.
+_MAX_QUEUED_TURNS = 256
 
 
 def token_digest(token_ids: list[int]) -> str:
@@ -135,10 +137,10 @@ class SessionPersistence:
         try:
             writer = self._client.open(self._run_id, session_id, labels=turns.session_labels(session))
         except Exception as e:
-            if _code_name(e) in _PERMANENT:
-                session._rlb_refused = True  # the store will not take this session: do not ask again
+            if _code_name(e) in _PERMANENT or isinstance(e, ValueError):
+                session._rlb_refused = True  # this session cannot be saved: do not ask again
             else:
-                self._down_until = time.monotonic() + self._cooldown_s
+                self._pause(e)
             self.metrics.emit("create", session=session_id, ok=False, error=repr(e))
             logger.warning("trajectory store open failed for session %s: %r", session_id, e)
             return None
@@ -168,6 +170,12 @@ class SessionPersistence:
             return
         build_s = time.perf_counter() - t0
         self._queue_turns(state, built)
+        if len(state.pending) > _MAX_QUEUED_TURNS:
+            # The store has been failing for this long: stop keeping turns in memory for this session.
+            state.broken = True
+            self._clear(state)
+            self.metrics.emit("turn_rejected", session=session_id, turn=i, error="too many turns queued")
+            return
         fields = dict(
             session=session_id, turn=i, mode=self._mode, build_s=build_s, bytes=turn.ByteSize(),
             prompt_tokens=turn.usage.prompt_tokens, completion_tokens=turn.usage.completion_tokens,
@@ -245,7 +253,7 @@ class SessionPersistence:
                     logger.warning("the trajectory store rejected turn %d of session %s for good, no longer saving: %r",
                                    turn.index, session_id, e)
                 else:
-                    self._down_until = time.monotonic() + self._cooldown_s
+                    self._pause(e)
                     self.metrics.emit("write_error", session=session_id, turn=turn.index, error=repr(e))
                     logger.warning("trajectory store write failed for session %s: %r", session_id, e)
                 return False, time.perf_counter() - t0, sent
@@ -254,6 +262,12 @@ class SessionPersistence:
                     state.pending.popleft()
             sent += 1
         return True, time.perf_counter() - t0, sent
+
+    def _pause(self, error: Exception) -> None:
+        """Leaves the store alone for a moment after a failed call. A call that timed out held the serving
+        path for the whole timeout, so the pause after one is longer."""
+        slow = _code_name(error) == "DEADLINE_EXCEEDED"
+        self._down_until = time.monotonic() + (self._cooldown_s * 15 if slow else self._cooldown_s)
 
     @staticmethod
     def _clear(state: _State) -> None:
@@ -297,7 +311,11 @@ class SessionPersistence:
             # The store refused an index and no later commit will rewrite the record: do it here.
             try:
                 self._queue_turns(state, self._build(session, state, committed_turns - 1))
-                self._send_pending(session_id, state, force=True)
+                if self._queue is not None:  # only the writer thread sends in async mode
+                    self._queue.put((session_id, state, {"session": session_id, "turn": committed_turns - 1}))
+                    state.idle.wait(timeout)
+                else:
+                    self._send_pending(session_id, state, force=True)
             except Exception as e:
                 self.metrics.emit("turn_build_error", session=session_id, turn=committed_turns - 1, error=repr(e))
         if state.pending or state.stored <= committed_turns:
@@ -364,7 +382,7 @@ class SessionPersistence:
                 self.metrics.emit("rehydrate", session=session_id, outcome="finished")
                 return None
             if writer.summary.num_turns != len(stored):
-                # The earlier writer added or replaced turns before it lost the token. It cannot any more.
+                # The earlier writer added or dropped turns before it lost the token. It cannot any more.
                 stored = self._read_turns(session_id)
                 fields, info = turns.rebuild_fields(labels, stored, self._record_factory)
         except Exception as e:
@@ -373,13 +391,13 @@ class SessionPersistence:
             return None
         session = factory(**fields)
         state = session._rlb = _State(writer, rebuilt=True)
-        checkpoints = fields["trajectory_token_ids"]
+        token_ids = fields["trajectory_token_ids"]
         state.stored = len(stored)
         self.metrics.emit(
             "rehydrate", session=session_id, outcome="rebuilt", read_s=time.perf_counter() - t0,
-            turns=len(checkpoints), stored_turns=len(stored), tokens=len(checkpoints[-1]) if checkpoints else 0,
+            turns=len(token_ids), stored_turns=len(stored), tokens=len(token_ids[-1]) if token_ids else 0,
             takeovers=writer.summary.takeovers, versions=sorted(info["versions"]),
-            digest=token_digest(checkpoints[-1]) if checkpoints else None,
+            digest=token_digest(token_ids[-1]) if token_ids else None,
         )
         return session
 

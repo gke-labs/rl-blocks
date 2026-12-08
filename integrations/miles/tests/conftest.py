@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import uuid
 
+import grpc
 import pytest
 
 from rl_blocks import trajectory_store as ts
@@ -80,4 +81,5 @@ def store():
     if not target:
         pytest.skip("set TRAJECTORY_STORE_TARGET to the address of a Trajectory Store, or run make miles-test")
     with ts.TrajectoryStoreClient(target) as client:
+        grpc.channel_ready_future(client._channel).result(timeout=60)  # the store may still be starting
         yield Store(client, f"miles-test-{uuid.uuid4().hex}")

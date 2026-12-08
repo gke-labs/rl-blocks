@@ -23,7 +23,7 @@ description = "Miles adapter for the rl-blocks Trajectory Store"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 # Miles itself is not a dependency: the adapter runs inside a Miles install and imports it lazily.
-dependencies = ["rl-blocks"]
+dependencies = ["rl-blocks", "orjson"]
 
 [tool.setuptools.packages.find]
 include = ["rl_blocks_miles*"]

@@ -40,24 +40,18 @@ from typing import Any, Callable, Iterable
 
 from rl_blocks.trajectory_store.v1alpha1 import trajectory_store_pb2 as pb
 
-try:  # Miles ships orjson. Fall back to json elsewhere.
-    import orjson
+import orjson
 
-    def _dumps(obj: Any) -> bytes:
-        return orjson.dumps(obj)
-
-    _loads = orjson.loads
-except ImportError:  # pragma: no cover
-
-    def _dumps(obj: Any) -> bytes:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
-
-    _loads = json.loads
+_dumps = orjson.dumps
+_loads = orjson.loads
 
 EXTRA_TURN = "miles.turn"
 EXTRA_LOGPROBS = "miles.logprobs"
 LABEL_SESSION = "miles.session"
 LABEL_CLOSED = "miles.session_closed"
+#: A label value holds at most this many bytes of the session's settings. Longer settings use more labels.
+_LABEL_CHUNK = 240
+_MAX_LABEL_CHUNKS = 8
 
 
 def lcp(a: list[int], b: list[int]) -> int:
@@ -85,21 +79,34 @@ def version_of(response: dict) -> str:
 
 
 def session_labels(session) -> dict[str, str]:
-    """Creation parameters of a session, kept as a label on its trajectory.
+    """Creation parameters of a session, kept in labels on its trajectory.
 
-    Miles' sampling defaults are a few numbers (temperature, top_p, top_k), so the value stays far below the
-    256 bytes that every store accepts for a label value.
+    A store must accept label values of 256 bytes. The settings are ASCII JSON, cut into pieces of 240 bytes:
+    ``miles.session``, then ``miles.session.1`` and so on. Settings that need more than 8 pieces raise
+    ValueError, and the session is not saved.
     """
-    return {
-        LABEL_SESSION: json.dumps(
-            {
-                "evaluation": bool(session.evaluation),
-                "sampling_defaults": session.sampling_defaults,
-                "sampling_support_replay": bool(session.sampling_support_replay),
-            },
-            separators=(",", ":"),
-        )
-    }
+    text = json.dumps(
+        {
+            "evaluation": bool(session.evaluation),
+            "sampling_defaults": session.sampling_defaults,
+            "sampling_support_replay": bool(session.sampling_support_replay),
+        },
+        separators=(",", ":"),
+    )
+    chunks = [text[i : i + _LABEL_CHUNK] for i in range(0, len(text), _LABEL_CHUNK)]
+    if len(chunks) > _MAX_LABEL_CHUNKS:
+        raise ValueError(f"session settings of {len(text)} bytes do not fit in {_MAX_LABEL_CHUNKS} labels")
+    return {LABEL_SESSION if i == 0 else f"{LABEL_SESSION}.{i}": chunk for i, chunk in enumerate(chunks)}
+
+
+def session_settings(labels: dict[str, str]) -> dict:
+    """The inverse of ``session_labels``."""
+    text = labels.get(LABEL_SESSION) or "{}"
+    i = 1
+    while f"{LABEL_SESSION}.{i}" in labels:
+        text += labels[f"{LABEL_SESSION}.{i}"]
+        i += 1
+    return json.loads(text)
 
 
 def _name(value: Any, max_bytes: int = 256) -> str:
@@ -216,7 +223,7 @@ def rebuild_fields(
     if record_factory is None:
         from miles.rollout.session.types import SessionRecord as record_factory
 
-    base = json.loads(labels.get(LABEL_SESSION) or "{}")
+    base = session_settings(labels)
     messages: list[dict] = []
     records, checkpoints, ends, turn_args = [], [], [], []
     versions: set[str] = set()

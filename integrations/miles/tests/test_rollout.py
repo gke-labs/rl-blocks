@@ -84,6 +84,12 @@ def test_reuse_rule(store):
                      rollout_id=2, versions=["1", "2"])
     assert first.reusable(first.lookup(key_m)[0], "2") == "stale_version"
 
+    # An episode whose turns never reached the store is not reused: their policy versions are not known.
+    key_n = first.key(3, Sample(index=41, group_index=10, tokens=[5], metadata={}))
+    first.finish("sess-n", identity(store, first, key_n, "0", 3), Sample(index=41, group_index=10, tokens=[5], metadata={}),
+                 "completed")
+    assert first.reusable(first.lookup(key_n)[0], "0") == "no_turns"
+
     # Not finished, or finished without a usable result.
     store.open(store.run, "sess-c")
     store.register(store.run, "sess-c", sample_key="ep_r0_g2_s6")
@@ -96,10 +102,15 @@ def test_reuse_rule(store):
 def test_episode_given_up_without_a_session_id_closes_the_session_trajectory(store):
     e = episodes(store, "attempt-1")
     store.open(store.run, "sess-x")
-    store.register(store.run, "sess-x", sample_key="ep_r0_g0_s2")  # what the agent wrapper does at dispatch
+    # What the agent wrapper does at dispatch.
+    store.register(store.run, "sess-x", sample_key="ep_r0_g0_s2", labels={rollout.LABEL_JOB_ATTEMPT: "attempt-1"})
+    # An earlier attempt's trajectory under the same key is left alone.
+    store.open(store.run, "sess-earlier")
+    store.register(store.run, "sess-earlier", sample_key="ep_r0_g0_s2", labels={rollout.LABEL_JOB_ATTEMPT: "attempt-0"})
     assert e.close_unfinished("ep_r0_g0_s2", "aborted") == 1
     assert store.summary("sess-x").status == ts.INFRA_FAILED
     assert e.close_unfinished("ep_r0_g0_s2", "aborted") == 0
+    assert store.summary("sess-earlier").status == ts.RUNNING
 
 
 def test_sample_that_cannot_be_stored_faithfully_is_not_stored(store):
@@ -215,7 +226,8 @@ def test_generate_wrapper_finishes_reuses_and_handles_odd_outputs(store, fake_mi
             calls.append(gin.sample.index)
             session_id = f"sess-{len(calls)}"
             store.open(store.run, session_id).append(ts.Turn(index=0, policy_version="0"))
-            store.register(store.run, session_id, sample_key=gin.sample.metadata[rollout.METADATA_KEY]["sample_key"])
+            ident = gin.sample.metadata[rollout.METADATA_KEY]
+            store.register(store.run, session_id, sample_key=ident["sample_key"], labels=ident["labels"])
             return SimpleNamespace(samples=result(gin.sample, session_id))
         return orig
 
@@ -243,20 +255,23 @@ def test_generate_wrapper_finishes_reuses_and_handles_odd_outputs(store, fake_mi
     assert store.summary("sess-3").status == ts.COMPLETED and not store.summary("sess-3", extra=True).extra
 
 
-def test_cancelled_episode_is_closed_in_the_store(store, fake_miles):
+@pytest.mark.parametrize("error, session, status", [(asyncio.CancelledError, "sess-c", ts.CANCELLED),
+                                                    (RuntimeError, "sess-f", ts.INFRA_FAILED)])
+def test_cancelled_or_failed_episode_is_closed_in_the_store(store, fake_miles, error, session, status):
     async def orig(gin):
-        store.open(store.run, "sess-c")
-        store.register(store.run, "sess-c", sample_key="ep_r0_g1_s3")
-        raise asyncio.CancelledError
+        ident = gin.sample.metadata[rollout.METADATA_KEY]
+        store.open(store.run, session)
+        store.register(store.run, session, sample_key=ident["sample_key"], labels=ident["labels"])
+        raise error
 
     wrapped = rollout.make_generate(orig, episodes(store, "attempt-1"), lambda: (0, "0"))
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(error):
         asyncio.run(wrapped(_gin()))
     for _ in range(50):
-        if store.summary("sess-c").status == ts.CANCELLED:
+        if store.summary(session).status == status:
             break
         time.sleep(0.1)
-    assert store.summary("sess-c").status == ts.CANCELLED
+    assert store.summary(session).status == status
 
 
 def test_sample_that_json_would_change_is_not_stored(store):

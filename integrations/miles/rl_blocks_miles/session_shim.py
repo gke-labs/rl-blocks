@@ -93,7 +93,7 @@ def _supervise(argv: list[str]) -> None:
     while True:
         launches += 1
         started = time.monotonic()
-        child = subprocess.Popen(argv, env=env, preexec_fn=_die_with_parent)
+        child = subprocess.Popen([sys.executable, *argv[1:]], env=env, preexec_fn=_die_with_parent)
         code = child.wait()
         if stopping:
             os._exit(0)
@@ -148,10 +148,13 @@ def install(make=None) -> None:
 
     def __init__(self, *a, **k):
         orig_init(self, *a, **k)
-        self.persistence = make()
+        # With a wrong setting the turn writer cannot be built. The server then runs as stock Miles.
+        self.persistence = guarded("make", make)
 
     def create_session(self, *a, **k):
         sid = orig_create(self, *a, **k)
+        if self.persistence is None:
+            return sid
         sess = self.sessions[sid]
         sess._rlb_bind = (self.persistence, sid)
         guarded("on_create", self.persistence.on_create, sid, sess)
@@ -164,7 +167,7 @@ def install(make=None) -> None:
             # Another writer took the session over, or its owner finished it: stop serving it here.
             self.sessions.pop(session_id, None)
             return orig_get(self, session_id)  # raises SessionNotFoundError
-        if sess is None:
+        if sess is None and self.persistence is not None:
             sess = guarded("rehydrate", self.persistence.rehydrate, session_id, Session)
             if sess is not None:
                 sess._rlb_bind = (self.persistence, session_id)
@@ -183,13 +186,15 @@ def install(make=None) -> None:
     async def delete_session(self, session_id, *, samples_received=True):
         sess = self.registry.sessions.get(session_id)
         resp = await orig_delete(self, session_id, samples_received=samples_received)
-        if sess is not None:
+        if sess is not None and self.registry.persistence is not None:
             guarded("on_delete", self.registry.persistence.on_delete, session_id, sess)
         return resp
 
     async def collect_samples(self, session_id, *, max_seq_len):
-        sess = self.registry.get_session(session_id)
         persistence = self.registry.persistence
+        if persistence is None:
+            return await orig_collect(self, session_id, max_seq_len=max_seq_len)
+        sess = self.registry.get_session(session_id)
         reason = guarded("drop_reason", persistence.drop_reason, session_id, sess)
         if reason:
             from miles.rollout.session.samples.codec import encode_samples

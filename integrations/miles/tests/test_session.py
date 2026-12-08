@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from rl_blocks import trajectory_store as ts
 from rl_blocks_miles import config, turns
 from rl_blocks_miles.session import SessionPersistence
@@ -302,3 +304,142 @@ def test_rebuild_that_fails_does_not_take_the_session_over(store):
     assert store.summary("s").takeovers == 0
     run_turns(session, lambda s: old.on_commit("s", s), n=2, start=1)  # the old writer still owns it
     assert store.summary("s").num_turns == 2
+
+
+def test_long_session_settings_use_several_labels(store):
+    p = make(store)
+    session = Session(sampling_defaults={"temperature": 0.8, "stop": ["</done>"] * 60})
+    labels = turns.session_labels(session)
+    assert len(labels) > 1 and all(len(v.encode()) <= 256 for v in labels.values())
+    p.on_create("s", session)
+    run_turns(session, lambda s: p.on_commit("s", s), n=1)
+    rebuilt = make(store).rehydrate("s", Session)
+    assert rebuilt.sampling_defaults == session.sampling_defaults
+
+
+def test_too_many_queued_turns_stop_the_saving(store, monkeypatch):
+    from rl_blocks_miles import session as session_module
+
+    monkeypatch.setattr(session_module, "_MAX_QUEUED_TURNS", 2)
+    p = make(store)
+    p._cooldown_s = 0.0
+    session = Session()
+    p.on_create("s", session)
+    store.down = True
+    run_turns(session, lambda s: p.on_commit("s", s), n=4)
+    store.down = False
+    assert session._rlb.broken and not session._rlb.pending
+
+
+class _Registry:
+    """Stand-ins for the Miles classes that the shim wraps, with the same method names."""
+
+    def __init__(self):
+        self.sessions = {}
+
+    def create_session(self, **_):
+        sid = f"sid-{len(self.sessions)}"
+        self.sessions[sid] = self.session_class()
+        return sid
+
+    def get_session(self, session_id):
+        if session_id not in self.sessions:
+            raise KeyError(session_id)
+        return self.sessions[session_id]
+
+
+class _Core:
+    def __init__(self, registry):
+        self.registry = registry
+
+    async def delete_session(self, session_id, *, samples_received=True):
+        self.registry.sessions.pop(session_id)
+
+    async def collect_samples(self, session_id, *, max_seq_len):
+        return "samples"
+
+
+@pytest.fixture
+def shim(monkeypatch):
+    """The shim installed on stand-in classes. Returns a function that installs it with a given factory."""
+    import sys
+    import types
+
+    from rl_blocks_miles import session_shim
+
+    class LinearTrajectory(Session):
+        def append_record(self, record):
+            pass
+
+    lt = types.ModuleType("miles.rollout.session.linear_trajectory")
+    lt.SessionRegistry = type("SessionRegistry", (_Registry,), {"session_class": LinearTrajectory})
+    lt.LinearTrajectory = LinearTrajectory
+    core = types.ModuleType("miles.rollout.session.core")
+    core.SessionCore = type("SessionCore", (_Core,), {})
+    session_pkg = types.ModuleType("miles.rollout.session")
+    session_pkg.core, session_pkg.linear_trajectory = core, lt
+    for name, module in {"miles": types.ModuleType("miles"), "miles.rollout": types.ModuleType("miles.rollout"),
+                         "miles.rollout.session": session_pkg, "miles.rollout.session.core": core,
+                         "miles.rollout.session.linear_trajectory": lt}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    def install(make_persistence):
+        monkeypatch.setattr(session_shim, "_installed", False)
+        session_shim.install(make=make_persistence)
+        return lt, core
+
+    return install
+
+
+def test_shim_saves_through_the_wrapped_methods_and_rebuilds(store, shim):
+    import asyncio
+
+    lt, core = shim(lambda: make(store))
+    registry = lt.SessionRegistry()
+    sid = registry.create_session()
+    session = registry.get_session(sid)
+    run_turns(session, lambda s: s.append_record(None), n=2)
+    assert store.summary(sid).num_turns == 2
+
+    restarted = lt.SessionRegistry()  # a new server process: it does not know the session
+    rebuilt = restarted.get_session(sid)
+    assert rebuilt.trajectory_token_ids == session.trajectory_token_ids and store.summary(sid).takeovers == 1
+    with pytest.raises(KeyError):
+        restarted.get_session("unknown")
+
+    # The old server lost the session: its next write is refused and it stops serving it.
+    run_turns(session, lambda s: s.append_record(None), n=3, start=2)
+    with pytest.raises(KeyError):
+        registry.get_session(sid)
+
+    # Collecting flushes first, and deleting marks the trajectory so that it is not rebuilt again.
+    run_turns(rebuilt, lambda s: s.append_record(None), n=3, start=2)
+    rebuilt.rollback_one()
+    assert asyncio.run(core.SessionCore(restarted).collect_samples(sid, max_seq_len=None)) == "samples"
+    assert store.summary(sid).num_turns == 2
+    asyncio.run(core.SessionCore(restarted).delete_session(sid))
+    assert store.summary(sid).labels[turns.LABEL_CLOSED] == "1"
+    with pytest.raises(KeyError):
+        lt.SessionRegistry().get_session(sid)
+
+
+def test_shim_with_a_broken_setting_leaves_the_server_as_stock(shim):
+    import asyncio
+
+    def broken():
+        raise KeyError("RL_BLOCKS_RUN_ID")
+
+    lt, core = shim(broken)
+    registry = lt.SessionRegistry()
+    sid = registry.create_session()
+    registry.get_session(sid).append_record(None)
+    assert asyncio.run(core.SessionCore(registry).collect_samples(sid, max_seq_len=None)) == "samples"
+    asyncio.run(core.SessionCore(registry).delete_session(sid))
+
+
+def test_only_the_session_server_process_is_touched():
+    from rl_blocks_miles import session_shim
+
+    assert session_shim.is_session_server_process(["python3", "-m", "miles.rollout.session.server", "--config-json", "{}"])
+    assert not session_shim.is_session_server_process(["python3", "/root/miles/train.py"])
+    assert not session_shim.is_session_server_process(["python3", "-m", "pytest"])

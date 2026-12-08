@@ -145,7 +145,7 @@ class EpisodeStore:
 
         Reuse needs all of the following, and a stored sample (``pick`` checks that):
         * the episode finished as COMPLETED or TRUNCATED,
-        * every turn of it was generated under the policy version the engines serve now,
+        * it has stored turns, and every one was generated under the policy version the engines serve now,
         * it comes from this job attempt, or the engines still serve the version this attempt started with.
           Weights retrained after a restart carry the same version number but are not guaranteed identical,
         * it was recorded for the same task, when both sides name one.
@@ -153,16 +153,19 @@ class EpisodeStore:
         ts = self._ts
         if summary.status not in (ts.COMPLETED, ts.TRUNCATED):
             return "not_done"
+        if summary.num_turns == 0:
+            return "no_turns"  # the store never got the turns, so their policy versions are not known
         version = None if version is None else clip_name(str(version))
         if version is None or summary.labels.get(LABEL_POLICY_VERSION) != version:
             return "stale_version"
-        if summary.num_turns and (
+        if (
             summary.mixed_policy_versions
             or summary.first_policy_version != str(version)
             or summary.last_policy_version != str(version)
         ):
             return "stale_version"
-        if summary.labels.get(LABEL_JOB_ATTEMPT) != self.job_attempt and str(version) != str(self.base_version):
+        base = None if self.base_version is None else clip_name(str(self.base_version))
+        if summary.labels.get(LABEL_JOB_ATTEMPT) != self.job_attempt and version != base:
             return "stale_attempt"
         if task_id and summary.task_id and summary.task_id != task_id:
             return "different_task"  # the key no longer names the same sample
@@ -239,7 +242,8 @@ class EpisodeStore:
         )
 
     def close_unfinished(self, key: str, status_name: str) -> int:
-        """Finishes the unfinished trajectories of a sample key as CANCELLED or INFRA_FAILED. Returns the count.
+        """Finishes this job attempt's unfinished trajectories of a sample key as CANCELLED or INFRA_FAILED.
+        Returns the count.
 
         Used when Miles gives up on an episode without a session id on the sample it returns: the session's own
         trajectory, registered under the key by the agent wrapper, would otherwise stay RUNNING.
@@ -248,7 +252,8 @@ class EpisodeStore:
         status = ts.CANCELLED if status_name == "cancelled" else ts.INFRA_FAILED
         n = 0
         for summary in self.lookup(key):
-            if summary.status in (ts.PENDING, ts.RUNNING):
+            mine = summary.labels.get(LABEL_JOB_ATTEMPT) == self.job_attempt
+            if mine and summary.status in (ts.PENDING, ts.RUNNING):
                 try:
                     self._client.finish(self.run_id, summary.trajectory_id, status, outcome=status_name)
                     n += 1
@@ -263,16 +268,20 @@ class EpisodeStore:
         ts = self._ts
         n = 0
         try:
-            for summary in list(self._client.list(self.run_id, statuses=[ts.PENDING, ts.RUNNING], page_size=1000)):
-                if summary.labels.get(LABEL_JOB_ATTEMPT) == self.job_attempt:
-                    continue
+            unfinished = list(self._client.list(self.run_id, statuses=[ts.PENDING, ts.RUNNING], page_size=1000))
+        except Exception as e:
+            self.metrics.emit("cancel_orphans_error", error=repr(e), cancelled=n)
+            return n
+        for summary in unfinished:
+            if summary.labels.get(LABEL_JOB_ATTEMPT) == self.job_attempt:
+                continue
+            try:
                 self._client.finish(
                     self.run_id, summary.trajectory_id, ts.CANCELLED, outcome="left unfinished by an earlier job attempt"
                 )
                 n += 1
-        except Exception as e:
-            self.metrics.emit("cancel_orphans_error", error=repr(e), cancelled=n)
-            return n
+            except Exception as e:  # for example finished meanwhile with another status
+                self.metrics.emit("cancel_orphans_error", trajectory=summary.trajectory_id, error=repr(e))
         self.metrics.emit("cancel_orphans", cancelled=n)
         return n
 
@@ -331,6 +340,9 @@ def make_generate(orig, episodes: EpisodeStore, current):
             # Off the event loop, and without waiting: the rollout is being torn down.
             threading.Thread(target=episodes.close_unfinished, args=(key, "cancelled"), daemon=True).start()
             raise
+        except Exception:
+            threading.Thread(target=episodes.close_unfinished, args=(key, "failed"), daemon=True).start()
+            raise
         finally:
             if via_agent and sample.metadata:
                 sample.metadata.pop(METADATA_KEY, None)
@@ -366,12 +378,12 @@ def _base_rollout_fn():
         return getattr(importlib.import_module(module), name)
     try:  # the SWE recipe's rollout function, when examples/swe-agent-harbor-docker is on PYTHONPATH
         from generate import RolloutFn
-
-        return RolloutFn
-    except Exception:
-        from miles.rollout.inference_rollout.inference_rollout_common import InferenceRolloutFn
-
-        return InferenceRolloutFn
+    except ModuleNotFoundError as e:
+        if e.name != "generate":
+            raise
+        from miles.rollout.inference_rollout.inference_rollout_common import InferenceRolloutFn as RolloutFn
+    logger.info("rl_blocks_miles wraps the rollout function %s.%s", RolloutFn.__module__, RolloutFn.__name__)
+    return RolloutFn
 
 
 def _make_rollout_fn():
