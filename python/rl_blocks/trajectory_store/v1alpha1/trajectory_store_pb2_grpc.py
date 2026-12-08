@@ -139,7 +139,9 @@ class TrajectoryStoreServicer(object):
 
         Errors, in the order they are checked:
         INVALID_ARGUMENT     no write token, no turn, or a negative index.
-        RESOURCE_EXHAUSTED   the turn is larger than the store accepts.
+        RESOURCE_EXHAUSTED   the turn is larger than the store accepts, or
+        the trajectory already has as many turns as the
+        store accepts.
         NOT_FOUND            the trajectory does not exist.
         FAILED_PRECONDITION  the trajectory is finished.
         ABORTED              the write token is not the current one.
