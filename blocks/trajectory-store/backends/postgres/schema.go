@@ -16,6 +16,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -26,14 +27,24 @@ import (
 // the same time.
 const schemaLockKey int64 = 0x726c626c6f636b73 // "rlblocks"
 
-// schemaStatements create the tables when they do not exist. Each statement
-// is safe to repeat.
+// schemaVersion names the layout of the tables below. It changes whenever
+// the tables or the meaning of what they hold change. There are no
+// migrations: a backend that finds another version refuses to start.
+const schemaVersion = 1
+
+// ErrSchemaMismatch means the PostgreSQL schema holds tables from another
+// version of the store. Trying again cannot help. The schema must be
+// dropped, or the store pointed at an empty one.
+var ErrSchemaMismatch = errors.New("the tables are from another version of the store")
+
+// schemaStatements create the tables. They run only in a schema that holds
+// none of them.
 var schemaStatements = []string{
 	// One row per trajectory: the fields that queries filter and order on,
 	// and two opaque values that belong to the server core. The ids compare
 	// by their bytes, which is the order the specification gives trajectory
 	// ids, whatever the collation of the database.
-	`CREATE TABLE IF NOT EXISTS trajectories (
+	`CREATE TABLE trajectories (
 		run_id        text COLLATE "C" NOT NULL,
 		trajectory_id text COLLATE "C" NOT NULL,
 		sample_key    text NOT NULL,
@@ -46,11 +57,11 @@ var schemaStatements = []string{
 		extra         bytea,
 		PRIMARY KEY (run_id, trajectory_id)
 	)`,
-	`CREATE INDEX IF NOT EXISTS trajectories_sample_key ON trajectories (run_id, sample_key) WHERE sample_key <> ''`,
-	`CREATE INDEX IF NOT EXISTS trajectories_group ON trajectories (run_id, group_id) WHERE group_id <> ''`,
-	`CREATE INDEX IF NOT EXISTS trajectories_task ON trajectories (run_id, task_id) WHERE task_id <> ''`,
+	`CREATE INDEX trajectories_sample_key ON trajectories (run_id, sample_key) WHERE sample_key <> ''`,
+	`CREATE INDEX trajectories_group ON trajectories (run_id, group_id) WHERE group_id <> ''`,
+	`CREATE INDEX trajectories_task ON trajectories (run_id, task_id) WHERE task_id <> ''`,
 	// One row per turn. payload is opaque.
-	`CREATE TABLE IF NOT EXISTS turns (
+	`CREATE TABLE turns (
 		run_id        text NOT NULL,
 		trajectory_id text NOT NULL,
 		turn_index    integer NOT NULL,
@@ -58,7 +69,7 @@ var schemaStatements = []string{
 		PRIMARY KEY (run_id, trajectory_id, turn_index)
 	)`,
 	// One row per snapshot reference.
-	`CREATE TABLE IF NOT EXISTS checkpoints (
+	`CREATE TABLE checkpoints (
 		run_id        text NOT NULL,
 		trajectory_id text NOT NULL,
 		num_turns     integer NOT NULL,
@@ -66,10 +77,13 @@ var schemaStatements = []string{
 		create_time   timestamptz NOT NULL,
 		PRIMARY KEY (run_id, trajectory_id, num_turns)
 	)`,
+	// One row: the version of this layout.
+	`CREATE TABLE schema_version (version integer NOT NULL)`,
 }
 
-// ensureSchema creates the PostgreSQL schema and tables. It holds an advisory
-// lock so that replicas starting together do not race.
+// ensureSchema creates the PostgreSQL schema and its tables when the schema
+// holds none of them, and otherwise checks that they are of this version.
+// It holds an advisory lock so that replicas starting together do not race.
 func ensureSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
@@ -87,10 +101,40 @@ func ensureSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error 
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		return fmt.Errorf("create schema %q: %w", schema, err)
 	}
-	for _, stmt := range schemaStatements {
-		if _, err := conn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("apply schema: %w", err)
+	// The connection's search path is the schema, so the names resolve there.
+	var hasTables, hasVersion bool
+	err = conn.QueryRow(ctx, `SELECT
+		to_regclass('trajectories') IS NOT NULL OR to_regclass('turns') IS NOT NULL OR to_regclass('checkpoints') IS NOT NULL,
+		to_regclass('schema_version') IS NOT NULL`).Scan(&hasTables, &hasVersion)
+	if err != nil {
+		return fmt.Errorf("look for existing tables: %w", err)
+	}
+	if !hasTables && !hasVersion {
+		// All or nothing, so that a start that is cut short leaves no tables
+		// without a version.
+		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			for _, stmt := range schemaStatements {
+				if _, err := tx.Exec(ctx, stmt); err != nil {
+					return fmt.Errorf("create tables: %w", err)
+				}
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO schema_version (version) VALUES ($1)`, schemaVersion)
+			return err
+		})
+	}
+	found := "no version"
+	if hasVersion {
+		var version *int32
+		if err := conn.QueryRow(ctx, `SELECT max(version) FROM schema_version`).Scan(&version); err != nil {
+			return fmt.Errorf("read the schema version: %w", err)
+		}
+		if version != nil && *version == schemaVersion {
+			return nil
+		}
+		if version != nil {
+			found = fmt.Sprintf("version %d", *version)
 		}
 	}
-	return nil
+	return fmt.Errorf("%w: schema %q holds tables with %s and this build uses version %d. There are no migrations: drop the schema, or point the store at an empty one",
+		ErrSchemaMismatch, schema, found, schemaVersion)
 }

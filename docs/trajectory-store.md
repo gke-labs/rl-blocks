@@ -72,6 +72,8 @@ Callers connect to `trajectory-store.rl-blocks.svc:9090`.
 
 To use a PostgreSQL you already run, skip `postgres.yaml` and put its connection URL in the `url` key of the Secret. The store creates its tables when it starts, in a schema of its own, so it can share a database with other software.
 
+There are no migrations yet. The store records the version of its tables in the schema. A store that finds tables of another version, or tables without a version, does not start: it exits with an error that says the tables are from another version of the store. Drop the schema, which deletes its trajectories, or set `--postgres-schema` to a new one.
+
 ## Check an install
 
 The image carries the conformance suite as `/trajectory-store-conformance`. It checks, against the running store, every requirement that the specification marks as checked, and prints the result for each. Its last line names the requirements it did not check. It leaves its test data in the store, under run ids that start with the `--run-id` you give.

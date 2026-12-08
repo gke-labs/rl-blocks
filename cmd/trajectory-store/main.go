@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -60,7 +61,8 @@ func openPostgres(ctx context.Context, url, schema string, wait time.Duration) s
 		if err == nil {
 			return backend
 		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
+		// Waiting does not help when the tables are from another version.
+		if errors.Is(err, postgres.ErrSchemaMismatch) || ctx.Err() != nil || time.Now().After(deadline) {
 			log.Fatalf("cannot set up the database: %v", err)
 		}
 		log.Printf("database not ready, retrying: %v", err)

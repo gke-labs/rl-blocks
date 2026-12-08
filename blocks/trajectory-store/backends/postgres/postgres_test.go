@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc/codes"
@@ -56,5 +58,49 @@ func TestMapError(t *testing.T) {
 		if got := mapError(err); got != err {
 			t.Errorf("%v was mapped to %v", err, got)
 		}
+	}
+}
+
+// Tables from another version of the store are refused at startup, not
+// served. There are no migrations.
+func TestSchemaVersion(t *testing.T) {
+	url := os.Getenv("TEST_POSTGRES_URL")
+	if url == "" {
+		if os.Getenv("REQUIRE_POSTGRES") != "" {
+			t.Fatal("TEST_POSTGRES_URL is not set and REQUIRE_POSTGRES is")
+		}
+		t.Skip("TEST_POSTGRES_URL is not set")
+	}
+	ctx := context.Background()
+	schema := fmt.Sprintf("schema_version_test_%d", time.Now().UnixNano())
+	first, err := Open(ctx, url, schema)
+	if err != nil {
+		t.Fatalf("open on an empty schema: %v", err)
+	}
+	defer first.Close()
+	defer first.pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
+	// reopen opens a second backend on the same schema and returns the error.
+	reopen := func() error {
+		again, err := Open(ctx, url, schema)
+		if err == nil {
+			again.Close()
+		}
+		return err
+	}
+	if err := reopen(); err != nil {
+		t.Fatalf("open on a schema of this version: %v", err)
+	}
+	if _, err := first.pool.Exec(ctx, "UPDATE schema_version SET version = version + 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen(); !errors.Is(err, ErrSchemaMismatch) {
+		t.Errorf("open on a schema of another version: got %v, want ErrSchemaMismatch", err)
+	}
+	// Tables without a version are what a build from before versions leaves.
+	if _, err := first.pool.Exec(ctx, "DROP TABLE schema_version"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen(); !errors.Is(err, ErrSchemaMismatch) {
+		t.Errorf("open on tables without a version: got %v, want ErrSchemaMismatch", err)
 	}
 }
