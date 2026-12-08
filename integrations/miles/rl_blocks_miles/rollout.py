@@ -44,6 +44,7 @@ import importlib
 import json
 import logging
 import os
+import threading
 import time
 
 from rl_blocks_miles import config
@@ -83,8 +84,23 @@ def _code_name(error: Exception) -> str:
 
 
 def encode_sample(sample) -> bytes:
-    """A Miles sample as gzip-compressed JSON. Raises TypeError when a field would not survive the round trip."""
-    return gzip.compress(json.dumps(sample.to_dict(), default=_jsonable).encode(), compresslevel=1)
+    """A Miles sample as gzip-compressed JSON. Raises TypeError when it would not come back the same."""
+    original = sample.to_dict()
+    text = json.dumps(original, default=_jsonable)
+    if not _same(original, json.loads(text)):
+        raise TypeError("the sample does not survive the JSON round trip")
+    return gzip.compress(text.encode(), compresslevel=1)
+
+
+def _same(a, b) -> bool:
+    """True when ``b``, read back from JSON, equals ``a`` in value and in type, enums aside."""
+    if isinstance(a, enum.Enum):
+        return a.value == b
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(_same(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
 
 
 def decode_sample(data: bytes) -> dict:
@@ -137,7 +153,8 @@ class EpisodeStore:
         ts = self._ts
         if summary.status not in (ts.COMPLETED, ts.TRUNCATED):
             return "not_done"
-        if version is None or summary.labels.get(LABEL_POLICY_VERSION) != str(version):
+        version = None if version is None else clip_name(str(version))
+        if version is None or summary.labels.get(LABEL_POLICY_VERSION) != version:
             return "stale_version"
         if summary.num_turns and (
             summary.mixed_policy_versions
@@ -175,13 +192,13 @@ class EpisodeStore:
 
     def labels(self, *, rollout_id, version: str | None, attempt: int) -> dict[str, str]:
         return {
-            LABEL_POLICY_VERSION: "" if version is None else str(version),
+            LABEL_POLICY_VERSION: "" if version is None else clip_name(str(version)),
             LABEL_JOB_ATTEMPT: self.job_attempt,
             LABEL_ATTEMPT: str(attempt),
             LABEL_ROLLOUT: str(rollout_id),
         }
 
-    def finish(self, trajectory_id: str, identity: dict, sample, status_name: str) -> None:
+    def finish(self, trajectory_id: str, identity: dict, sample, status_name: str, store_sample: bool = True) -> None:
         """Registers the descriptive fields and closes the trajectory. ``sample`` is the Miles sample."""
         ts = self._ts
         status = {"completed": ts.COMPLETED, "truncated": ts.TRUNCATED, "cancelled": ts.CANCELLED}.get(
@@ -189,7 +206,7 @@ class EpisodeStore:
         )
         metadata = (sample.metadata or {}) if sample is not None else {}
         extra = None
-        if status_name in DONE:
+        if status_name in DONE and store_sample:
             try:
                 extra = {EXTRA_SAMPLE: encode_sample(sample)}
             except Exception as e:
@@ -311,22 +328,29 @@ def make_generate(orig, episodes: EpisodeStore, current):
         try:
             out = await orig(gin)
         except asyncio.CancelledError:
-            episodes.close_unfinished(key, "cancelled")
+            # Off the event loop, and without waiting: the rollout is being torn down.
+            threading.Thread(target=episodes.close_unfinished, args=(key, "cancelled"), daemon=True).start()
             raise
         finally:
             if via_agent and sample.metadata:
                 sample.metadata.pop(METADATA_KEY, None)
-        result = out.samples[0] if isinstance(out.samples, list) else out.samples
-        for s in out.samples if isinstance(out.samples, list) else [out.samples]:
+        samples = out.samples if isinstance(out.samples, list) else [out.samples]
+        for s in samples:
             if s.metadata:
                 s.metadata.pop(METADATA_KEY, None)
+        if not samples:
+            await asyncio.to_thread(episodes.close_unfinished, key, "aborted")
+            return out
+        result = samples[0]
         status = result.status.value if hasattr(result.status, "value") else str(result.status)
         session_id = (result.metadata or {}).get("session_id")
+        # Only an episode that is one sample is stored for reuse.
+        one = len(samples) == 1
         if session_id:
-            await asyncio.to_thread(episodes.finish, session_id, identity, result, status)
+            await asyncio.to_thread(episodes.finish, session_id, identity, result, status, one)
         elif not await asyncio.to_thread(episodes.close_unfinished, key, status):
             # Miles gave the episode up before it had a session: record that under a name of its own.
-            await asyncio.to_thread(episodes.finish, f"{key}_a{attempt}", identity, result, status)
+            await asyncio.to_thread(episodes.finish, f"{key}_a{attempt}", identity, result, status, one)
         return out
 
     for attr in ("reads_sample_agent_fields", "add_arguments", "config_class"):

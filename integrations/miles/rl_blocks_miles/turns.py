@@ -25,7 +25,8 @@ prompt plus completion, and the message index the checkpoint ends at. One checkp
 * ``extra["miles.turn"]``: JSON with what else the session needs to be rebuilt exactly: the committed
   messages as Miles stored them, the message index the checkpoint ends at, and the ``SessionRecord`` without
   the fields that the token record already holds.
-* ``extra["miles.logprobs"]``: the log-probs as float64, because the ``tokens`` field holds float32.
+* ``extra["miles.logprobs"]``: the log-probs as float64, because the ``tokens`` field holds float32. A token
+  the engine gave no log-prob for is NaN here and 0.0 in ``tokens``.
 
 ``rebuild_fields`` is the inverse: it turns the stored turns back into the constructor fields of a session.
 """

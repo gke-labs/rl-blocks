@@ -35,8 +35,9 @@ not where the session is, and the adapter rewrites it from the session in memory
 
 Two write modes, chosen by ``RL_BLOCKS_MILES_WRITE_MODE``:
 
-* ``sync`` (default): ``AppendTurn`` returns before the model reply goes back to the agent. A turn the agent
-  has seen is always in the store.
+* ``sync`` (default): ``AppendTurn`` returns before the model reply goes back to the agent. While the store
+  accepts writes, a turn the agent has seen is in the store. A turn whose write failed stays queued, and a
+  crash before it is written loses it.
 * ``async``: the turn is queued to one background thread that writes in order. The reply does not wait. A
   crash can lose the turns still queued.
 
@@ -128,13 +129,16 @@ class SessionPersistence:
             self._open(session_id, session)
 
     def _open(self, session_id: str, session) -> "_State | None":
-        if time.monotonic() < self._down_until:
+        if time.monotonic() < self._down_until or getattr(session, "_rlb_refused", False):
             return None
         t0 = time.perf_counter()
         try:
             writer = self._client.open(self._run_id, session_id, labels=turns.session_labels(session))
         except Exception as e:
-            self._down_until = time.monotonic() + self._cooldown_s
+            if _code_name(e) in _PERMANENT:
+                session._rlb_refused = True  # the store will not take this session: do not ask again
+            else:
+                self._down_until = time.monotonic() + self._cooldown_s
             self.metrics.emit("create", session=session_id, ok=False, error=repr(e))
             logger.warning("trajectory store open failed for session %s: %r", session_id, e)
             return None
@@ -289,6 +293,13 @@ class SessionPersistence:
                 self.metrics.emit("flush_timeout", session=session_id, queued=len(state.pending))
         elif state.pending:
             self._send_pending(session_id, state, force=True)
+        if state.resync and committed_turns and not (state.fenced or state.broken):
+            # The store refused an index and no later commit will rewrite the record: do it here.
+            try:
+                self._queue_turns(state, self._build(session, state, committed_turns - 1))
+                self._send_pending(session_id, state, force=True)
+            except Exception as e:
+                self.metrics.emit("turn_build_error", session=session_id, turn=committed_turns - 1, error=repr(e))
         if state.pending or state.stored <= committed_turns:
             return
         try:
@@ -345,12 +356,17 @@ class SessionPersistence:
             if summary.status not in self._open_statuses:
                 self.metrics.emit("rehydrate", session=session_id, outcome="finished")
                 return None
+            # Read and rebuild first. Only a session that can be rebuilt is taken over.
+            stored = self._read_turns(session_id)
+            fields, info = turns.rebuild_fields(labels, stored, self._record_factory)
             writer = self._client.open(self._run_id, session_id)
             if writer.finished:
                 self.metrics.emit("rehydrate", session=session_id, outcome="finished")
                 return None
-            stored = self._read_turns(session_id)
-            fields, info = turns.rebuild_fields(labels, stored, self._record_factory)
+            if writer.summary.num_turns != len(stored):
+                # The earlier writer added or replaced turns before it lost the token. It cannot any more.
+                stored = self._read_turns(session_id)
+                fields, info = turns.rebuild_fields(labels, stored, self._record_factory)
         except Exception as e:
             self.metrics.emit("rehydrate", session=session_id, outcome="error", error=repr(e))
             logger.exception("could not rebuild session %s from the trajectory store", session_id)

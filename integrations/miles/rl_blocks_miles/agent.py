@@ -26,6 +26,7 @@ metadata as Miles built it. The agent's behaviour is unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import os
@@ -75,7 +76,7 @@ async def run(
     identity = metadata.pop(METADATA_KEY, None)
     if identity:
         try:
-            register(base_url, identity)
+            await asyncio.to_thread(register, base_url, identity)
         except Exception as e:  # the store never fails an episode
             logger.warning("trajectory store register failed for %s: %r", identity.get("sample_key"), e)
     module, name = _inner_module_and_name()

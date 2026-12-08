@@ -266,3 +266,39 @@ def test_rebuilt_session_spanning_policy_versions_is_not_trained(store):
     new.on_commit("s", rebuilt)
     assert new.drop_reason("s", rebuilt) == "mixed_policy"
     assert store.summary("s").mixed_policy_versions
+
+
+def test_flush_rewrites_a_record_the_store_refused(store):
+    p = make(store)
+    session = Session()
+    p.on_create("s", session)
+    run_turns(session, lambda s: p.on_commit("s", s), n=3)
+    session._rlb.writer.truncate(1)  # the store holds fewer turns than the session
+    session._rlb.resync = True  # as after an OUT_OF_RANGE answer with no later commit
+    p.flush("s", session, 3)
+    assert [t.index for t in store.turns("s")] == [0, 1, 2]
+
+
+def test_session_the_store_refuses_to_open_does_not_pause_the_others(store):
+    p = make(store)
+    odd = Session(sampling_defaults={"stop": ["x" * 400] * 50})  # label value far above any limit
+    ok = Session()
+    p.on_create("odd", odd)
+    assert getattr(odd, "_rlb", None) is None and odd._rlb_refused
+    p.on_create("ok", ok)
+    run_turns(ok, lambda s: p.on_commit("ok", s), n=2)
+    run_turns(odd, lambda s: p.on_commit("odd", s), n=2)  # not saved, not retried, no exception
+    assert store.summary("ok").num_turns == 2 and not store.exists("odd")
+
+
+def test_rebuild_that_fails_does_not_take_the_session_over(store):
+    old = make(store)
+    session = Session()
+    old.on_create("s", session)
+    run_turns(session, lambda s: old.on_commit("s", s), n=1)
+    new = make(store)
+    new._record_factory = lambda **f: (_ for _ in ()).throw(ValueError("cannot build"))
+    assert new.rehydrate("s", Session) is None
+    assert store.summary("s").takeovers == 0
+    run_turns(session, lambda s: old.on_commit("s", s), n=2, start=1)  # the old writer still owns it
+    assert store.summary("s").num_turns == 2

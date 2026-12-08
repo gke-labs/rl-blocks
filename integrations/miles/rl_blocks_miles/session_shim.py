@@ -89,19 +89,25 @@ def _supervise(argv: list[str]) -> None:
     signal.signal(signal.SIGTERM, _forward)
     signal.signal(signal.SIGINT, _forward)
     launches = 0
+    delay = 1.0
     while True:
         launches += 1
+        started = time.monotonic()
         child = subprocess.Popen(argv, env=env, preexec_fn=_die_with_parent)
         code = child.wait()
         if stopping:
             os._exit(0)
+        # A server that dies at once, for example because its port is taken, is retried more slowly.
+        delay = 1.0 if time.monotonic() - started > 30 else min(delay * 2, 30.0)
         print(
             f"[rl_blocks_miles] session server pid={child.pid} exited code={code}, relaunch #{launches} at "
             f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
             file=sys.stderr,
             flush=True,
         )
-        time.sleep(1.0)
+        time.sleep(delay)
+        if stopping:  # told to stop while no child was running
+            os._exit(0)
 
 
 def _die_with_parent() -> None:

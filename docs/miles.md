@@ -47,7 +47,11 @@ All of these must hold.
 - The episode comes from the current job attempt, or the engines still serve the version this job attempt started with. Weights that were trained again after a restart carry the same version number, but they are not guaranteed to be identical.
 - The stored task id equals the task id of the sample, when both are set.
 
-The store's summary carries the first and the last policy version of an episode and a flag for mixed versions. The adapter reads those. An episode that fails one of the conditions is dispatched again. The store then holds more than one trajectory for its sample key.
+The store's summary carries the first and the last policy version of an episode and a flag for mixed versions. The adapter reads those. A sample is stored only if it reads back from JSON with the same values and types. An episode that fails one of the conditions is dispatched again. The store then holds more than one trajectory for its sample key.
+
+### One case where a rebuilt session is not trained
+
+If a session was rebuilt after a restart and its turns were generated under more than one policy version, the session server returns no samples for it. Miles treats the episode as aborted. A session that was never rebuilt is not affected.
 
 ### What a restarted job does with unfinished episodes
 
@@ -60,6 +64,7 @@ On its first rollout step, a job finishes every trajectory that an earlier attem
 - It does not hand complete groups to the trainer.
 - It supports Miles' v1 session server (`--use-session-server`). The v2 session server is not supported.
 - Do not run two jobs with the same run id at the same time.
+- An episode is stored for reuse only if its generate function returns exactly one sample, which is what Miles' v1 session server does.
 
 ## Install
 
@@ -146,7 +151,7 @@ The adapter never fails a model call or an episode because of the store.
 | A turn write fails | The turn stays queued on its session. It goes out with the next turn, or when the session's samples are collected. Store calls pause for 2 seconds after a failure so that an outage does not slow every turn |
 | The store rejects a turn for good, for example with `RESOURCE_EXHAUSTED` because it is larger than the store's limit for one turn | The session stops writing and keeps serving. Its episode is trained as usual. After a session server restart it cannot be rebuilt past that turn |
 | A write is rejected with `ABORTED` or `FAILED_PRECONDITION` | Another writer opened the trajectory (`ABORTED`), or its owner finished it (`FAILED_PRECONDITION`). The session stops writing and the server stops serving it |
-| A write is rejected with `OUT_OF_RANGE` | The stored record is not where the session is. The adapter truncates it and writes every turn again from the session in memory |
+| A write is rejected with `OUT_OF_RANGE` | The stored record is not where the session is. The adapter truncates it and writes every turn again from the session in memory, with the session's next turn or when its samples are collected |
 | A lookup before dispatch fails | The episode is generated as if the store were empty |
 | Register or finish fails | The episode is trained as usual. It cannot be reused after a restart |
 | A sample holds a value that JSON cannot carry back unchanged, or is larger than the store's limit for extra data | The trajectory is finished without the sample. The episode is trained as usual and is generated again after a restart |
@@ -157,10 +162,10 @@ The cost that the adapter adds to each model call was measured on the session se
 
 | Mode | Added to each model call | What a session server crash can lose |
 |---|---|---|
-| `sync` | p50 3.6 ms, p90 4.7 ms, p99 9.7 ms (6,185 turns). Of that, building the turn takes p50 0.5 ms and the store call p50 3.1 ms | Nothing the agent has seen |
-| `async` | p50 1.1 ms, p99 1.9 ms (3,106 turns, measured before the build step was made faster). The store call, p50 3.1 ms, runs on the background thread | The turns still queued |
+| `sync` | p50 3.6 ms, p90 4.7 ms, p99 9.7 ms (6,185 turns). Of that, building the turn takes p50 0.5 ms and the store call p50 3.1 ms | Nothing the agent has seen, as long as the store accepted the writes. A turn whose write failed is queued, and is lost if the server crashes before it is written |
+| `async` | p50 1.1 ms, p99 1.9 ms (3,106 turns, measured before the build step was made faster). The store call, p50 3.1 ms, runs on the background thread | The turns still queued. While the store is unreachable the queue grows, and turns still queued 10 seconds after the episode ends are not stored |
 
-A model call in these runs takes p50 840 ms. In sync mode the store added 25 seconds in total to 9,140 seconds of model calls, which is 0.3 percent. That cost buys the guarantee that a rebuilt session never misses a turn the agent already acted on, so sync is the default. Use async only if a few milliseconds per call matter more than that guarantee.
+A model call in these runs takes p50 840 ms. In sync mode the store added 25 seconds in total to 9,140 seconds of model calls, which is 0.3 percent. That cost means a rebuilt session does not miss a turn the agent already acted on, unless the store was failing at that moment, so sync is the default. A rebuilt session that is behind its agent sees the agent's later messages as new history, and Miles decides whether it accepts them. Use async only if a few milliseconds per call matter more than that guarantee.
 
 ## Measured results
 
@@ -183,9 +188,9 @@ The store's specification sets limits, and a request beyond one fails with `RESO
 
 | Limit | What the adapter does |
 |---|---|
-| Names of at most 256 bytes without NUL characters | The model name, the policy version and the task id are cut to 256 bytes and NUL characters are removed. The exact values stay in the turn's `extra` |
+| Names of at most 256 bytes without NUL characters | The model name, the policy version and the task id are cut to 256 bytes and NUL characters are removed. The exact model name and policy version stay in the turn's `extra` |
 | Outcome of at most 4096 bytes | The agent's exit status is cut to 4096 bytes |
-| Size of one turn | A larger turn is rejected. The session stops writing, see above |
+| Size of one turn | A larger turn is rejected. The session stops writing, see above. A stored turn holds its new messages about three times (as messages, and inside the request and response record that Miles needs back), so a turn with about 5 MiB of new content reaches a 16 MiB limit |
 | Size of a trajectory's `extra` | A larger sample is not stored. The trajectory is finished without it |
 | Size of one response | Lookups by sample key ask for summaries without `extra`. The sample of an episode is read alone, when the episode is reused |
 

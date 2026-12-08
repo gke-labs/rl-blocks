@@ -16,8 +16,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import enum
 import os
+import sys
+import time
+import types
 from types import SimpleNamespace
+
+import pytest
 
 from rl_blocks import trajectory_store as ts
 from rl_blocks_miles import agent, config, rollout
@@ -161,3 +168,100 @@ def test_agent_wrapper_registers_the_session_under_the_sample_key(store):
     s = store.summary("abc123")
     assert (s.sample_key, s.task_id, s.group_id, s.labels["a"]) == ("ep_r0_g0_s0", "t", "r0_g0", "b")
     assert agent.session_id_from_url("http://h/sessions/abc123/v1") == "abc123"
+
+
+class _FakeStatus(enum.Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
+class _FakeSample(SimpleNamespace):
+    Status = _FakeStatus
+
+    def to_dict(self):
+        return {**vars(self), "status": self.status.value}
+
+    @staticmethod
+    def from_dict(d):
+        return _FakeSample(**{**d, "status": _FakeStatus(d["status"])})
+
+
+@pytest.fixture
+def fake_miles(monkeypatch):
+    """Stand-ins for the two Miles modules that the generate wrapper imports."""
+    base_types = types.ModuleType("miles.rollout.base_types")
+    base_types.GenerateFnOutput = lambda samples: SimpleNamespace(samples=samples)
+    miles_types = types.ModuleType("miles.utils.types")
+    miles_types.Sample = _FakeSample
+    for name, module in {"miles": types.ModuleType("miles"), "miles.rollout": types.ModuleType("miles.rollout"),
+                         "miles.rollout.base_types": base_types, "miles.utils": types.ModuleType("miles.utils"),
+                         "miles.utils.types": miles_types}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def _gin():
+    args = SimpleNamespace(custom_agent_function_path=SimpleNamespace(path=rollout.AGENT_FUNCTION_PATH))
+    sample = _FakeSample(index=3, group_index=1, tokens=[], status=_FakeStatus.PENDING, metadata={"instance_id": "task-1"})
+    return SimpleNamespace(sample=sample, evaluation=False, args=args)
+
+
+def test_generate_wrapper_finishes_reuses_and_handles_odd_outputs(store, fake_miles):
+    calls = []
+
+    def generate_with(result):
+        async def orig(gin):
+            assert rollout.METADATA_KEY in gin.sample.metadata  # the identity for the agent wrapper
+            calls.append(gin.sample.index)
+            session_id = f"sess-{len(calls)}"
+            store.open(store.run, session_id).append(ts.Turn(index=0, policy_version="0"))
+            store.register(store.run, session_id, sample_key=gin.sample.metadata[rollout.METADATA_KEY]["sample_key"])
+            return SimpleNamespace(samples=result(gin.sample, session_id))
+        return orig
+
+    def one(sample, session_id):
+        return _FakeSample(**{**vars(sample), "tokens": [1, 2, 3], "status": _FakeStatus.COMPLETED,
+                              "metadata": {"session_id": session_id, "reward": 1.0}})
+
+    first = rollout.make_generate(generate_with(one), episodes(store, "attempt-1"), lambda: (0, "0"))
+    out = asyncio.run(first(_gin()))
+    assert calls == [3] and rollout.METADATA_KEY not in out.samples.metadata
+    assert store.summary("sess-1").status == ts.COMPLETED and store.summary("sess-1").task_id == "task-1"
+
+    # A resubmitted job under the same policy version gets the stored sample and generates nothing.
+    second = rollout.make_generate(generate_with(one), episodes(store, "attempt-2"), lambda: (0, "0"))
+    reused = asyncio.run(second(_gin())).samples
+    assert calls == [3] and reused.tokens == [1, 2, 3] and reused.status == _FakeStatus.COMPLETED
+
+    # A generate function that returns no sample, or several: the episode is closed and never reused.
+    empty = rollout.make_generate(generate_with(lambda s, sid: []), episodes(store, "attempt-3"), lambda: (1, "0"))
+    assert asyncio.run(empty(_gin())).samples == []
+    assert store.summary("sess-2").status == ts.INFRA_FAILED
+    several = rollout.make_generate(generate_with(lambda s, sid: [one(s, sid), one(s, sid)]), episodes(store, "attempt-3"),
+                                    lambda: (2, "0"))
+    assert len(asyncio.run(several(_gin())).samples) == 2
+    assert store.summary("sess-3").status == ts.COMPLETED and not store.summary("sess-3", extra=True).extra
+
+
+def test_cancelled_episode_is_closed_in_the_store(store, fake_miles):
+    async def orig(gin):
+        store.open(store.run, "sess-c")
+        store.register(store.run, "sess-c", sample_key="ep_r0_g1_s3")
+        raise asyncio.CancelledError
+
+    wrapped = rollout.make_generate(orig, episodes(store, "attempt-1"), lambda: (0, "0"))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(wrapped(_gin()))
+    for _ in range(50):
+        if store.summary("sess-c").status == ts.CANCELLED:
+            break
+        time.sleep(0.1)
+    assert store.summary("sess-c").status == ts.CANCELLED
+
+
+def test_sample_that_json_would_change_is_not_stored(store):
+    e = episodes(store, "attempt-1")
+    for i, bad in enumerate(({"turn_rewards": {0: 1.0}}, {"pair": (1, 2)})):
+        sample = Sample(index=20 + i, group_index=5, tokens=[1], metadata=bad)
+        key = finished(store, e, f"sess-j{i}", sample, "0")
+        assert e.pick(e.lookup(key), "0") == (None, None, ["no_sample"])
