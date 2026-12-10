@@ -27,7 +27,7 @@ import (
 // The requirements on the calls that read.
 
 func checkGet(e *env) {
-	e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "key"})
+	e.mustRegister("a", &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{SampleKey: "key"}})
 	token := e.writer("a")
 	// More turns than a store is likely to read in one go.
 	const n = 150
@@ -40,7 +40,7 @@ func checkGet(e *env) {
 		sum, turns, err := e.get(req)
 		what := fmt.Sprintf("GetTrajectory with from_turn %d and summary_only %v", req.GetFromTurn(), req.GetSummaryOnly())
 		e.ok(err, what)
-		e.that(sum.GetTrajectoryId() == "a" && sum.GetSampleKey() == "key" && sum.GetNumTurns() == n, "%s returned the summary %v", what, sum)
+		e.that(sum.GetTrajectoryId() == "a" && sum.GetDescription().GetSampleKey() == "key" && sum.GetNumTurns() == n, "%s returned the summary %v", what, sum)
 		e.that(len(turns) == wantTurns, "%s returned %d turns, want %d", what, len(turns), wantTurns)
 		for i, t := range turns {
 			e.that(sameTurn(t, turn(wantFrom+i, "v1")), "%s returned at position %d the turn with index %d, want turn %d as written", what, i, t.GetIndex(), wantFrom+i)
@@ -69,7 +69,7 @@ func checkGetNotFound(e *env) {
 	e.writer("a", "v1")
 	for _, req := range []*pb.GetTrajectoryRequest{
 		{RunId: e.run, TrajectoryId: "unknown"},
-		{RunId: e.run, TrajectoryId: "unknown", SummaryOnly: true, IncludeExtra: true},
+		{RunId: e.run, TrajectoryId: "unknown", SummaryOnly: true, IncludeDetails: true},
 		{RunId: e.run, TrajectoryId: "unknown", FromTurn: 5},
 		{RunId: e.run + "-other", TrajectoryId: "a"},
 	} {
@@ -88,16 +88,16 @@ func checkGetNotFound(e *env) {
 //	t0   (none)      INFRA_FAILED
 func lookupFixture(e *env) {
 	for _, tr := range []struct{ id, key string }{{"t4", "k4"}, {"t3", "k3"}, {"t2", "shared"}, {"t1", "shared"}, {"t0", ""}} {
-		e.mustRegister(tr.id, &pb.RegisterTrajectoryRequest{SampleKey: tr.key})
+		e.mustRegister(tr.id, &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{SampleKey: tr.key}})
 	}
 	e.writer("t2")
 	e.mustFinish("t3", completed)
 	e.mustFinish("t1", completed)
 	e.mustFinish("t0", infraFailed)
 	// The same ids and keys in another run must never show up.
-	_, err := e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t9", SampleKey: "k9"})
+	_, err := e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t9", Description: &pb.TrajectoryDescription{SampleKey: "k9"}})
 	e.ok(err, "RegisterTrajectory")
-	_, err = e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t8", SampleKey: "shared"})
+	_, err = e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t8", Description: &pb.TrajectoryDescription{SampleKey: "shared"}})
 	e.ok(err, "RegisterTrajectory")
 }
 
@@ -243,7 +243,7 @@ func checkListFilters(e *env) {
 		{"t4", "task-b", "group-3", nil, infraFailed},
 		{"t5", "", "", map[string]string{"split": ""}, cancelled},
 	} {
-		e.mustRegister(tr.id, &pb.RegisterTrajectoryRequest{TaskId: tr.task, GroupId: tr.group, Labels: tr.labels})
+		e.mustRegister(tr.id, &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{TaskId: tr.task, GroupId: tr.group, Labels: tr.labels}})
 		switch tr.status {
 		case pending:
 		case running:
@@ -252,7 +252,7 @@ func checkListFilters(e *env) {
 			e.mustFinish(tr.id, tr.status)
 		}
 	}
-	_, err := e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t9", TaskId: "task-a", Labels: map[string]string{"step": "1"}})
+	_, err := e.c.RegisterTrajectory(e.ctx, &pb.RegisterTrajectoryRequest{RunId: e.run + "-other", TrajectoryId: "t9", Description: &pb.TrajectoryDescription{TaskId: "task-a", Labels: map[string]string{"step": "1"}}})
 	e.ok(err, "RegisterTrajectory")
 
 	for _, tc := range []struct {
@@ -297,7 +297,7 @@ func (e *env) registerMany(n int) {
 		go func() {
 			defer wg.Done()
 			for i := range next {
-				_, err := e.register(fmt.Sprintf("t%05d", i), &pb.RegisterTrajectoryRequest{Labels: map[string]string{"parity": fmt.Sprint(i % 2)}})
+				_, err := e.register(fmt.Sprintf("t%05d", i), &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{Labels: map[string]string{"parity": fmt.Sprint(i % 2)}}})
 				if err != nil {
 					mu.Lock()
 					errs = append(errs, err)
