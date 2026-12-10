@@ -44,8 +44,9 @@ type Record struct {
 	CreateTime time.Time
 	// Blob is owned by the core. Store it and return it unchanged.
 	Blob []byte
-	// Extra is filled in only by reads that ask for it.
-	Extra []byte
+	// Details is owned by the core, and can be large. It is filled in only
+	// by reads that ask for it.
+	Details []byte
 	// Checkpoints is filled in by every read, in order of NumTurns.
 	Checkpoints []Checkpoint
 }
@@ -64,8 +65,8 @@ type Query struct {
 	IDs        []string
 	SampleKeys []string
 	Statuses   []int32 // empty means any status
-	// WithExtra asks for the extra data of every record found.
-	WithExtra bool
+	// WithDetails asks for the details of every record found.
+	WithDetails bool
 	// MaxBytes bounds the size of the records that Find may return in total.
 	MaxBytes int64
 }
@@ -91,7 +92,7 @@ type Filter struct {
 // Find and List take a budget in bytes, so that the core never holds more
 // than it can send. The size of a record is what it carries: its ids and
 // other indexed strings, its labels, its blob, its checkpoints, and its
-// extra data when that is asked for. A backend works the size out from what
+// details when they are asked for. A backend works the size out from what
 // it has stored, before it loads the record, and may round it up.
 type Backend interface {
 	// Update applies fn to one trajectory. What fn changes through tx takes
@@ -104,7 +105,7 @@ type Backend interface {
 	Update(ctx context.Context, key Key, fn func(tx Tx) error) error
 
 	// Get returns one record, or ErrNotFound.
-	Get(ctx context.Context, key Key, withExtra bool) (*Record, error)
+	Get(ctx context.Context, key Key, withDetails bool) (*Record, error)
 
 	// Find returns the records of a run whose trajectory id is in q.IDs or
 	// whose non-empty sample key is in q.SampleKeys, limited to q.Statuses.
@@ -136,24 +137,29 @@ type Backend interface {
 	Close()
 }
 
-// Tx is one trajectory during Update. Record and Turn read what is stored.
+// Tx is one trajectory during Update. Record, Details and Turn read what is
+// stored.
 // The other methods only record changes, which is why they return no error.
 // The changes apply in the order of the calls when the callback returns
 // nil. A callback that changes a trajectory that does not exist calls Put.
 type Tx interface {
 	// Record returns the stored record with its checkpoints and without its
-	// extra data, or nil when the trajectory does not exist. It returns the
+	// details, or nil when the trajectory does not exist. It returns the
 	// state from before the Update, whatever the callback has changed.
 	Record() *Record
+	// Details returns the stored details, as they were before the Update, or
+	// nil when there are none. The core calls it only for a call that
+	// changes them.
+	Details() ([]byte, error)
 	// Turn returns the stored payload of the turn at index, as it was before
-	// the Update, or nil when there is none. The core calls it only when it
-	// truncates a trajectory whose turns carry more than one policy version.
+	// the Update, or nil when there is none. The core calls it when a turn
+	// carries results, and when turns are replaced or dropped.
 	Turn(index int32) ([]byte, error)
-	// Put creates the record or replaces its indexed fields and blob. Extra
-	// and Checkpoints of the record are ignored.
+	// Put creates the record or replaces its indexed fields and blob.
+	// Details and Checkpoints of the record are ignored.
 	Put(rec *Record)
-	// SetExtra replaces the extra data. Nil or empty clears it.
-	SetExtra(extra []byte)
+	// SetDetails replaces the details. Nil or empty clears them.
+	SetDetails(details []byte)
 	// PutTurn stores the turn at index, replacing one that is there.
 	PutTurn(index int32, payload []byte)
 	// DeleteTurnsFrom drops every turn at or after index.

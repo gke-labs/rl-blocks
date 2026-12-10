@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/backends/memory"
@@ -161,7 +162,7 @@ func TestReadNoticesChangedTurns(t *testing.T) {
 		}
 		appendTurn := func(index int32, version string) {
 			_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: run, TrajectoryId: "a", WriteToken: open.GetWriteToken(),
-				Turn: &pb.Turn{Index: index, PolicyVersion: version}})
+				Turn: agentTurn(index, version)})
 			if err != nil {
 				t.Error(err)
 			}
@@ -226,9 +227,8 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 		client := conformancetest.Start(t, server.New(backend, server.MaxResponseBytes(budget)))
 		ctx := context.Background()
 		run := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
-		// Trajectories of 3000 to 4000 bytes each: a and b in their extra
-		// data, c, d and e in a checkpoint reference, which every summary
-		// carries.
+		// Trajectories of 3000 to 4000 bytes each: a and b in their details,
+		// c, d and e in a checkpoint reference, which every summary carries.
 		for _, id := range []string{"a", "b", "c", "d", "e"} {
 			if _, err := client.RegisterTrajectory(ctx, &pb.RegisterTrajectoryRequest{RunId: run, TrajectoryId: id}); err != nil {
 				t.Fatal(err)
@@ -241,15 +241,15 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 		}
 		for _, id := range []string{"a", "b"} {
 			_, err := client.FinishTrajectory(ctx, &pb.FinishTrajectoryRequest{RunId: run, TrajectoryId: id,
-				Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Extra: map[string][]byte{"k": make([]byte, 3000)}})
+				Status: pb.TrajectoryStatus_TRAJECTORY_STATUS_COMPLETED, Extra: &structpb.Struct{Fields: map[string]*structpb.Value{"k": structpb.NewStringValue(strings.Repeat("x", 3000))}}})
 			if err != nil {
 				t.Fatal(err)
 			}
 		}
 		for _, tc := range []struct {
-			ids          []string
-			includeExtra bool
-			want         codes.Code
+			ids            []string
+			includeDetails bool
+			want           codes.Code
 		}{
 			{[]string{"a", "c"}, false, codes.OK},
 			{[]string{"a", "b"}, false, codes.OK},
@@ -258,9 +258,9 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 			{[]string{"c", "d"}, false, codes.ResourceExhausted},
 			{[]string{"a", "c"}, true, codes.ResourceExhausted},
 		} {
-			_, err := client.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: tc.ids, IncludeExtra: tc.includeExtra})
+			_, err := client.GetSummaries(ctx, &pb.GetSummariesRequest{RunId: run, TrajectoryIds: tc.ids, IncludeDetails: tc.includeDetails})
 			if status.Code(err) != tc.want {
-				t.Errorf("GetSummaries of %v with include_extra %v: got %v, want %v", tc.ids, tc.includeExtra, err, tc.want)
+				t.Errorf("GetSummaries of %v with include_details %v: got %v, want %v", tc.ids, tc.includeDetails, err, tc.want)
 			}
 			if tc.want == codes.ResourceExhausted && backend.bytes.Load() != 0 {
 				t.Errorf("GetSummaries of %v: the backend returned %d bytes with its refusal", tc.ids, backend.bytes.Load())
@@ -295,7 +295,7 @@ func TestResponsesAreBoundedBeforeLoading(t *testing.T) {
 }
 
 // measured is a backend that notes how many bytes of checkpoint references
-// and extra data Find or List returned last, and how often List was called.
+// and details Find or List returned last, and how often List was called.
 // The server writes the counters and the test reads them, so they are atomic.
 type measured struct {
 	server.Backend
@@ -306,7 +306,7 @@ type measured struct {
 func (b *measured) measure(recs []*server.Record) {
 	n := 0
 	for _, rec := range recs {
-		n += len(rec.Extra)
+		n += len(rec.Details)
 		for _, cp := range rec.Checkpoints {
 			n += len(cp.Reference)
 		}
@@ -399,7 +399,7 @@ func TestTurnLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendTurn := func(index int32) (int32, error) {
-		resp, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: &pb.Turn{Index: index}})
+		resp, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: "run", TrajectoryId: "a", WriteToken: open.GetWriteToken(), Turn: agentTurn(index, "")})
 		return resp.GetNumTurns(), err
 	}
 	for i := int32(0); i < 3; i++ {
@@ -416,8 +416,9 @@ func TestTurnLimit(t *testing.T) {
 }
 
 // The state that the core keeps per trajectory stays the same size however
-// often the policy version changes, so a summary is always small enough to
-// send and an append costs the same on turn 1000 as on turn 1.
+// often the policy version changes and whatever the tool calls and token ids
+// of its steps are, so a summary is always small enough to send and an
+// append costs the same on turn 1000 as on turn 1.
 func TestStateStaysSmall(t *testing.T) {
 	backend := memory.New()
 	client := conformancetest.Start(t, server.New(backend))
@@ -436,9 +437,16 @@ func TestStateStaysSmall(t *testing.T) {
 	}
 	var after10 int
 	for i := int32(0); i < 300; i++ {
-		// A version of its own on every turn, of a fixed length.
-		_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: key.RunID, TrajectoryId: key.TrajectoryID, WriteToken: open.GetWriteToken(),
-			Turn: &pb.Turn{Index: i, PolicyVersion: fmt.Sprintf("version-%04d", i)}})
+		// A version of its own on every turn, of a fixed length, tool calls
+		// with long ids that the next turn answers, and token ids.
+		turn := agentTurn(i, fmt.Sprintf("version-%04d", i))
+		step := turn.GetSteps()[0]
+		step.ToolCalls = []*pb.ToolCall{{ToolCallId: strings.Repeat("c", 500) + fmt.Sprint(i)}}
+		step.PromptSuffixTokenIds = []int32{1, 2, 3}
+		if i > 0 {
+			turn.Results = []*pb.ObservationResult{{SourceCallId: strings.Repeat("c", 500) + fmt.Sprint(i-1)}}
+		}
+		_, err := client.AppendTurn(ctx, &pb.AppendTurnRequest{RunId: key.RunID, TrajectoryId: key.TrajectoryID, WriteToken: open.GetWriteToken(), Turn: turn})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -450,6 +458,11 @@ func TestStateStaysSmall(t *testing.T) {
 	if after300 := blobSize(); after300 > after10+8 {
 		t.Errorf("the state is %d bytes after 10 turns and %d after 300: it grows with the trajectory", after10, after300)
 	}
+}
+
+// agentTurn is a turn of one agent step.
+func agentTurn(index int32, version string) *pb.Turn {
+	return &pb.Turn{Index: index, Steps: []*pb.Step{{Source: pb.StepSource_STEP_SOURCE_AGENT, PolicyVersion: version}}}
 }
 
 // The core turns what a backend returns into the status a caller sees.

@@ -30,24 +30,27 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 )
 
 // The limits of this implementation. Each is the minimum that the
-// specification asks for (TS-11 to TS-18), so that a caller tested against
+// specification asks for (TS-11 to TS-19 and TS-150), so that a caller tested against
 // this store works with any other. A request beyond one of them gets
 // RESOURCE_EXHAUSTED. The size of a request message (TS-10) is enforced by
 // the gRPC server that the core is registered on.
 const (
-	maxTurnBytes   = 16 << 20
-	maxExtraBytes  = 16 << 20
-	maxNameBytes   = 256
-	maxTextBytes   = 4096
-	maxLabels      = 32
-	maxCheckpoints = 100
-	maxLookups     = 1000
+	maxTurnBytes    = 16 << 20
+	maxDetailsBytes = 16 << 20
+	maxMetricsBytes = 64 << 10
+	maxNameBytes    = 256
+	maxTextBytes    = 4096
+	maxLabels       = 32
+	maxCheckpoints  = 100
+	maxLookups      = 1000
 
 	// defaultMaxResponseBytes is the response size that TS-10 asks every
 	// implementation to be able to send.
@@ -182,15 +185,127 @@ func (c *checker) name(field, value string) {
 	c.limited(field, value, maxNameBytes)
 }
 
-// turn checks the three fields of a turn that the store reads. Messages,
-// tokens, the error text and extra data may hold anything, and are not
+// reservedKey is the key that the ATIF mapping writes into the extra data
+// of a step and of a trajectory. A caller must not set it there (TS-126).
+const reservedKey = "rl_blocks"
+
+// reserved rejects extra data that sets the reserved key.
+func (c *checker) reserved(field string, extra *structpb.Struct) {
+	if _, set := extra.GetFields()[reservedKey]; set {
+		c.invalidf("%s must not set the key %q, which the ATIF mapping uses", field, reservedKey)
+	}
+}
+
+// finite rejects a number that JSON cannot hold, anywhere in a message
+// (TS-125).
+func (c *checker) finite(field string, m proto.Message) {
+	if !finite(m.ProtoReflect()) {
+		c.invalidf("%s holds a number that is NaN or infinite", field)
+	}
+}
+
+func finiteValue(kind protoreflect.Kind, v protoreflect.Value) bool {
+	switch kind {
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		return finite(v.Message())
+	case protoreflect.DoubleKind, protoreflect.FloatKind:
+		return !math.IsNaN(v.Float()) && !math.IsInf(v.Float(), 0)
+	}
+	return true
+}
+
+// finite reports whether no floating point field of a message, at any
+// depth, is NaN or infinite. It does not walk lists and maps of other
+// kinds, so token ids cost nothing.
+func finite(m protoreflect.Message) bool {
+	ok := true
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		kind := fd.Kind()
+		if fd.IsMap() {
+			kind = fd.MapValue().Kind()
+		}
+		switch kind {
+		case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.DoubleKind, protoreflect.FloatKind:
+		default:
+			return true
+		}
+		switch {
+		case fd.IsMap():
+			v.Map().Range(func(_ protoreflect.MapKey, value protoreflect.Value) bool {
+				ok = finiteValue(kind, value)
+				return ok
+			})
+		case fd.IsList():
+			list := v.List()
+			for i := 0; ok && i < list.Len(); i++ {
+				ok = finiteValue(kind, list.Get(i))
+			}
+		default:
+			ok = finiteValue(kind, v)
+		}
+		return ok
+	})
+	return ok
+}
+
+// content checks the shape of a content (TS-123). What it holds is the
+// caller's.
+func (c *checker) content(field string, content *pb.Content) {
+	if content.GetText() != "" && len(content.GetParts()) > 0 {
+		c.invalidf("%s sets both its text and its parts", field)
+	}
+	for _, part := range content.GetParts() {
+		if part.GetPart() == nil {
+			c.invalidf("%s holds a part that is neither text, image nor audio", field)
+		}
+	}
+}
+
+// turn checks what the store reads of a turn: its shape, the names in it,
+// and what the ATIF mapping needs to build a valid document (TS-120 to
+// TS-126). Messages, token ids and extra data may hold anything, and are not
 // looked at (TS-4).
 func (c *checker) turn(turn *pb.Turn) {
 	if turn.GetIndex() < 0 {
 		c.invalidf("the turn index must not be negative")
 	}
-	c.name("the turn's policy_version", turn.GetPolicyVersion())
-	c.name("the turn's model", turn.GetModel())
+	steps := turn.GetSteps()
+	if len(turn.GetResults()) == 0 && len(steps) == 0 {
+		c.invalidf("the turn holds no result and no step")
+	}
+	answered := map[string]bool{}
+	for _, result := range turn.GetResults() {
+		if id := result.GetSourceCallId(); id != "" {
+			if answered[id] {
+				c.invalidf("two results of the turn answer the tool call %q", id)
+			}
+			answered[id] = true
+		}
+		c.content("the content of a result", result.GetContent())
+	}
+	for i, step := range steps {
+		switch step.GetSource() {
+		case pb.StepSource_STEP_SOURCE_AGENT:
+			if i != len(steps)-1 {
+				c.invalidf("step %d of the turn is an agent step and not the last step: a turn holds at most one agent step, at its end", i)
+			}
+		case pb.StepSource_STEP_SOURCE_SYSTEM, pb.StepSource_STEP_SOURCE_USER:
+			if step.GetModelName() != "" || step.GetReasoningEffort() != nil || step.GetReasoningContent() != "" || len(step.GetToolCalls()) > 0 ||
+				step.GetMetrics() != nil || step.GetPolicyVersion() != "" || step.GetPromptPrefixLen() != 0 || len(step.GetPromptSuffixTokenIds()) > 0 {
+				c.invalidf("step %d of the turn is not an agent step and sets a field that only an agent step has: model_name, the reasoning effort, reasoning_content, tool_calls, metrics, policy_version, prompt_prefix_len or prompt_suffix_token_ids", i)
+			}
+		default:
+			c.invalidf("step %d of the turn has the source %d: it must be SYSTEM, USER or AGENT", i, int32(step.GetSource()))
+		}
+		if step.GetPromptPrefixLen() < 0 {
+			c.invalidf("prompt_prefix_len must not be negative")
+		}
+		c.content("the message of a step", step.GetMessage())
+		c.reserved("the extra data of a step", step.GetExtra())
+		c.name("a step's policy_version", step.GetPolicyVersion())
+		c.name("a step's model_name", step.GetModelName())
+	}
+	c.finite("the turn", turn)
 	if size := proto.Size(turn); size > maxTurnBytes {
 		c.exhaustedf("the turn is %d bytes: the limit is %d", size, maxTurnBytes)
 	}
@@ -239,20 +354,34 @@ func (c *checker) labelNames(labels map[string]string) {
 	}
 }
 
-// description is the descriptive fields that RegisterTrajectory and
+// description checks the description that RegisterTrajectory and
 // OpenTrajectory both carry.
-type description interface {
-	GetSampleKey() string
-	GetTaskId() string
-	GetGroupId() string
-	GetLabels() map[string]string
-}
-
-func (c *checker) description(d description) {
+func (c *checker) description(d *pb.TrajectoryDescription) {
+	c.name("session_id", d.GetSessionId())
 	c.name("sample_key", d.GetSampleKey())
 	c.name("task_id", d.GetTaskId())
 	c.name("group_id", d.GetGroupId())
+	c.limited("continued_trajectory_ref", d.GetContinuedTrajectoryRef(), maxTextBytes)
+	if d.GetAttempt() < 0 {
+		c.invalidf("attempt must not be negative")
+	}
+	if d.GetGroupIndex() < 0 {
+		c.invalidf("group_index must not be negative")
+	}
 	c.labels(d.GetLabels())
+	c.reserved("extra", d.GetExtra())
+	if d != nil {
+		c.finite("the description", d)
+	}
+	c.detailsSize(proto.Size(&pb.TrajectoryDescription{Agent: d.GetAgent(), Notes: d.GetNotes(), Extra: d.GetExtra()}))
+}
+
+// detailsSize checks the size of details. A request that is over the limit
+// by itself is refused before the trajectory is looked at (TS-5).
+func (c *checker) detailsSize(size int) {
+	if size > maxDetailsBytes {
+		c.exhaustedf("the agent, the notes and the extra data are %d bytes: the limit is %d", size, maxDetailsBytes)
+	}
 }
 
 // statuses checks a status filter (TS-102) and returns it for a backend.
@@ -291,7 +420,7 @@ func toStatus(err error) error {
 	case errors.Is(err, ErrBadCursor):
 		return status.Error(codes.InvalidArgument, "page_token is not a page token of this store")
 	case errors.Is(err, ErrTooLarge):
-		return status.Error(codes.ResourceExhausted, "the trajectories found are larger than a response can be: ask for fewer per call, or without extra data")
+		return status.Error(codes.ResourceExhausted, "the trajectories found are larger than a response can be: ask for fewer per call, or without details")
 	case errors.Is(err, context.Canceled):
 		// The caller gave up. That is not a storage outage, even when the
 		// backend saw it as a failed operation.
@@ -338,9 +467,13 @@ func newRecord(key Key, now time.Time) *Record {
 	return &Record{Key: key, Labels: map[string]string{}, Status: int32(pb.TrajectoryStatus_TRAJECTORY_STATUS_PENDING), CreateTime: now}
 }
 
-// describe applies the descriptive fields of a request (TS-21): a non-empty
-// value replaces the stored one, and each label is set.
-func describe(rec *Record, d description) error {
+// describe applies the description of a request (TS-21): a field that is set
+// replaces the stored one, and each label and each key of the extra data is
+// set.
+func describe(tx Tx, rec *Record, st *state, d *pb.TrajectoryDescription) error {
+	if v := d.GetSessionId(); v != "" {
+		st.SessionID = v
+	}
 	if v := d.GetSampleKey(); v != "" {
 		rec.SampleKey = v
 	}
@@ -350,6 +483,16 @@ func describe(rec *Record, d description) error {
 	if v := d.GetGroupId(); v != "" {
 		rec.GroupID = v
 	}
+	if d != nil && d.GroupIndex != nil {
+		index := d.GetGroupIndex()
+		st.GroupIndex = &index
+	}
+	if v := d.GetAttempt(); v != 0 {
+		st.Attempt = v
+	}
+	if v := d.GetContinuedTrajectoryRef(); v != "" {
+		st.ContinuedRef = v
+	}
 	if rec.Labels == nil {
 		rec.Labels = map[string]string{}
 	}
@@ -358,6 +501,116 @@ func describe(rec *Record, d description) error {
 	}
 	if len(rec.Labels) > maxLabels {
 		return status.Errorf(codes.ResourceExhausted, "the trajectory would carry %d labels: the limit is %d", len(rec.Labels), maxLabels)
+	}
+	return setDetails(tx, d.GetAgent(), d.GetNotes(), d.GetExtra())
+}
+
+// setDetails merges an agent, notes and extra data into the stored details:
+// an agent and notes replace what is stored, and each top-level key of the
+// extra data is set. It reads the stored details only when the request
+// changes them.
+func setDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) error {
+	if agent == nil && notes == "" && len(extra.GetFields()) == 0 {
+		return nil
+	}
+	payload, err := tx.Details()
+	if err != nil {
+		return err
+	}
+	details, err := decodeDetails(payload)
+	if err != nil {
+		return err
+	}
+	if agent != nil {
+		details.Agent = agent
+	}
+	if notes != "" {
+		details.Notes = notes
+	}
+	if len(extra.GetFields()) > 0 {
+		if details.Extra == nil {
+			details.Extra = &structpb.Struct{Fields: map[string]*structpb.Value{}}
+		}
+		if details.Extra.Fields == nil {
+			details.Extra.Fields = map[string]*structpb.Value{}
+		}
+		for k, v := range extra.GetFields() {
+			details.Extra.Fields[k] = v
+		}
+	}
+	if size := proto.Size(details); size > maxDetailsBytes {
+		return status.Errorf(codes.ResourceExhausted, "the agent, the notes and the extra data of the trajectory would be %d bytes: the limit is %d", size, maxDetailsBytes)
+	}
+	if payload, err = proto.Marshal(details); err != nil {
+		return status.Errorf(codes.Internal, "encode details: %v", err)
+	}
+	tx.SetDetails(payload)
+	return nil
+}
+
+// readTurn reads and decodes one stored turn inside an update.
+func readTurn(tx Tx, key Key, index int32) (*pb.Turn, error) {
+	payload, err := tx.Turn(index)
+	if err != nil {
+		return nil, err
+	}
+	turn := &pb.Turn{}
+	if payload == nil || proto.Unmarshal(payload, turn) != nil {
+		return nil, status.Errorf(codes.DataLoss, "stored turn %d of trajectory %q is missing or cannot be decoded", index, key.TrajectoryID)
+	}
+	return turn, nil
+}
+
+// fits checks a turn against what is stored before it (TS-127, TS-128). The
+// state describes the turns before the turn.
+func fits(tx Tx, key Key, st *state, turn *pb.Turn) error {
+	if agent := agentStep(turn); agent != nil && int64(agent.GetPromptPrefixLen()) > st.SeqLen {
+		return status.Errorf(codes.OutOfRange, "prompt_prefix_len is %d and the full sequence of the agent step before it has %d tokens",
+			agent.GetPromptPrefixLen(), st.SeqLen)
+	}
+	if len(turn.GetResults()) == 0 {
+		return nil
+	}
+	if st.AgentTurn == nil {
+		return status.Errorf(codes.OutOfRange, "the turn carries results and trajectory %q has no agent step before it", key.TrajectoryID)
+	}
+	named := false
+	for _, result := range turn.GetResults() {
+		named = named || result.GetSourceCallId() != ""
+	}
+	if !named {
+		return nil
+	}
+	// The tool calls of the last agent step, and those that turns since
+	// then have answered. The turns are read back so that the state stays
+	// small whatever the ids are.
+	agentTurn, err := readTurn(tx, key, *st.AgentTurn)
+	if err != nil {
+		return err
+	}
+	open := map[string]bool{}
+	for _, call := range agentStep(agentTurn).GetToolCalls() {
+		open[call.GetToolCallId()] = true
+	}
+	answered := map[string]bool{}
+	for i := *st.AgentTurn + 1; i < turn.GetIndex(); i++ {
+		later, err := readTurn(tx, key, i)
+		if err != nil {
+			return err
+		}
+		for _, result := range later.GetResults() {
+			answered[result.GetSourceCallId()] = true
+		}
+	}
+	for _, result := range turn.GetResults() {
+		id := result.GetSourceCallId()
+		switch {
+		case id == "":
+		case !open[id]:
+			return status.Errorf(codes.OutOfRange, "a result answers the tool call %q, which the last agent step of trajectory %q did not make", id, key.TrajectoryID)
+		case answered[id]:
+			return status.Errorf(codes.OutOfRange, "a result answers the tool call %q, which an earlier turn of trajectory %q has answered", id, key.TrajectoryID)
+		}
 	}
 	return nil
 }
@@ -391,7 +644,7 @@ func newToken(n int64) string {
 func (c *core) RegisterTrajectory(ctx context.Context, req *pb.RegisterTrajectoryRequest) (*pb.RegisterTrajectoryResponse, error) {
 	var chk checker
 	key := chk.key(req)
-	chk.description(req)
+	chk.description(req.GetDescription())
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
@@ -401,7 +654,7 @@ func (c *core) RegisterTrajectory(ctx context.Context, req *pb.RegisterTrajector
 			rec = newRecord(key, now)
 		}
 		if !finished(rec.Status) {
-			if err := describe(rec, req); err != nil {
+			if err := describe(tx, rec, st, req.GetDescription()); err != nil {
 				return err
 			}
 			if err := save(tx, rec, st, now); err != nil {
@@ -422,7 +675,7 @@ func (c *core) RegisterTrajectory(ctx context.Context, req *pb.RegisterTrajector
 func (c *core) OpenTrajectory(ctx context.Context, req *pb.OpenTrajectoryRequest) (*pb.OpenTrajectoryResponse, error) {
 	var chk checker
 	key := chk.key(req)
-	chk.description(req)
+	chk.description(req.GetDescription())
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
@@ -432,7 +685,7 @@ func (c *core) OpenTrajectory(ctx context.Context, req *pb.OpenTrajectoryRequest
 			rec = newRecord(key, now)
 		}
 		if !finished(rec.Status) {
-			if err := describe(rec, req); err != nil {
+			if err := describe(tx, rec, st, req.GetDescription()); err != nil {
 				return err
 			}
 			// Replacing the token is what stops every earlier one (TS-31).
@@ -477,8 +730,8 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
-	// The stored turn is the caller's turn with the store's time on it. The
-	// copy keeps the request as the caller sent it.
+	// The stored turn is the caller's turn with the store's time and step
+	// ids on it. The copy keeps the request as the caller sent it.
 	turn := proto.Clone(req.GetTurn()).(*pb.Turn)
 	var numTurns int32
 	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
@@ -492,19 +745,25 @@ func (c *core) AppendTurn(ctx context.Context, req *pb.AppendTurnRequest) (*pb.A
 		}
 		switch index := turn.GetIndex(); {
 		case index == st.NumTurns:
-			st.NumTurns++
 		case st.NumTurns > 0 && index == st.NumTurns-1:
 			// The last turn is replaced. A reader that is part way through
 			// must learn of it, and a snapshot taken after this turn no
-			// longer matches the record (TS-45).
+			// longer matches the record (TS-45). The state goes back to the
+			// turns before it.
 			st.Revision++
 			tx.DeleteCheckpointsFrom(st.NumTurns)
+			if err := st.rewind(index, func(i int32) (*pb.Turn, error) { return readTurn(tx, key, i) }); err != nil {
+				return err
+			}
 		default:
 			return status.Errorf(codes.OutOfRange,
 				"turn index %d is neither the next turn nor the last one: trajectory %q has %d turns",
 				index, key.TrajectoryID, st.NumTurns)
 		}
-		st.setTurnVersion(turn.GetIndex(), turn.GetPolicyVersion())
+		if err := fits(tx, key, st, turn); err != nil {
+			return err
+		}
+		st.addTurn(turn)
 		turn.CreateTime = timestamppb.New(now)
 		payload, err := proto.Marshal(turn)
 		if err != nil {
@@ -547,23 +806,9 @@ func (c *core) TruncateTrajectory(ctx context.Context, req *pb.TruncateTrajector
 		// A snapshot taken after more turns than are kept no longer matches
 		// the record.
 		tx.DeleteCheckpointsFrom(keep + 1)
-		// The state knows the version of the new last turn unless the kept
-		// turns hold more than one. Then it is read from that turn.
-		err := st.keepVersions(keep, func() (string, error) {
-			payload, err := tx.Turn(keep - 1)
-			if err != nil {
-				return "", err
-			}
-			last := &pb.Turn{}
-			if payload == nil || proto.Unmarshal(payload, last) != nil {
-				return "", status.Errorf(codes.DataLoss, "stored turn %d of trajectory %q is missing or cannot be decoded", keep-1, key.TrajectoryID)
-			}
-			return last.GetPolicyVersion(), nil
-		})
-		if err != nil {
+		if err := st.rewind(keep, func(i int32) (*pb.Turn, error) { return readTurn(tx, key, i) }); err != nil {
 			return err
 		}
-		st.NumTurns = keep
 		st.Revision++
 		numTurns = keep
 		return save(tx, rec, st, now)
@@ -619,22 +864,14 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 		chk.invalidf("status must be COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED")
 	}
 	chk.limited("outcome", req.GetOutcome(), maxTextBytes)
-	extraBytes := 0
-	for k, v := range req.GetExtra() {
-		extraBytes += len(k) + len(v)
-	}
-	if extraBytes > maxExtraBytes {
-		chk.exhaustedf("the extra data is %d bytes: the limit is %d", extraBytes, maxExtraBytes)
-	}
+	chk.reserved("extra", req.GetExtra())
+	chk.finite("the request", req)
+	chk.detailsSize(proto.Size(req.GetExtra()))
 	if err := chk.err(); err != nil {
 		return nil, err
 	}
-	extra, err := encodeExtra(req.GetExtra())
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "extra: %v", err)
-	}
 	var resp *pb.FinishTrajectoryResponse
-	err = c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
+	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
 		if rec == nil {
 			return notFound(key)
 		}
@@ -652,17 +889,19 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 				return err
 			}
 			rec.Status = int32(req.GetStatus())
-			if req.Score != nil {
-				bits := math.Float64bits(req.GetScore())
-				st.ScoreBits = &bits
+			if req.TotalReward != nil {
+				bits := math.Float64bits(req.GetTotalReward())
+				st.RewardBits = &bits
 			}
 			st.Outcome = req.GetOutcome()
 			st.touch(now)
 			st.FinishTime = st.UpdateTime
+			if err := setDetails(tx, nil, "", req.GetExtra()); err != nil {
+				return err
+			}
 			if err := save(tx, rec, st, now); err != nil {
 				return err
 			}
-			tx.SetExtra(extra)
 		}
 		sum, err := summary(rec, st)
 		if err != nil {
@@ -677,9 +916,62 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 	return resp, nil
 }
 
+// UpdateMetrics implements pb.TrajectoryStoreServer.
+func (c *core) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRequest) (*pb.UpdateMetricsResponse, error) {
+	var chk checker
+	key := chk.key(req)
+	if len(req.GetMetrics().GetFields()) == 0 {
+		chk.invalidf("metrics must hold at least one key")
+	} else {
+		chk.finite("metrics", req.GetMetrics())
+	}
+	if size := proto.Size(req.GetMetrics()); size > maxMetricsBytes {
+		chk.exhaustedf("the metrics are %d bytes: the limit is %d", size, maxMetricsBytes)
+	}
+	if err := chk.err(); err != nil {
+		return nil, err
+	}
+	var sum *pb.TrajectorySummary
+	err := c.update(ctx, key, func(tx Tx, rec *Record, st *state, now time.Time) error {
+		if rec == nil {
+			return notFound(key)
+		}
+		// A finished trajectory takes metrics too, and no token is asked
+		// for: whoever measured the trajectory may say so (TS-141).
+		metrics, err := st.decodeMetrics()
+		if err != nil {
+			return err
+		}
+		if metrics == nil {
+			metrics = &structpb.Struct{}
+		}
+		if metrics.Fields == nil {
+			metrics.Fields = map[string]*structpb.Value{}
+		}
+		for k, v := range req.GetMetrics().GetFields() {
+			metrics.Fields[k] = v
+		}
+		if size := proto.Size(metrics); size > maxMetricsBytes {
+			return status.Errorf(codes.ResourceExhausted, "the metrics of trajectory %q would be %d bytes: the limit is %d", key.TrajectoryID, size, maxMetricsBytes)
+		}
+		if st.Metrics, err = proto.Marshal(metrics); err != nil {
+			return status.Errorf(codes.Internal, "encode metrics: %v", err)
+		}
+		if err := save(tx, rec, st, now); err != nil {
+			return err
+		}
+		sum, err = summary(rec, st)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &pb.UpdateMetricsResponse{Summary: sum}, nil
+}
+
 // get reads one record and builds its summary.
-func (c *core) get(ctx context.Context, key Key, withExtra bool) (*pb.TrajectorySummary, *state, error) {
-	rec, err := c.backend.Get(ctx, key, withExtra)
+func (c *core) get(ctx context.Context, key Key, withDetails bool) (*pb.TrajectorySummary, *state, error) {
+	rec, err := c.backend.Get(ctx, key, withDetails)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil, notFound(key)
 	}
@@ -700,7 +992,7 @@ func (c *core) GetTrajectory(req *pb.GetTrajectoryRequest, stream pb.TrajectoryS
 		return err
 	}
 	ctx := stream.Context()
-	sum, before, err := c.get(ctx, key, req.GetIncludeExtra())
+	sum, before, err := c.get(ctx, key, req.GetIncludeDetails())
 	if err != nil {
 		return err
 	}
@@ -788,7 +1080,7 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 	}
 	defer done()
 	recs, err := c.backend.Find(ctx, req.GetRunId(), Query{IDs: ids, SampleKeys: keys, Statuses: statuses,
-		WithExtra: req.GetIncludeExtra(), MaxBytes: c.maxResponseBytes})
+		WithDetails: req.GetIncludeDetails(), MaxBytes: c.maxResponseBytes})
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -803,7 +1095,7 @@ func (c *core) GetSummaries(ctx context.Context, req *pb.GetSummariesRequest) (*
 	seenKeys := map[string]bool{}
 	for _, sum := range sums {
 		seenIDs[sum.GetTrajectoryId()] = true
-		seenKeys[sum.GetSampleKey()] = true
+		seenKeys[sum.GetDescription().GetSampleKey()] = true
 	}
 	for _, id := range ids {
 		if !seenIDs[id] {
