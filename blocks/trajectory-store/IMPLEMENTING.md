@@ -13,8 +13,10 @@ Choose the whole block when you need another language, or when your storage cann
 ## Level 1: the whole block
 
 1. Generate server code for your language from [`trajectory_store.proto`](../../proto/rl_blocks/trajectory_store/v1alpha1/trajectory_store.proto). Do not edit the proto file.
-2. Implement the nine calls so that every requirement in the spec holds.
+2. Implement the eleven calls so that every requirement in the spec holds.
 3. Run the conformance suite against your server until it passes. See below.
+
+The record is in ATIF, the trajectory format of the Harbor project. The messages of the proto file are the objects of ATIF v1.8, and the spec's section on `ExportTrajectory` says how a stored trajectory becomes an ATIF document. Harbor's trajectory validator checks such a document, which is a second proof beside the suite.
 
 The code here is a worked example: [`server/`](server) holds the rules, and [`backends/memory/`](backends/memory) is the shortest complete backend to read.
 

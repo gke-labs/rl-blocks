@@ -2,6 +2,8 @@
 
 The Trajectory Store is a durable record of agent episodes, saved one model call at a time. An RL framework writes each model call of an episode to it as the call completes. When a component fails, the episode's history is still there: a restarted process reads it back and continues, and a restarted training job finds the episodes that already finished.
 
+The record is in the Agent Trajectory Interchange Format (ATIF) of the Harbor project. `ExportTrajectory` returns any trajectory as an ATIF document, so tools that read ATIF read what the store holds.
+
 This page is the user guide for the implementation in this repository. The rules of the interface are in other documents:
 
 | Document | What it holds |
@@ -29,8 +31,9 @@ Training step 7 samples 8 episodes for each of 4 prompts: 32 episodes in 4 group
 1. **Check.** The rollout manager computes its 32 sample keys, `r7_g12_s0` through `r7_g15_s7`, and calls `GetSummaries` for finished trajectories. On a first attempt all 32 come back missing.
 2. **Register.** As it starts each episode, the rollout manager calls `RegisterTrajectory` with the trajectory id, sample key, task and group.
 3. **Open.** The session server calls `OpenTrajectory` for the episode and receives a write token.
-4. **Turns.** After each model call the session server calls `AppendTurn`.
-5. **Finish.** When the episode is scored, the rollout manager calls `FinishTrajectory` with the status, the score and, if it wants, the finished training sample as extra data.
+4. **Turns.** After each model call the session server calls `AppendTurn` with one turn. The next section shows what a turn holds.
+5. **Finish.** When the episode is scored, the rollout manager calls `FinishTrajectory` with the status, the total reward and, if it wants, extra data.
+6. **Metrics.** After the trainer has used the episode, it calls `UpdateMetrics` with values it computed, such as the advantage. This also works on a finished trajectory.
 
 When something fails:
 
@@ -40,6 +43,30 @@ When something fails:
 | An agent restored from a sandbox snapshot repeats or changes its recent turns | The session server answers repeated turns from `GetTrajectory`, and calls `TruncateTrajectory` at the first turn that differs |
 | The training job restarts | The rollout manager computes the same sample keys and calls `GetSummaries` with a status filter. It reuses the episodes that finished entirely under the current policy version, which the policy version fields of each summary show |
 | An episode cannot be recovered | The rollout manager calls `FinishTrajectory` with `INFRA_FAILED`, and keeps it out of training |
+
+## What a turn holds
+
+A turn is what one `AppendTurn` call stores. Its content is ATIF steps. The session server sees model calls, not the agent's own steps, so it builds each turn from what one model call added to the conversation.
+
+Take an agent that is asked to fix a test, calls a tool, and then answers:
+
+| Model call | Input the call added | Reply | The turn |
+|---|---|---|---|
+| 1 | The system prompt and the task | A tool call `run_tests`, id `c1` | A `SYSTEM` step, a `USER` step, and an `AGENT` step with the tool call |
+| 2 | The output of `c1` | The final answer | A prior observation with one result for `c1`, and an `AGENT` step with the answer |
+
+Each `AGENT` step carries the reply, its `metrics` (token counts, generated token ids, log-probabilities) and its `policy_version`. `prompt_suffix_token_ids` holds the input tokens that the call added after the prefix it shares with the call before.
+
+The output of a tool arrives one model call after the reply that asked for it. ATIF keeps it with that reply, in the step's `observation`. The turn of call 2 therefore carries it as a prior observation, and `ExportTrajectory` writes it into the step of call 1:
+
+| Step of the ATIF document | Source | Holds |
+|---|---|---|
+| 1 | `system` | The system prompt |
+| 2 | `user` | The task |
+| 3 | `agent` | The tool call `c1`, and the observation with the output of `c1` |
+| 4 | `agent` | The final answer |
+
+Fields that ATIF does not have, such as `policy_version`, the reward of a step and the trajectory's status, are in the `rl_blocks` object of the `extra` object beside them. The [specification](../blocks/trajectory-store/SPEC.md#exporttrajectory) lists every field.
 
 ## Install on Kubernetes
 
@@ -116,7 +143,7 @@ The store serves the standard gRPC health service. The default service reports w
 - **Go:** import `github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1`.
 - **Python:** install the package in [`python/`](../python) and import `rl_blocks.trajectory_store`. Its README has an example.
 
-Turns and extra data can be large, and gRPC clients receive at most 4 MiB by default. The Python client raises that limit. A Go caller sets `grpc.MaxCallRecvMsgSize` and `grpc.MaxCallSendMsgSize`.
+Turns and details can be large, and gRPC clients receive at most 4 MiB by default. The Python client raises that limit. A Go caller sets `grpc.MaxCallRecvMsgSize` and `grpc.MaxCallSendMsgSize`.
 
 ## Development
 
