@@ -43,8 +43,8 @@ type Backend struct {
 
 // trajectory is everything stored under one key.
 type trajectory struct {
-	record      server.Record // without Extra and Checkpoints
-	extra       []byte
+	record      server.Record // without Details and Checkpoints
+	details     []byte
 	turns       [][]byte
 	checkpoints []server.Checkpoint // in order of NumTurns
 }
@@ -62,13 +62,13 @@ func (b *Backend) Close() {}
 
 // read returns a copy of what is stored, so that neither side can change the
 // other's data afterwards.
-func (t *trajectory) read(withExtra bool) *server.Record {
+func (t *trajectory) read(withDetails bool) *server.Record {
 	rec := t.record
 	rec.Labels = maps.Clone(t.record.Labels)
 	rec.Blob = bytes.Clone(t.record.Blob)
 	rec.Checkpoints = slices.Clone(t.checkpoints)
-	if withExtra {
-		rec.Extra = bytes.Clone(t.extra)
+	if withDetails {
+		rec.Details = bytes.Clone(t.details)
 	}
 	return &rec
 }
@@ -77,11 +77,14 @@ func (t *trajectory) read(withExtra bool) *server.Record {
 // only when the callback succeeds.
 type tx struct {
 	record  *server.Record
+	details []byte   // as stored before the update
 	turns   [][]byte // as stored before the update
 	changes []func(t *trajectory)
 }
 
 func (x *tx) Record() *server.Record { return x.record }
+
+func (x *tx) Details() ([]byte, error) { return bytes.Clone(x.details), nil }
 
 func (x *tx) Turn(index int32) ([]byte, error) {
 	if index < 0 || int(index) >= len(x.turns) {
@@ -94,13 +97,13 @@ func (x *tx) Put(rec *server.Record) {
 	stored := *rec
 	stored.Labels = maps.Clone(rec.Labels)
 	stored.Blob = bytes.Clone(rec.Blob)
-	stored.Extra, stored.Checkpoints = nil, nil
+	stored.Details, stored.Checkpoints = nil, nil
 	x.changes = append(x.changes, func(t *trajectory) { t.record = stored })
 }
 
-func (x *tx) SetExtra(extra []byte) {
-	extra = bytes.Clone(extra)
-	x.changes = append(x.changes, func(t *trajectory) { t.extra = extra })
+func (x *tx) SetDetails(details []byte) {
+	details = bytes.Clone(details)
+	x.changes = append(x.changes, func(t *trajectory) { t.details = details })
 }
 
 func (x *tx) PutTurn(index int32, payload []byte) {
@@ -147,7 +150,7 @@ func (b *Backend) Update(_ context.Context, key server.Key, fn func(server.Tx) e
 	t := b.trajectories[key]
 	x := &tx{}
 	if t != nil {
-		x.record, x.turns = t.read(false), t.turns
+		x.record, x.details, x.turns = t.read(false), t.details, t.turns
 	}
 	if err := fn(x); err != nil {
 		return err
@@ -166,14 +169,14 @@ func (b *Backend) Update(_ context.Context, key server.Key, fn func(server.Tx) e
 }
 
 // Get implements server.Backend.
-func (b *Backend) Get(_ context.Context, key server.Key, withExtra bool) (*server.Record, error) {
+func (b *Backend) Get(_ context.Context, key server.Key, withDetails bool) (*server.Record, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	t := b.trajectories[key]
 	if t == nil {
 		return nil, server.ErrNotFound
 	}
-	return t.read(withExtra), nil
+	return t.read(withDetails), nil
 }
 
 func hasStatus(statuses []int32, st int32) bool {
@@ -182,7 +185,7 @@ func hasStatus(statuses []int32, st int32) bool {
 
 // size is the bytes that a record of this trajectory carries, as the budgets
 // of Find and List count them.
-func (t *trajectory) size(withExtra bool) int64 {
+func (t *trajectory) size(withDetails bool) int64 {
 	rec := &t.record
 	n := len(rec.RunID) + len(rec.TrajectoryID) + len(rec.SampleKey) + len(rec.TaskID) + len(rec.GroupID) + len(rec.Blob)
 	for k, v := range rec.Labels {
@@ -191,8 +194,8 @@ func (t *trajectory) size(withExtra bool) int64 {
 	for _, cp := range t.checkpoints {
 		n += len(cp.Reference) + 16
 	}
-	if withExtra {
-		n += len(t.extra)
+	if withDetails {
+		n += len(t.details)
 	}
 	return int64(n)
 }
@@ -220,7 +223,7 @@ func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*serv
 		byKey := t.record.SampleKey != "" && keys[t.record.SampleKey]
 		if key.RunID == runID && (byID || byKey) && hasStatus(q.Statuses, t.record.Status) {
 			found = append(found, t)
-			total += t.size(q.WithExtra)
+			total += t.size(q.WithDetails)
 		}
 	}
 	// Refused before anything is copied.
@@ -229,7 +232,7 @@ func (b *Backend) Find(_ context.Context, runID string, q server.Query) ([]*serv
 	}
 	recs := make([]*server.Record, 0, len(found))
 	for _, t := range found {
-		recs = append(recs, t.read(q.WithExtra))
+		recs = append(recs, t.read(q.WithDetails))
 	}
 	sort.Slice(recs, func(i, j int) bool {
 		if !recs[i].CreateTime.Equal(recs[j].CreateTime) {

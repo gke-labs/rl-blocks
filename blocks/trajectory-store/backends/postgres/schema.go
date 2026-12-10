@@ -30,7 +30,7 @@ const schemaLockKey int64 = 0x726c626c6f636b73 // "rlblocks"
 // schemaVersion names the layout of the tables below. It changes whenever
 // the tables or the meaning of what they hold change. There are no
 // migrations: a backend that finds another version refuses to start.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // ErrSchemaMismatch means the PostgreSQL schema holds tables from another
 // version of the store. Trying again cannot help. The schema must be
@@ -54,7 +54,7 @@ var schemaStatements = []string{
 		status        smallint NOT NULL,
 		create_time   timestamptz NOT NULL,
 		blob          bytea NOT NULL,
-		extra         bytea,
+		details       bytea,
 		PRIMARY KEY (run_id, trajectory_id)
 	)`,
 	`CREATE INDEX trajectories_sample_key ON trajectories (run_id, sample_key) WHERE sample_key <> ''`,
