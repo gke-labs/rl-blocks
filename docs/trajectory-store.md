@@ -2,7 +2,7 @@
 
 The Trajectory Store is a durable record of agent episodes, saved one model call at a time. An RL framework writes each model call of an episode to it as the call completes. When a component fails, the episode's history is still there: a restarted process reads it back and continues, and a restarted training job finds the episodes that already finished.
 
-The record is in the Agent Trajectory Interchange Format (ATIF) of the Harbor project. `ExportTrajectory` returns any trajectory as an ATIF document, so tools that read ATIF read what the store holds.
+The record follows the Agent Trajectory Interchange Format (ATIF) of the Harbor project. The Go and Python clients map any stored trajectory to an ATIF document, so tools that read ATIF read what the store holds.
 
 This page is the user guide for the implementation in this repository. The rules of the interface are in other documents:
 
@@ -53,11 +53,11 @@ Take an agent that is asked to fix a test, calls a tool, and then answers:
 | Model call | Input the call added | Reply | The turn |
 |---|---|---|---|
 | 1 | The system prompt and the task | A tool call `run_tests`, id `c1` | A `SYSTEM` step, a `USER` step, and an `AGENT` step with the tool call |
-| 2 | The output of `c1` | The final answer | A prior observation with one result for `c1`, and an `AGENT` step with the answer |
+| 2 | The output of `c1` | The final answer | One result for `c1`, and an `AGENT` step with the answer |
 
-Each `AGENT` step carries the reply, its `metrics` (token counts, generated token ids, log-probabilities) and its `policy_version`. `prompt_suffix_token_ids` holds the input tokens that the call added after the prefix it shares with the call before.
+Each `AGENT` step carries the reply, its `metrics` (token counts, generated token ids, log-probabilities) and its `policy_version`. `prompt_prefix_len` and `prompt_suffix_token_ids` hold the input of the call without repeating the history: how many tokens it shares with the call before, and the tokens after them.
 
-The output of a tool arrives one model call after the reply that asked for it. ATIF keeps it with that reply, in the step's `observation`. The turn of call 2 therefore carries it as a prior observation, and `ExportTrajectory` writes it into the step of call 1:
+The output of a tool arrives one model call after the reply that asked for it. ATIF keeps it with that reply, in the step's `observation`. The turn of call 2 therefore carries it as a result, and the ATIF mapping writes it into the step of call 1:
 
 | Step of the ATIF document | Source | Holds |
 |---|---|---|
@@ -66,7 +66,14 @@ The output of a tool arrives one model call after the reply that asked for it. A
 | 3 | `agent` | The tool call `c1`, and the observation with the output of `c1` |
 | 4 | `agent` | The final answer |
 
-Fields that ATIF does not have, such as `policy_version`, the reward of a step and the trajectory's status, are in the `rl_blocks` object of the `extra` object beside them. The [specification](../blocks/trajectory-store/SPEC.md#exporttrajectory) lists every field.
+Fields that ATIF does not have, such as `policy_version`, the reward of a step and the trajectory's status, are in the `rl_blocks` object of the `extra` object beside them. The mapping also rebuilds the full `prompt_token_ids` of every agent step, so a tool that trains from ATIF token ids needs nothing else. The [specification](../blocks/trajectory-store/SPEC.md#atif-mapping) lists every field.
+
+The mapping runs in the client, on what `GetTrajectory` returns:
+
+| Client | Call |
+|---|---|
+| Go | `atif.Marshal(summary, turns)` in `github.com/gke-labs/rl-blocks/api/trajectorystore/atif`. `atif.Validate` checks that a document is valid ATIF v1.8 |
+| Python | `atif.to_atif(summary, turns)` in `rl_blocks.trajectory_store` |
 
 ## Install on Kubernetes
 
@@ -101,7 +108,12 @@ To use a PostgreSQL you already run, skip `postgres.yaml` and put its connection
 
 There are no migrations yet. The store records the version of its tables in the schema. A store that finds tables of another version, tables without a version, or a version without all of its tables does not start: it exits with an error that says the tables are from another version of the store.
 
-**Upgrading from an earlier build.** A build whose tables differ does not read the old ones. It refuses to start with that error, and the tables must be reset: drop the schema, which deletes its trajectories, or set `--postgres-schema` to a new one. Builds from before the store recorded a version left tables without one, so the first upgrade from such a build always needs the reset.
+**Upgrading from an earlier build.** A build whose tables or stored record differ does not read the old data. It refuses to start with that error, and nothing is migrated. The data must be reset in one of two ways:
+
+- Drop the schema, which deletes its trajectories: `DROP SCHEMA rl_blocks CASCADE`, with the name that `--postgres-schema` gives. The store creates the tables again when it starts.
+- Set `--postgres-schema` to a new name, which leaves the old data where it is.
+
+The table version is 2. Version 1 held the record from before turns were ATIF steps. Builds from before the store recorded a version left tables without one, so an upgrade from such a build needs the reset too.
 
 ## Check an install
 
@@ -157,3 +169,6 @@ Code generation, build and tests run in containers and need only `make`, `bash` 
 | `blocks/trajectory-store/conformance/` | The conformance suite |
 | `cmd/trajectory-store/` | The server command |
 | `cmd/trajectory-store-conformance/` | The conformance command |
+| `api/trajectorystore/atif/` | The ATIF mapping and validator for Go |
+| `python/rl_blocks/trajectory_store/atif.py` | The ATIF mapping for Python |
+| `blocks/trajectory-store/testdata/atif/` | One trajectory and its ATIF document, which both mappings are tested against |

@@ -16,7 +16,7 @@ Each block is one small interface with a specification, a conformance suite and 
 |---|---|
 | `proto/` | Interface definitions. The source of truth for every interface |
 | `blocks/<block>/` | The block's specification, implementing guide, conformance suite, server core and backends |
-| `api/` | Go code generated from `proto/` |
+| `api/` | Go code generated from `proto/`, and Go client code such as the ATIF mapping |
 | `cmd/` | Go commands: the servers and the conformance commands |
 | `python/` | Python clients |
 | `deploy/` | Kubernetes manifests |
