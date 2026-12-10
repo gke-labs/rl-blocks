@@ -14,16 +14,32 @@
 
 """Python client for the rl-blocks Trajectory Store."""
 
-from rl_blocks.trajectory_store.client import FinishedError, StaleWriterError, TrajectoryStoreClient, TrajectoryWriter
+from rl_blocks.trajectory_store import atif
+from rl_blocks.trajectory_store.client import (
+    FinishedError,
+    StaleWriterError,
+    TrajectoryStoreClient,
+    TrajectoryWriter,
+    describe,
+    to_struct,
+)
 from rl_blocks.trajectory_store.v1alpha1.trajectory_store_pb2 import (
+    Agent,
+    AudioSource,
     Checkpoint,
-    Message,
-    TokenRecord,
+    Content,
+    ContentPart,
+    ImageSource,
+    Metrics,
+    ObservationResult,
+    Step,
+    StepSource,
+    SubagentTrajectoryRef,
     ToolCall,
+    TrajectoryDescription,
     TrajectoryStatus,
     TrajectorySummary,
     Turn,
-    Usage,
 )
 
 COMPLETED = TrajectoryStatus.TRAJECTORY_STATUS_COMPLETED
@@ -33,23 +49,41 @@ CANCELLED = TrajectoryStatus.TRAJECTORY_STATUS_CANCELLED
 PENDING = TrajectoryStatus.TRAJECTORY_STATUS_PENDING
 RUNNING = TrajectoryStatus.TRAJECTORY_STATUS_RUNNING
 
+SYSTEM = StepSource.STEP_SOURCE_SYSTEM
+USER = StepSource.STEP_SOURCE_USER
+AGENT = StepSource.STEP_SOURCE_AGENT
+
 __all__ = [
+    "AGENT",
+    "Agent",
+    "AudioSource",
     "CANCELLED",
     "COMPLETED",
     "Checkpoint",
+    "Content",
+    "ContentPart",
     "FinishedError",
     "INFRA_FAILED",
-    "Message",
+    "ImageSource",
+    "Metrics",
+    "ObservationResult",
     "PENDING",
     "RUNNING",
+    "SYSTEM",
     "StaleWriterError",
+    "Step",
+    "StepSource",
+    "SubagentTrajectoryRef",
     "TRUNCATED",
-    "TokenRecord",
     "ToolCall",
+    "TrajectoryDescription",
     "TrajectoryStatus",
     "TrajectoryStoreClient",
     "TrajectorySummary",
     "TrajectoryWriter",
     "Turn",
-    "Usage",
+    "USER",
+    "atif",
+    "describe",
+    "to_struct",
 ]

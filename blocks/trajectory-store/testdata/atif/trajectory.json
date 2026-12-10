@@ -1,0 +1,107 @@
+{
+  "summary": {
+    "runId": "run-1",
+    "trajectoryId": "episode-1",
+    "description": {
+      "sessionId": "session-1",
+      "sampleKey": "r7_g12_s0",
+      "taskId": "fix-test",
+      "groupId": "g12",
+      "groupIndex": 0,
+      "attempt": 2,
+      "labels": {"split": "train"},
+      "continuedTrajectoryRef": "episode-1b",
+      "agent": {
+        "name": "example-agent",
+        "version": "1.2.0",
+        "modelName": "model-a",
+        "toolDefinitions": [{"type": "function", "function": {"name": "run_tests"}}],
+        "extra": {"prompting": "plain"}
+      },
+      "notes": "A note.",
+      "extra": {"seed": 7}
+    },
+    "status": "TRAJECTORY_STATUS_COMPLETED",
+    "totalReward": 1,
+    "outcome": "tests passed",
+    "numTurns": 3,
+    "numSteps": 5,
+    "firstPolicyVersion": "7",
+    "lastPolicyVersion": "8",
+    "mixedPolicyVersions": true,
+    "takeovers": 1,
+    "checkpoints": [{"numTurns": 1, "reference": "snapshot://1", "createTime": "2026-01-02T03:04:06Z"}],
+    "metrics": {"advantage": 0.5},
+    "createTime": "2026-01-02T03:04:05Z",
+    "updateTime": "2026-01-02T03:04:09.500Z",
+    "finishTime": "2026-01-02T03:04:09.500Z"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "createTime": "2026-01-02T03:04:06Z",
+      "steps": [
+        {"stepId": 1, "source": "STEP_SOURCE_SYSTEM", "message": {"text": "You fix tests."}},
+        {
+          "stepId": 2,
+          "timestamp": "2026-01-02T03:04:05.250Z",
+          "source": "STEP_SOURCE_USER",
+          "message": {"parts": [{"text": "Fix the failing test."}, {"image": {"mediaType": "image/png", "path": "images/screen.png"}}]}
+        },
+        {
+          "stepId": 3,
+          "source": "STEP_SOURCE_AGENT",
+          "message": {"text": "Running the tests."},
+          "modelName": "model-a",
+          "reasoningEffortLabel": "low",
+          "reasoningContent": "Look first.",
+          "toolCalls": [
+            {"toolCallId": "c1", "functionName": "run_tests", "arguments": {"path": "tests/"}},
+            {"toolCallId": "c2", "functionName": "noop"}
+          ],
+          "metrics": {
+            "promptTokens": 4,
+            "completionTokens": 2,
+            "cachedTokens": 0,
+            "costUsd": 0.25,
+            "completionTokenIds": [21, 22],
+            "logprobs": [-0.5, -0.25],
+            "extra": {"latency_ms": 12}
+          },
+          "llmCallCount": 1,
+          "extra": {"note": "x"},
+          "policyVersion": "7",
+          "promptSuffixTokenIds": [11, 12, 13, 14]
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "createTime": "2026-01-02T03:04:07Z",
+      "results": [
+        {"sourceCallId": "c1", "content": {"text": "1 failed"}, "extra": {"exit_code": 1}},
+        {"sourceCallId": "c2", "subagentTrajectoryRef": [{"trajectoryId": "episode-1-sub"}]}
+      ],
+      "steps": [
+        {
+          "stepId": 4,
+          "source": "STEP_SOURCE_AGENT",
+          "message": {"text": "Fixed."},
+          "metrics": {"promptTokens": 9, "completionTokens": 1, "completionTokenIds": [31], "logprobs": [-0.125]},
+          "llmCallCount": 1,
+          "policyVersion": "8",
+          "reward": 1,
+          "done": true,
+          "promptPrefixLen": 6,
+          "promptSuffixTokenIds": [15, 16, 17]
+        }
+      ]
+    },
+    {
+      "index": 2,
+      "createTime": "2026-01-02T03:04:08Z",
+      "results": [{"content": {"text": "environment closed"}}],
+      "steps": [{"stepId": 5, "source": "STEP_SOURCE_USER", "message": {"text": "Thanks."}, "reward": 0}]
+    }
+  ]
+}
