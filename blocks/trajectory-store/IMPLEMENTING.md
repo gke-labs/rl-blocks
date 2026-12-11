@@ -46,7 +46,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | `Update(key, fn)` | Runs `fn` on one trajectory and applies what it changed, all together. May run `fn` more than once |
 | `Tx.Record` | The stored record with its checkpoints, as it was before the update, or nil |
 | `Tx.Details` | The stored details, as they were before the update. The core reads them only in a call that changes them |
-| `Tx.Turn` | The stored payload of one turn, as it was before the update. The core reads turns this way when a turn carries results, and when turns are replaced or dropped |
+| `Tx.Turns` | The stored payloads of a range of turns, as they were before the update. The core reads turns this way when a turn carries results, and when turns are replaced or dropped |
 | `Tx.Put` | Creates the record or replaces its indexed fields and blob |
 | `Tx.SetDetails` | Replaces the details, or clears them |
 | `Tx.PutTurn`, `Tx.DeleteTurnsFrom` | Stores one turn. Drops the turns from an index on |
@@ -75,18 +75,19 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 
 ### How the core uses it
 
+- **A call that creates a trajectory calls `Tx.Put` before any other change,** so a backend that applies changes in the order of the calls always has the record first.
 - **Every write call is one `Update`.** The core reads the record, applies the spec's checks, and writes the record back with the turn, checkpoint or details that the call changes. Two calls that merge keys into one trajectory at the same time both take effect because updates of one trajectory are serializable (TS-151).
 - **An `Update` whose outcome is unknown is safe to repeat.** The caller retries when the core reports `UNAVAILABLE`. The spec's section on retrying says what a repeat of each call does.
 - **Reading a trajectory** is one `Get`, then `Turns` in batches, then one more `Get`. If the revision number in the blob changed in between, turns were replaced or dropped and the core ends the stream with `ABORTED`, which is how it meets TS-92.
 - **Policy versions** are kept in the blob as three values: the first version, the last version, and the index of the turn of the first agent step whose version differs from the first. The blob therefore stays the same size however long the trajectory is.
-- **The last agent step** is kept in the blob as the index of its turn and the length of its token sequence. A turn with results is checked against the tool calls of that step (TS-127): the core reads that turn back through `Tx.Turn`, and the turns after it for the calls that are answered already. In a trajectory written one turn per model call that is one read. The tool call ids are not kept in the blob, so that it stays small whatever they are.
+- **The last agent step** is kept in the blob as the index of its turn and the length of its token sequence. A turn with results is checked against the tool calls of that step (TS-127): the core reads that turn and the turns after it back in one `Tx.Turns` call, the first for the tool calls and the rest for the calls that are answered already. In a trajectory written one turn per model call that is one turn. A writer that stores many turns after one agent step makes each such write read all of them, inside the update. The tool call ids are not kept in the blob, so that it stays small whatever they are.
 - **Replacing and dropping turns** takes the blob back to the turns that are kept. The core reads turns back from the end until it has found the last step and the last agent step that are kept, which is most often one read.
 - **Stored turns** are the `Turn` message of the interface, with the step ids and the time that the core set.
-- **The limits on a request** are checked by the core before it calls the backend, so a backend sees only names and references within them. Three limits depend on what is stored: the labels a trajectory has after a merge, its checkpoints and its turns. The core checks those inside `Update`, before it writes anything.
+- **The limits on a request** are checked by the core before it calls the backend, so a backend sees only names and references within them. Five limits depend on what is stored: the labels a trajectory has after a merge, the size of its details and of its metrics after a merge, its checkpoints and its turns. The core checks those inside `Update`, before it writes anything.
 
 ### Stored data from another version
 
-The stored record is tied to the version of the interface. This repository does not migrate it. The PostgreSQL backend records a version of its tables and of what they hold, and a store that finds another version refuses to start. The version is 2 since turns hold ATIF steps. [The user guide](../../docs/trajectory-store.md#install-on-kubernetes) has the procedure for an operator: drop the schema or use a new one.
+The stored record is tied to the version of the interface. This repository does not migrate it. The PostgreSQL backend records a version of its tables and of what they hold, and a store that finds another version refuses to start. The version is 2. [The user guide](../../docs/trajectory-store.md#install-on-kubernetes) has the procedure for an operator: drop the schema or use a new one.
 
 A backend of your own that keeps data across versions of the server core needs the same guard, since the core does not read blobs that an earlier core wrote.
 

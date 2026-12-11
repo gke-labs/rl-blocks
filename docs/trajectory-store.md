@@ -108,12 +108,16 @@ To use a PostgreSQL you already run, skip `postgres.yaml` and put its connection
 
 There are no migrations yet. The store records the version of its tables in the schema. A store that finds tables of another version, tables without a version, or a version without all of its tables does not start: it exits with an error that says the tables are from another version of the store.
 
-**Upgrading from an earlier build.** A build whose tables or stored record differ does not read the old data. It refuses to start with that error, and nothing is migrated. The data must be reset in one of two ways:
+**Upgrading to a build with another interface or other tables.** The interface is an alpha version and changes in place, and a build does not read data that a build with other tables stored. It refuses to start with that error, and nothing is migrated. An upgrade takes these steps, in this order:
 
-- Drop the schema, which deletes its trajectories: `DROP SCHEMA rl_blocks CASCADE`, with the name that `--postgres-schema` gives. The store creates the tables again when it starts.
-- Set `--postgres-schema` to a new name, which leaves the old data where it is.
+1. Stop every replica of the old build. The table version is checked only when a store starts, so an old replica that is still running would write old data into new tables.
+2. Reset the data, in one of two ways:
+   - Drop the schema, which deletes its trajectories: `DROP SCHEMA rl_blocks CASCADE`, with the name that `--postgres-schema` gives. The store creates the tables again when it starts.
+   - Set `--postgres-schema` to a new name, which leaves the old data where it is.
+3. Start the new build.
+4. Deploy callers that are built against the new interface, together with the store. A caller built against another version of an alpha interface is not refused: its messages are read as the wrong fields. Regenerate clients from the proto file of the build you run.
 
-The table version is 2. Version 1 held the record from before turns were ATIF steps. Builds from before the store recorded a version left tables without one, so an upgrade from such a build needs the reset too.
+The table version is 2. Tables of any other version, and tables without a version, need the reset.
 
 ## Check an install
 
