@@ -19,7 +19,9 @@
 // It reads every table whose first column is headed "#". Such a table has a
 // column headed "Checked". The first word of that cell is yes, stress,
 // restart or no, and a comma may follow it with a note. A retired
-// requirement has a text that starts with "Retired" and an empty cell.
+// requirement has a text that starts with "Retired" and an empty cell. All
+// numbers of one spec share a prefix. A line that starts with "|" is a row of
+// a table, and lines inside a fenced code block are not read.
 package speccheck
 
 import (
@@ -59,11 +61,15 @@ func compare(spec string, suite []Check) (problems []string) {
 	checked, retired := map[string]bool{}, map[string]bool{}
 	var header []string
 	checkedCol := -1
+	prefix, fenced := "", false
 	for n, line := range strings.Split(spec, "\n") {
+		if text := strings.TrimSpace(line); strings.HasPrefix(text, "```") || strings.HasPrefix(text, "~~~") {
+			fenced = !fenced
+		}
 		cells := row(line)
 		at := fmt.Sprintf("spec line %d", n+1)
 		switch {
-		case cells == nil:
+		case cells == nil || fenced:
 			header = nil
 			continue
 		case header == nil:
@@ -96,6 +102,11 @@ func compare(spec string, suite []Check) (problems []string) {
 		case has(checked, id) || retired[id]:
 			report("%s: %s appears twice in the spec", at, id)
 			continue
+		}
+		if own, _, _ := strings.Cut(id, "-"); prefix == "" {
+			prefix = own
+		} else if own != prefix {
+			report("%s: %s does not have the prefix %s of the requirements before it", at, id, prefix)
 		}
 		how, _, _ := strings.Cut(cells[checkedCol], ",")
 		how = strings.TrimSpace(how)
@@ -152,13 +163,16 @@ func has(m map[string]bool, key string) bool {
 }
 
 // row returns the cells of a line of a Markdown table, and nil for any
-// other line. A "\|" in a cell is not a column border.
+// other line. Every line that starts with "|" is a row, with or without a
+// closing "|", so that a row with a mistake in it is compared with its
+// header and not skipped. A "\|" in a cell is not a column border.
 func row(line string) []string {
 	line = strings.TrimSpace(line)
-	if len(line) < 2 || !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+	if !strings.HasPrefix(line, "|") {
 		return nil
 	}
-	cells := strings.Split(strings.ReplaceAll(line[1:len(line)-1], `\|`, "\x00"), "|")
+	line = strings.TrimSuffix(strings.ReplaceAll(line[1:], `\|`, "\x00"), "|")
+	cells := strings.Split(line, "|")
 	for i, cell := range cells {
 		cells[i] = strings.TrimSpace(strings.ReplaceAll(cell, "\x00", `\|`))
 	}

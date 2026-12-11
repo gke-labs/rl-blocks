@@ -111,7 +111,8 @@ type requirement struct {
 	check func(e *env)
 }
 
-// requirements lists every requirement of the specification, in its order.
+// requirements lists every requirement of the specification that is not
+// retired. A test compares it with the tables of the specification.
 var requirements = []requirement{
 	{"TS-1", "Empty ids, empty label keys and NUL characters in names give INVALID_ARGUMENT", checkIDs},
 	{"TS-2", "A write survives a restart", nil}, // Run handles it by phase.
