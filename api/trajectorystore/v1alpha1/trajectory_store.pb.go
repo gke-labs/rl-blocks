@@ -23,6 +23,7 @@ package trajectorystorev1alpha1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	structpb "google.golang.org/protobuf/types/known/structpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
@@ -106,22 +107,362 @@ func (TrajectoryStatus) EnumDescriptor() ([]byte, []int) {
 	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{0}
 }
 
-// ToolCall is one tool call in a model reply.
+// StepSource is ATIF's source of a step.
+type StepSource int32
+
+const (
+	// Not a source. Rejected in a step.
+	StepSource_STEP_SOURCE_UNSPECIFIED StepSource = 0
+	// A system prompt, or an event of the system around the agent.
+	StepSource_STEP_SOURCE_SYSTEM StepSource = 1
+	// A message of the user or of the environment.
+	StepSource_STEP_SOURCE_USER StepSource = 2
+	// A reply of the agent.
+	StepSource_STEP_SOURCE_AGENT StepSource = 3
+)
+
+// Enum value maps for StepSource.
+var (
+	StepSource_name = map[int32]string{
+		0: "STEP_SOURCE_UNSPECIFIED",
+		1: "STEP_SOURCE_SYSTEM",
+		2: "STEP_SOURCE_USER",
+		3: "STEP_SOURCE_AGENT",
+	}
+	StepSource_value = map[string]int32{
+		"STEP_SOURCE_UNSPECIFIED": 0,
+		"STEP_SOURCE_SYSTEM":      1,
+		"STEP_SOURCE_USER":        2,
+		"STEP_SOURCE_AGENT":       3,
+	}
+)
+
+func (x StepSource) Enum() *StepSource {
+	p := new(StepSource)
+	*p = x
+	return p
+}
+
+func (x StepSource) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (StepSource) Descriptor() protoreflect.EnumDescriptor {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_enumTypes[1].Descriptor()
+}
+
+func (StepSource) Type() protoreflect.EnumType {
+	return &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_enumTypes[1]
+}
+
+func (x StepSource) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use StepSource.Descriptor instead.
+func (StepSource) EnumDescriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{1}
+}
+
+// ImageSource is ATIF's reference to an image kept outside the trajectory.
+type ImageSource struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The MIME type of the image. ATIF lists the types it allows. The store
+	// does not check it.
+	MediaType string `protobuf:"bytes,1,opt,name=media_type,json=mediaType,proto3" json:"media_type,omitempty"`
+	// A file path or a URL.
+	Path          string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImageSource) Reset() {
+	*x = ImageSource{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImageSource) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImageSource) ProtoMessage() {}
+
+func (x *ImageSource) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImageSource.ProtoReflect.Descriptor instead.
+func (*ImageSource) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *ImageSource) GetMediaType() string {
+	if x != nil {
+		return x.MediaType
+	}
+	return ""
+}
+
+func (x *ImageSource) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+// AudioSource is ATIF's reference to an audio file kept outside the
+// trajectory.
+type AudioSource struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The MIME type of the audio. ATIF lists the types it allows. The store
+	// does not check it.
+	MediaType string `protobuf:"bytes,1,opt,name=media_type,json=mediaType,proto3" json:"media_type,omitempty"`
+	// A file path or a URL.
+	Path string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	// Length in seconds.
+	DurationSec   *float64 `protobuf:"fixed64,3,opt,name=duration_sec,json=durationSec,proto3,oneof" json:"duration_sec,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AudioSource) Reset() {
+	*x = AudioSource{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AudioSource) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AudioSource) ProtoMessage() {}
+
+func (x *AudioSource) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AudioSource.ProtoReflect.Descriptor instead.
+func (*AudioSource) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *AudioSource) GetMediaType() string {
+	if x != nil {
+		return x.MediaType
+	}
+	return ""
+}
+
+func (x *AudioSource) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *AudioSource) GetDurationSec() float64 {
+	if x != nil && x.DurationSec != nil {
+		return *x.DurationSec
+	}
+	return 0
+}
+
+// ContentPart is ATIF's part of a multimodal content. Exactly one field is
+// set.
+type ContentPart struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Part:
+	//
+	//	*ContentPart_Text
+	//	*ContentPart_Image
+	//	*ContentPart_Audio
+	Part          isContentPart_Part `protobuf_oneof:"part"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContentPart) Reset() {
+	*x = ContentPart{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContentPart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContentPart) ProtoMessage() {}
+
+func (x *ContentPart) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContentPart.ProtoReflect.Descriptor instead.
+func (*ContentPart) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ContentPart) GetPart() isContentPart_Part {
+	if x != nil {
+		return x.Part
+	}
+	return nil
+}
+
+func (x *ContentPart) GetText() string {
+	if x != nil {
+		if x, ok := x.Part.(*ContentPart_Text); ok {
+			return x.Text
+		}
+	}
+	return ""
+}
+
+func (x *ContentPart) GetImage() *ImageSource {
+	if x != nil {
+		if x, ok := x.Part.(*ContentPart_Image); ok {
+			return x.Image
+		}
+	}
+	return nil
+}
+
+func (x *ContentPart) GetAudio() *AudioSource {
+	if x != nil {
+		if x, ok := x.Part.(*ContentPart_Audio); ok {
+			return x.Audio
+		}
+	}
+	return nil
+}
+
+type isContentPart_Part interface {
+	isContentPart_Part()
+}
+
+type ContentPart_Text struct {
+	// A text part.
+	Text string `protobuf:"bytes,1,opt,name=text,proto3,oneof"`
+}
+
+type ContentPart_Image struct {
+	// An image part.
+	Image *ImageSource `protobuf:"bytes,2,opt,name=image,proto3,oneof"`
+}
+
+type ContentPart_Audio struct {
+	// An audio part.
+	Audio *AudioSource `protobuf:"bytes,3,opt,name=audio,proto3,oneof"`
+}
+
+func (*ContentPart_Text) isContentPart_Part() {}
+
+func (*ContentPart_Image) isContentPart_Part() {}
+
+func (*ContentPart_Audio) isContentPart_Part() {}
+
+// Content is a text, or a list of parts for multimodal content. ATIF writes
+// it as a string or as an array. At most one of the two fields is set.
+type Content struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The text of a content that is text only.
+	Text string `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
+	// The parts of a multimodal content.
+	Parts         []*ContentPart `protobuf:"bytes,2,rep,name=parts,proto3" json:"parts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Content) Reset() {
+	*x = Content{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Content) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Content) ProtoMessage() {}
+
+func (x *Content) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Content.ProtoReflect.Descriptor instead.
+func (*Content) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Content) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *Content) GetParts() []*ContentPart {
+	if x != nil {
+		return x.Parts
+	}
+	return nil
+}
+
+// ToolCall is ATIF's tool call of an agent step.
 type ToolCall struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The id the model gave the call.
-	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// The id of the call. An observation result names it in source_call_id.
+	ToolCallId string `protobuf:"bytes,1,opt,name=tool_call_id,json=toolCallId,proto3" json:"tool_call_id,omitempty"`
 	// The tool that is called.
-	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// Arguments as the model produced them, normally a JSON object.
-	Arguments     string `protobuf:"bytes,3,opt,name=arguments,proto3" json:"arguments,omitempty"`
+	FunctionName string `protobuf:"bytes,2,opt,name=function_name,json=functionName,proto3" json:"function_name,omitempty"`
+	// The arguments, as a JSON object.
+	Arguments *structpb.Struct `protobuf:"bytes,3,opt,name=arguments,proto3" json:"arguments,omitempty"`
+	// Opaque data owned by the caller.
+	Extra         *structpb.Struct `protobuf:"bytes,4,opt,name=extra,proto3" json:"extra,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ToolCall) Reset() {
 	*x = ToolCall{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[0]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -133,7 +474,7 @@ func (x *ToolCall) String() string {
 func (*ToolCall) ProtoMessage() {}
 
 func (x *ToolCall) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[0]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -146,140 +487,69 @@ func (x *ToolCall) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolCall.ProtoReflect.Descriptor instead.
 func (*ToolCall) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{0}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{4}
 }
 
-func (x *ToolCall) GetId() string {
-	if x != nil {
-		return x.Id
-	}
-	return ""
-}
-
-func (x *ToolCall) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-func (x *ToolCall) GetArguments() string {
-	if x != nil {
-		return x.Arguments
-	}
-	return ""
-}
-
-// Message is one chat message.
-type Message struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// "system", "user", "assistant" or "tool".
-	Role string `protobuf:"bytes,1,opt,name=role,proto3" json:"role,omitempty"`
-	// The text of the message.
-	Content string `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
-	// The tool calls an assistant message makes.
-	ToolCalls []*ToolCall `protobuf:"bytes,3,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
-	// For role "tool": the id of the tool call this message answers.
-	ToolCallId string `protobuf:"bytes,4,opt,name=tool_call_id,json=toolCallId,proto3" json:"tool_call_id,omitempty"`
-	// The name of the author or of the tool, where the chat format has one.
-	Name          string `protobuf:"bytes,5,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Message) Reset() {
-	*x = Message{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Message) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Message) ProtoMessage() {}
-
-func (x *Message) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Message.ProtoReflect.Descriptor instead.
-func (*Message) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *Message) GetRole() string {
-	if x != nil {
-		return x.Role
-	}
-	return ""
-}
-
-func (x *Message) GetContent() string {
-	if x != nil {
-		return x.Content
-	}
-	return ""
-}
-
-func (x *Message) GetToolCalls() []*ToolCall {
-	if x != nil {
-		return x.ToolCalls
-	}
-	return nil
-}
-
-func (x *Message) GetToolCallId() string {
+func (x *ToolCall) GetToolCallId() string {
 	if x != nil {
 		return x.ToolCallId
 	}
 	return ""
 }
 
-func (x *Message) GetName() string {
+func (x *ToolCall) GetFunctionName() string {
 	if x != nil {
-		return x.Name
+		return x.FunctionName
 	}
 	return ""
 }
 
-// Usage holds the cost of one model call.
-type Usage struct {
+func (x *ToolCall) GetArguments() *structpb.Struct {
+	if x != nil {
+		return x.Arguments
+	}
+	return nil
+}
+
+func (x *ToolCall) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
+	}
+	return nil
+}
+
+// SubagentTrajectoryRef is ATIF's reference to the trajectory of a subagent.
+// trajectory_id or trajectory_path must be set.
+type SubagentTrajectoryRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Number of tokens in the model input.
-	PromptTokens int32 `protobuf:"varint,1,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
-	// Number of tokens the model generated.
-	CompletionTokens int32 `protobuf:"varint,2,opt,name=completion_tokens,json=completionTokens,proto3" json:"completion_tokens,omitempty"`
-	// Wall-clock time of the model call, in milliseconds.
-	LatencyMs     int64 `protobuf:"varint,3,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
+	// The id of the subagent's trajectory. In this store, a trajectory of the
+	// same run.
+	TrajectoryId string `protobuf:"bytes,1,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
+	// Where the subagent's trajectory lives outside the store.
+	TrajectoryPath string `protobuf:"bytes,2,opt,name=trajectory_path,json=trajectoryPath,proto3" json:"trajectory_path,omitempty"`
+	// The session id of the subagent's trajectory, for information.
+	SessionId string `protobuf:"bytes,3,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Opaque data owned by the caller.
+	Extra         *structpb.Struct `protobuf:"bytes,4,opt,name=extra,proto3" json:"extra,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *Usage) Reset() {
-	*x = Usage{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[2]
+func (x *SubagentTrajectoryRef) Reset() {
+	*x = SubagentTrajectoryRef{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *Usage) String() string {
+func (x *SubagentTrajectoryRef) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*Usage) ProtoMessage() {}
+func (*SubagentTrajectoryRef) ProtoMessage() {}
 
-func (x *Usage) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[2]
+func (x *SubagentTrajectoryRef) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -290,64 +560,71 @@ func (x *Usage) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use Usage.ProtoReflect.Descriptor instead.
-func (*Usage) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{2}
+// Deprecated: Use SubagentTrajectoryRef.ProtoReflect.Descriptor instead.
+func (*SubagentTrajectoryRef) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *Usage) GetPromptTokens() int32 {
+func (x *SubagentTrajectoryRef) GetTrajectoryId() string {
 	if x != nil {
-		return x.PromptTokens
+		return x.TrajectoryId
 	}
-	return 0
+	return ""
 }
 
-func (x *Usage) GetCompletionTokens() int32 {
+func (x *SubagentTrajectoryRef) GetTrajectoryPath() string {
 	if x != nil {
-		return x.CompletionTokens
+		return x.TrajectoryPath
 	}
-	return 0
+	return ""
 }
 
-func (x *Usage) GetLatencyMs() int64 {
+func (x *SubagentTrajectoryRef) GetSessionId() string {
 	if x != nil {
-		return x.LatencyMs
+		return x.SessionId
 	}
-	return 0
+	return ""
 }
 
-// TokenRecord holds the exact tokens of one turn. Only RL training needs it.
-type TokenRecord struct {
+func (x *SubagentTrajectoryRef) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
+	}
+	return nil
+}
+
+// ObservationResult is ATIF's result of one tool call or action of an agent
+// step. A turn carries the results for the last agent step stored before it.
+type ObservationResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Number of tokens at the start of this turn's model input that are
-	// identical to the previous turn's full sequence (its input plus its
-	// output). 0 for the first turn.
-	InputPrefixLen int32 `protobuf:"varint,1,opt,name=input_prefix_len,json=inputPrefixLen,proto3" json:"input_prefix_len,omitempty"`
-	// The model input tokens of this turn after the shared prefix.
-	InputTokenIds []int32 `protobuf:"varint,2,rep,packed,name=input_token_ids,json=inputTokenIds,proto3" json:"input_token_ids,omitempty"`
-	// The tokens the model generated.
-	OutputTokenIds []int32 `protobuf:"varint,3,rep,packed,name=output_token_ids,json=outputTokenIds,proto3" json:"output_token_ids,omitempty"`
-	// Log-probability of each generated token under the serving policy.
-	OutputLogprobs []float32 `protobuf:"fixed32,4,rep,packed,name=output_logprobs,json=outputLogprobs,proto3" json:"output_logprobs,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The tool_call_id of the tool call this result answers. Empty for a
+	// result that answers no tool call.
+	SourceCallId string `protobuf:"bytes,1,opt,name=source_call_id,json=sourceCallId,proto3" json:"source_call_id,omitempty"`
+	// The output of the tool or action.
+	Content *Content `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
+	// The subagent trajectories the action delegated to.
+	SubagentTrajectoryRef []*SubagentTrajectoryRef `protobuf:"bytes,3,rep,name=subagent_trajectory_ref,json=subagentTrajectoryRef,proto3" json:"subagent_trajectory_ref,omitempty"`
+	// Opaque data owned by the caller.
+	Extra         *structpb.Struct `protobuf:"bytes,4,opt,name=extra,proto3" json:"extra,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
-func (x *TokenRecord) Reset() {
-	*x = TokenRecord{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[3]
+func (x *ObservationResult) Reset() {
+	*x = ObservationResult{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *TokenRecord) String() string {
+func (x *ObservationResult) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*TokenRecord) ProtoMessage() {}
+func (*ObservationResult) ProtoMessage() {}
 
-func (x *TokenRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[3]
+func (x *ObservationResult) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -358,72 +635,414 @@ func (x *TokenRecord) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use TokenRecord.ProtoReflect.Descriptor instead.
-func (*TokenRecord) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{3}
+// Deprecated: Use ObservationResult.ProtoReflect.Descriptor instead.
+func (*ObservationResult) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{6}
 }
 
-func (x *TokenRecord) GetInputPrefixLen() int32 {
+func (x *ObservationResult) GetSourceCallId() string {
 	if x != nil {
-		return x.InputPrefixLen
+		return x.SourceCallId
+	}
+	return ""
+}
+
+func (x *ObservationResult) GetContent() *Content {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *ObservationResult) GetSubagentTrajectoryRef() []*SubagentTrajectoryRef {
+	if x != nil {
+		return x.SubagentTrajectoryRef
+	}
+	return nil
+}
+
+func (x *ObservationResult) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
+	}
+	return nil
+}
+
+// Metrics is ATIF's record of one model call. ATIF's prompt_token_ids is not
+// stored: Step.prompt_prefix_len and Step.prompt_suffix_token_ids hold the
+// model input without repeating the history, and the ATIF mapping rebuilds it.
+type Metrics struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Number of tokens in the model input, cached ones included.
+	PromptTokens *int32 `protobuf:"varint,1,opt,name=prompt_tokens,json=promptTokens,proto3,oneof" json:"prompt_tokens,omitempty"`
+	// Number of tokens the model generated.
+	CompletionTokens *int32 `protobuf:"varint,2,opt,name=completion_tokens,json=completionTokens,proto3,oneof" json:"completion_tokens,omitempty"`
+	// How many of prompt_tokens came from a cache.
+	CachedTokens *int32 `protobuf:"varint,3,opt,name=cached_tokens,json=cachedTokens,proto3,oneof" json:"cached_tokens,omitempty"`
+	// The cost of the call.
+	CostUsd *float64 `protobuf:"fixed64,4,opt,name=cost_usd,json=costUsd,proto3,oneof" json:"cost_usd,omitempty"`
+	// The token ids the model generated.
+	CompletionTokenIds []int32 `protobuf:"varint,5,rep,packed,name=completion_token_ids,json=completionTokenIds,proto3" json:"completion_token_ids,omitempty"`
+	// Log-probability of each generated token under the serving policy.
+	Logprobs []float64 `protobuf:"fixed64,6,rep,packed,name=logprobs,proto3" json:"logprobs,omitempty"`
+	// Opaque data owned by the caller, such as the latency of the call.
+	Extra         *structpb.Struct `protobuf:"bytes,7,opt,name=extra,proto3" json:"extra,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Metrics) Reset() {
+	*x = Metrics{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Metrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Metrics) ProtoMessage() {}
+
+func (x *Metrics) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Metrics.ProtoReflect.Descriptor instead.
+func (*Metrics) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Metrics) GetPromptTokens() int32 {
+	if x != nil && x.PromptTokens != nil {
+		return *x.PromptTokens
 	}
 	return 0
 }
 
-func (x *TokenRecord) GetInputTokenIds() []int32 {
+func (x *Metrics) GetCompletionTokens() int32 {
+	if x != nil && x.CompletionTokens != nil {
+		return *x.CompletionTokens
+	}
+	return 0
+}
+
+func (x *Metrics) GetCachedTokens() int32 {
+	if x != nil && x.CachedTokens != nil {
+		return *x.CachedTokens
+	}
+	return 0
+}
+
+func (x *Metrics) GetCostUsd() float64 {
+	if x != nil && x.CostUsd != nil {
+		return *x.CostUsd
+	}
+	return 0
+}
+
+func (x *Metrics) GetCompletionTokenIds() []int32 {
 	if x != nil {
-		return x.InputTokenIds
+		return x.CompletionTokenIds
 	}
 	return nil
 }
 
-func (x *TokenRecord) GetOutputTokenIds() []int32 {
+func (x *Metrics) GetLogprobs() []float64 {
 	if x != nil {
-		return x.OutputTokenIds
+		return x.Logprobs
 	}
 	return nil
 }
 
-func (x *TokenRecord) GetOutputLogprobs() []float32 {
+func (x *Metrics) GetExtra() *structpb.Struct {
 	if x != nil {
-		return x.OutputLogprobs
+		return x.Extra
 	}
 	return nil
 }
 
-// Turn is one model call in a trajectory. Every field except index and
-// create_time is optional and is returned exactly as written.
+// Step is ATIF's step: a system message, a user message, or one agent reply.
+// Every field except step_id is set by the caller and is returned exactly as
+// written. ATIF's observation is not a field of a step: the results of an
+// agent step are in the turns after it, in Turn.results.
+type Step struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Position in the trajectory, starting at 1. Set by the store. A value
+	// sent by a caller is ignored.
+	StepId int32 `protobuf:"varint,1,opt,name=step_id,json=stepId,proto3" json:"step_id,omitempty"`
+	// When the step happened. Optional. It must be a valid timestamp: the
+	// years 1 to 9999. The ATIF mapping uses the create_time
+	// of the turn when it is not set.
+	Timestamp *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// Required.
+	Source StepSource `protobuf:"varint,3,opt,name=source,proto3,enum=rl_blocks.trajectory_store.v1alpha1.StepSource" json:"source,omitempty"`
+	// The system prompt, the user message or the agent's reply.
+	Message *Content `protobuf:"bytes,4,opt,name=message,proto3" json:"message,omitempty"`
+	// Name of the model that was called. Agent steps only.
+	ModelName string `protobuf:"bytes,5,opt,name=model_name,json=modelName,proto3" json:"model_name,omitempty"`
+	// ATIF's reasoning_effort, a label or a score. Agent steps only.
+	//
+	// Types that are valid to be assigned to ReasoningEffort:
+	//
+	//	*Step_ReasoningEffortLabel
+	//	*Step_ReasoningEffortScore
+	ReasoningEffort isStep_ReasoningEffort `protobuf_oneof:"reasoning_effort"`
+	// The agent's reasoning. Agent steps only.
+	ReasoningContent string `protobuf:"bytes,8,opt,name=reasoning_content,json=reasoningContent,proto3" json:"reasoning_content,omitempty"`
+	// The tool calls of the reply. Agent steps only.
+	ToolCalls []*ToolCall `protobuf:"bytes,9,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
+	// The record of the model call. Agent steps only.
+	Metrics *Metrics `protobuf:"bytes,10,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	// How many model calls the step stands for. 1 for a step that a turn
+	// writer stores. An agent step with 0 made no model call: it carries no
+	// metrics, no reasoning_content, no prompt_prefix_len above 0 and no
+	// prompt_suffix_token_ids.
+	LlmCallCount *int32 `protobuf:"varint,11,opt,name=llm_call_count,json=llmCallCount,proto3,oneof" json:"llm_call_count,omitempty"`
+	// True for a step copied from an earlier trajectory to give context.
+	IsCopiedContext *bool `protobuf:"varint,12,opt,name=is_copied_context,json=isCopiedContext,proto3,oneof" json:"is_copied_context,omitempty"`
+	// Opaque data owned by the caller. Must not have the top-level key
+	// "rl_blocks".
+	Extra *structpb.Struct `protobuf:"bytes,13,opt,name=extra,proto3" json:"extra,omitempty"`
+	// The caller's name for the model weights that produced the reply. An
+	// empty value counts as a value when agent steps are compared. Agent steps
+	// only.
+	PolicyVersion string `protobuf:"bytes,14,opt,name=policy_version,json=policyVersion,proto3" json:"policy_version,omitempty"`
+	// The reward the environment gave at this step.
+	Reward *float64 `protobuf:"fixed64,15,opt,name=reward,proto3,oneof" json:"reward,omitempty"`
+	// True when the environment ended the episode at this step.
+	Done *bool `protobuf:"varint,16,opt,name=done,proto3,oneof" json:"done,omitempty"`
+	// How many token ids at the start of this step's model input are the
+	// start of the full sequence of the agent step before it. The full
+	// sequence of an agent step is its model input followed by
+	// metrics.completion_token_ids. 0 on the first agent step. Must not be
+	// negative or above the length of that sequence. Agent steps only.
+	PromptPrefixLen int32 `protobuf:"varint,17,opt,name=prompt_prefix_len,json=promptPrefixLen,proto3" json:"prompt_prefix_len,omitempty"`
+	// The token ids of this step's model input after that prefix. Agent steps
+	// only.
+	PromptSuffixTokenIds []int32 `protobuf:"varint,18,rep,packed,name=prompt_suffix_token_ids,json=promptSuffixTokenIds,proto3" json:"prompt_suffix_token_ids,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *Step) Reset() {
+	*x = Step{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Step) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Step) ProtoMessage() {}
+
+func (x *Step) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Step.ProtoReflect.Descriptor instead.
+func (*Step) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *Step) GetStepId() int32 {
+	if x != nil {
+		return x.StepId
+	}
+	return 0
+}
+
+func (x *Step) GetTimestamp() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Timestamp
+	}
+	return nil
+}
+
+func (x *Step) GetSource() StepSource {
+	if x != nil {
+		return x.Source
+	}
+	return StepSource_STEP_SOURCE_UNSPECIFIED
+}
+
+func (x *Step) GetMessage() *Content {
+	if x != nil {
+		return x.Message
+	}
+	return nil
+}
+
+func (x *Step) GetModelName() string {
+	if x != nil {
+		return x.ModelName
+	}
+	return ""
+}
+
+func (x *Step) GetReasoningEffort() isStep_ReasoningEffort {
+	if x != nil {
+		return x.ReasoningEffort
+	}
+	return nil
+}
+
+func (x *Step) GetReasoningEffortLabel() string {
+	if x != nil {
+		if x, ok := x.ReasoningEffort.(*Step_ReasoningEffortLabel); ok {
+			return x.ReasoningEffortLabel
+		}
+	}
+	return ""
+}
+
+func (x *Step) GetReasoningEffortScore() float64 {
+	if x != nil {
+		if x, ok := x.ReasoningEffort.(*Step_ReasoningEffortScore); ok {
+			return x.ReasoningEffortScore
+		}
+	}
+	return 0
+}
+
+func (x *Step) GetReasoningContent() string {
+	if x != nil {
+		return x.ReasoningContent
+	}
+	return ""
+}
+
+func (x *Step) GetToolCalls() []*ToolCall {
+	if x != nil {
+		return x.ToolCalls
+	}
+	return nil
+}
+
+func (x *Step) GetMetrics() *Metrics {
+	if x != nil {
+		return x.Metrics
+	}
+	return nil
+}
+
+func (x *Step) GetLlmCallCount() int32 {
+	if x != nil && x.LlmCallCount != nil {
+		return *x.LlmCallCount
+	}
+	return 0
+}
+
+func (x *Step) GetIsCopiedContext() bool {
+	if x != nil && x.IsCopiedContext != nil {
+		return *x.IsCopiedContext
+	}
+	return false
+}
+
+func (x *Step) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
+	}
+	return nil
+}
+
+func (x *Step) GetPolicyVersion() string {
+	if x != nil {
+		return x.PolicyVersion
+	}
+	return ""
+}
+
+func (x *Step) GetReward() float64 {
+	if x != nil && x.Reward != nil {
+		return *x.Reward
+	}
+	return 0
+}
+
+func (x *Step) GetDone() bool {
+	if x != nil && x.Done != nil {
+		return *x.Done
+	}
+	return false
+}
+
+func (x *Step) GetPromptPrefixLen() int32 {
+	if x != nil {
+		return x.PromptPrefixLen
+	}
+	return 0
+}
+
+func (x *Step) GetPromptSuffixTokenIds() []int32 {
+	if x != nil {
+		return x.PromptSuffixTokenIds
+	}
+	return nil
+}
+
+type isStep_ReasoningEffort interface {
+	isStep_ReasoningEffort()
+}
+
+type Step_ReasoningEffortLabel struct {
+	ReasoningEffortLabel string `protobuf:"bytes,6,opt,name=reasoning_effort_label,json=reasoningEffortLabel,proto3,oneof"`
+}
+
+type Step_ReasoningEffortScore struct {
+	ReasoningEffortScore float64 `protobuf:"fixed64,7,opt,name=reasoning_effort_score,json=reasoningEffortScore,proto3,oneof"`
+}
+
+func (*Step_ReasoningEffortLabel) isStep_ReasoningEffort() {}
+
+func (*Step_ReasoningEffortScore) isStep_ReasoningEffort() {}
+
+// Turn is what one AppendTurn call stores. A turn writer stores one turn per
+// model call: the results of the previous reply's tool calls, then the
+// messages that the call added as system and user steps, then the reply as
+// one agent step. A turn holds at least one result or step. It holds at most
+// one agent step, which is its last step.
 type Turn struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Position in the trajectory, starting at 0.
 	Index int32 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
-	// Messages added since the previous turn.
-	InputMessages []*Message `protobuf:"bytes,2,rep,name=input_messages,json=inputMessages,proto3" json:"input_messages,omitempty"`
-	// The model's reply.
-	Output *Message `protobuf:"bytes,3,opt,name=output,proto3" json:"output,omitempty"`
-	// Name of the model that was called.
-	Model string `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	// The cost of the model call.
-	Usage *Usage `protobuf:"bytes,5,opt,name=usage,proto3" json:"usage,omitempty"`
-	// Set when the model call failed.
-	Error string `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
-	// Exact tokens, for RL training.
-	Tokens *TokenRecord `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
-	// The caller's name for the model weights that produced the reply. An
-	// empty value counts as a value when turns are compared.
-	PolicyVersion string `protobuf:"bytes,8,opt,name=policy_version,json=policyVersion,proto3" json:"policy_version,omitempty"`
-	// Opaque data owned by the caller.
-	Extra map[string][]byte `protobuf:"bytes,9,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Results of the tool calls and actions of the last agent step stored
+	// before this turn. That step must exist when there are results. A result
+	// with a source_call_id must name a tool call of that step that no turn
+	// has answered yet. No two results of a turn share a non-empty
+	// source_call_id.
+	Results []*ObservationResult `protobuf:"bytes,2,rep,name=results,proto3" json:"results,omitempty"`
+	// The steps this turn adds, in order.
+	Steps []*Step `protobuf:"bytes,3,rep,name=steps,proto3" json:"steps,omitempty"`
 	// The time the store last wrote this turn. Set by the store. A value sent
 	// by a caller is ignored.
-	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
+	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Turn) Reset() {
 	*x = Turn{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[4]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -435,7 +1054,7 @@ func (x *Turn) String() string {
 func (*Turn) ProtoMessage() {}
 
 func (x *Turn) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[4]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -448,7 +1067,7 @@ func (x *Turn) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Turn.ProtoReflect.Descriptor instead.
 func (*Turn) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{4}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Turn) GetIndex() int32 {
@@ -458,58 +1077,16 @@ func (x *Turn) GetIndex() int32 {
 	return 0
 }
 
-func (x *Turn) GetInputMessages() []*Message {
+func (x *Turn) GetResults() []*ObservationResult {
 	if x != nil {
-		return x.InputMessages
+		return x.Results
 	}
 	return nil
 }
 
-func (x *Turn) GetOutput() *Message {
+func (x *Turn) GetSteps() []*Step {
 	if x != nil {
-		return x.Output
-	}
-	return nil
-}
-
-func (x *Turn) GetModel() string {
-	if x != nil {
-		return x.Model
-	}
-	return ""
-}
-
-func (x *Turn) GetUsage() *Usage {
-	if x != nil {
-		return x.Usage
-	}
-	return nil
-}
-
-func (x *Turn) GetError() string {
-	if x != nil {
-		return x.Error
-	}
-	return ""
-}
-
-func (x *Turn) GetTokens() *TokenRecord {
-	if x != nil {
-		return x.Tokens
-	}
-	return nil
-}
-
-func (x *Turn) GetPolicyVersion() string {
-	if x != nil {
-		return x.PolicyVersion
-	}
-	return ""
-}
-
-func (x *Turn) GetExtra() map[string][]byte {
-	if x != nil {
-		return x.Extra
+		return x.Steps
 	}
 	return nil
 }
@@ -517,6 +1094,235 @@ func (x *Turn) GetExtra() map[string][]byte {
 func (x *Turn) GetCreateTime() *timestamppb.Timestamp {
 	if x != nil {
 		return x.CreateTime
+	}
+	return nil
+}
+
+// Agent is ATIF's description of the agent system.
+type Agent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The name of the agent system.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// The version of the agent system.
+	Version string `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	// The model the agent uses when a step names none.
+	ModelName string `protobuf:"bytes,3,opt,name=model_name,json=modelName,proto3" json:"model_name,omitempty"`
+	// The tools the agent can call, each a JSON object in the form the model
+	// API takes.
+	ToolDefinitions []*structpb.Struct `protobuf:"bytes,4,rep,name=tool_definitions,json=toolDefinitions,proto3" json:"tool_definitions,omitempty"`
+	// Opaque data owned by the caller.
+	Extra         *structpb.Struct `protobuf:"bytes,5,opt,name=extra,proto3" json:"extra,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Agent) Reset() {
+	*x = Agent{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Agent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Agent) ProtoMessage() {}
+
+func (x *Agent) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Agent.ProtoReflect.Descriptor instead.
+func (*Agent) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *Agent) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Agent) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *Agent) GetModelName() string {
+	if x != nil {
+		return x.ModelName
+	}
+	return ""
+}
+
+func (x *Agent) GetToolDefinitions() []*structpb.Struct {
+	if x != nil {
+		return x.ToolDefinitions
+	}
+	return nil
+}
+
+func (x *Agent) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
+	}
+	return nil
+}
+
+// TrajectoryDescription holds the fields a caller sets to describe a
+// trajectory. In a request, a field that is set replaces the stored value and
+// a field that is not set leaves it.
+type TrajectoryDescription struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ATIF's session_id: the agent run the trajectory belongs to. A trajectory,
+	// its subagents and its continuations may share one.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// A name for the sample that the caller can compute again after a restart.
+	// Several trajectories may share one.
+	SampleKey string `protobuf:"bytes,2,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
+	// The caller's name for the task the episode attempts.
+	TaskId string `protobuf:"bytes,3,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	// The caller's name for a set of sibling trajectories sampled from one
+	// task.
+	GroupId string `protobuf:"bytes,4,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// The position of the trajectory among the siblings of its group. Must not
+	// be negative.
+	GroupIndex *int32 `protobuf:"varint,5,opt,name=group_index,json=groupIndex,proto3,oneof" json:"group_index,omitempty"`
+	// How many times the episode was started, from 1. 0 means not stated. Must
+	// not be negative.
+	Attempt int32 `protobuf:"varint,6,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	// Key and value names to filter on. In a request each label is set,
+	// replacing a stored label with the same key. A key is never empty.
+	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// ATIF's continued_trajectory_ref: where the trajectory continues.
+	ContinuedTrajectoryRef string `protobuf:"bytes,8,opt,name=continued_trajectory_ref,json=continuedTrajectoryRef,proto3" json:"continued_trajectory_ref,omitempty"`
+	// The agent system. In a request it replaces the stored agent as a whole.
+	Agent *Agent `protobuf:"bytes,9,opt,name=agent,proto3" json:"agent,omitempty"`
+	// ATIF's notes: free text about the trajectory.
+	Notes string `protobuf:"bytes,10,opt,name=notes,proto3" json:"notes,omitempty"`
+	// Opaque data owned by the caller. In a request each top-level key is set,
+	// replacing a stored key of the same name. Must not have the top-level key
+	// "rl_blocks".
+	Extra         *structpb.Struct `protobuf:"bytes,11,opt,name=extra,proto3" json:"extra,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TrajectoryDescription) Reset() {
+	*x = TrajectoryDescription{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TrajectoryDescription) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TrajectoryDescription) ProtoMessage() {}
+
+func (x *TrajectoryDescription) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TrajectoryDescription.ProtoReflect.Descriptor instead.
+func (*TrajectoryDescription) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TrajectoryDescription) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetSampleKey() string {
+	if x != nil {
+		return x.SampleKey
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetGroupIndex() int32 {
+	if x != nil && x.GroupIndex != nil {
+		return *x.GroupIndex
+	}
+	return 0
+}
+
+func (x *TrajectoryDescription) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
+}
+
+func (x *TrajectoryDescription) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *TrajectoryDescription) GetContinuedTrajectoryRef() string {
+	if x != nil {
+		return x.ContinuedTrajectoryRef
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetAgent() *Agent {
+	if x != nil {
+		return x.Agent
+	}
+	return nil
+}
+
+func (x *TrajectoryDescription) GetNotes() string {
+	if x != nil {
+		return x.Notes
+	}
+	return ""
+}
+
+func (x *TrajectoryDescription) GetExtra() *structpb.Struct {
+	if x != nil {
+		return x.Extra
 	}
 	return nil
 }
@@ -536,7 +1342,7 @@ type Checkpoint struct {
 
 func (x *Checkpoint) Reset() {
 	*x = Checkpoint{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[5]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -548,7 +1354,7 @@ func (x *Checkpoint) String() string {
 func (*Checkpoint) ProtoMessage() {}
 
 func (x *Checkpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[5]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -561,7 +1367,7 @@ func (x *Checkpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Checkpoint.ProtoReflect.Descriptor instead.
 func (*Checkpoint) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{5}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Checkpoint) GetNumTurns() int32 {
@@ -593,53 +1399,47 @@ type TrajectorySummary struct {
 	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Identifies the trajectory within its run.
 	TrajectoryId string `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// A name for the sample that the caller can compute again after a restart.
-	// Several trajectories may share one.
-	SampleKey string `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
-	// The caller's name for the task the episode attempts.
-	TaskId string `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	// The caller's name for a set of sibling trajectories sampled from one
-	// task.
-	GroupId string `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	// Key and value names the caller attached, to filter on. A key is never
-	// empty.
-	Labels map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// What callers set to describe the trajectory.
+	Description *TrajectoryDescription `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	// PENDING, RUNNING or one of the finished statuses.
-	Status TrajectoryStatus `protobuf:"varint,7,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
+	Status TrajectoryStatus `protobuf:"varint,4,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
 	// The final numeric result. Set when the trajectory was finished with one.
-	Score *float64 `protobuf:"fixed64,8,opt,name=score,proto3,oneof" json:"score,omitempty"`
+	TotalReward *float64 `protobuf:"fixed64,5,opt,name=total_reward,json=totalReward,proto3,oneof" json:"total_reward,omitempty"`
 	// Free-form reason for the final status.
-	Outcome string `protobuf:"bytes,9,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	Outcome string `protobuf:"bytes,6,opt,name=outcome,proto3" json:"outcome,omitempty"`
 	// Number of turns stored.
-	NumTurns int32 `protobuf:"varint,10,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
-	// policy_version of the first stored turn. Empty when there are no turns.
-	FirstPolicyVersion string `protobuf:"bytes,11,opt,name=first_policy_version,json=firstPolicyVersion,proto3" json:"first_policy_version,omitempty"`
-	// policy_version of the last stored turn. Empty when there are no turns.
-	LastPolicyVersion string `protobuf:"bytes,12,opt,name=last_policy_version,json=lastPolicyVersion,proto3" json:"last_policy_version,omitempty"`
-	// True when the stored turns carry more than one distinct policy_version.
-	MixedPolicyVersions bool `protobuf:"varint,13,opt,name=mixed_policy_versions,json=mixedPolicyVersions,proto3" json:"mixed_policy_versions,omitempty"`
+	NumTurns int32 `protobuf:"varint,7,opt,name=num_turns,json=numTurns,proto3" json:"num_turns,omitempty"`
+	// Number of steps stored.
+	NumSteps int32 `protobuf:"varint,8,opt,name=num_steps,json=numSteps,proto3" json:"num_steps,omitempty"`
+	// policy_version of the first stored agent step. Empty when there is none.
+	FirstPolicyVersion string `protobuf:"bytes,9,opt,name=first_policy_version,json=firstPolicyVersion,proto3" json:"first_policy_version,omitempty"`
+	// policy_version of the last stored agent step. Empty when there is none.
+	LastPolicyVersion string `protobuf:"bytes,10,opt,name=last_policy_version,json=lastPolicyVersion,proto3" json:"last_policy_version,omitempty"`
+	// True when the stored agent steps carry more than one distinct
+	// policy_version.
+	MixedPolicyVersions bool `protobuf:"varint,11,opt,name=mixed_policy_versions,json=mixedPolicyVersions,proto3" json:"mixed_policy_versions,omitempty"`
 	// How many times a write token was issued for this trajectory when it
 	// already had one.
-	Takeovers int32 `protobuf:"varint,14,opt,name=takeovers,proto3" json:"takeovers,omitempty"`
+	Takeovers int32 `protobuf:"varint,12,opt,name=takeovers,proto3" json:"takeovers,omitempty"`
 	// The checkpoints recorded, in order of num_turns.
-	Checkpoints []*Checkpoint `protobuf:"bytes,15,rep,name=checkpoints,proto3" json:"checkpoints,omitempty"`
-	// Opaque data owned by the caller. Present only in the response to a read
-	// that set include_extra.
-	Extra map[string][]byte `protobuf:"bytes,16,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Checkpoints []*Checkpoint `protobuf:"bytes,13,rep,name=checkpoints,proto3" json:"checkpoints,omitempty"`
+	// The metrics of the trajectory: values measured on it, set with
+	// UpdateMetrics. The ATIF mapping writes them as final_metrics.extra.
+	Metrics *structpb.Struct `protobuf:"bytes,14,opt,name=metrics,proto3" json:"metrics,omitempty"`
 	// Set by the store when the trajectory is created. Never changes.
-	CreateTime *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
+	CreateTime *timestamppb.Timestamp `protobuf:"bytes,15,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
 	// Set by the store when the trajectory changes. Never earlier than
 	// create_time.
-	UpdateTime *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
+	UpdateTime *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
 	// Set by the store when the trajectory is finished.
-	FinishTime    *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"`
+	FinishTime    *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TrajectorySummary) Reset() {
 	*x = TrajectorySummary{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -651,7 +1451,7 @@ func (x *TrajectorySummary) String() string {
 func (*TrajectorySummary) ProtoMessage() {}
 
 func (x *TrajectorySummary) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -664,7 +1464,7 @@ func (x *TrajectorySummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrajectorySummary.ProtoReflect.Descriptor instead.
 func (*TrajectorySummary) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{6}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TrajectorySummary) GetRunId() string {
@@ -681,30 +1481,9 @@ func (x *TrajectorySummary) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *TrajectorySummary) GetSampleKey() string {
+func (x *TrajectorySummary) GetDescription() *TrajectoryDescription {
 	if x != nil {
-		return x.SampleKey
-	}
-	return ""
-}
-
-func (x *TrajectorySummary) GetTaskId() string {
-	if x != nil {
-		return x.TaskId
-	}
-	return ""
-}
-
-func (x *TrajectorySummary) GetGroupId() string {
-	if x != nil {
-		return x.GroupId
-	}
-	return ""
-}
-
-func (x *TrajectorySummary) GetLabels() map[string]string {
-	if x != nil {
-		return x.Labels
+		return x.Description
 	}
 	return nil
 }
@@ -716,9 +1495,9 @@ func (x *TrajectorySummary) GetStatus() TrajectoryStatus {
 	return TrajectoryStatus_TRAJECTORY_STATUS_UNSPECIFIED
 }
 
-func (x *TrajectorySummary) GetScore() float64 {
-	if x != nil && x.Score != nil {
-		return *x.Score
+func (x *TrajectorySummary) GetTotalReward() float64 {
+	if x != nil && x.TotalReward != nil {
+		return *x.TotalReward
 	}
 	return 0
 }
@@ -733,6 +1512,13 @@ func (x *TrajectorySummary) GetOutcome() string {
 func (x *TrajectorySummary) GetNumTurns() int32 {
 	if x != nil {
 		return x.NumTurns
+	}
+	return 0
+}
+
+func (x *TrajectorySummary) GetNumSteps() int32 {
+	if x != nil {
+		return x.NumSteps
 	}
 	return 0
 }
@@ -772,9 +1558,9 @@ func (x *TrajectorySummary) GetCheckpoints() []*Checkpoint {
 	return nil
 }
 
-func (x *TrajectorySummary) GetExtra() map[string][]byte {
+func (x *TrajectorySummary) GetMetrics() *structpb.Struct {
 	if x != nil {
-		return x.Extra
+		return x.Metrics
 	}
 	return nil
 }
@@ -806,22 +1592,15 @@ type RegisterTrajectoryRequest struct {
 	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Required.
 	TrajectoryId string `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Replaces the stored sample key when not empty.
-	SampleKey string `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
-	// Replaces the stored task id when not empty.
-	TaskId string `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	// Replaces the stored group id when not empty.
-	GroupId string `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	// Each label is set, replacing a stored label with the same key. Stored
-	// labels that are not named here stay. A key must not be empty.
-	Labels        map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// The fields to set.
+	Description   *TrajectoryDescription `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RegisterTrajectoryRequest) Reset() {
 	*x = RegisterTrajectoryRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[7]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -833,7 +1612,7 @@ func (x *RegisterTrajectoryRequest) String() string {
 func (*RegisterTrajectoryRequest) ProtoMessage() {}
 
 func (x *RegisterTrajectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[7]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -846,7 +1625,7 @@ func (x *RegisterTrajectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterTrajectoryRequest.ProtoReflect.Descriptor instead.
 func (*RegisterTrajectoryRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{7}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RegisterTrajectoryRequest) GetRunId() string {
@@ -863,37 +1642,16 @@ func (x *RegisterTrajectoryRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *RegisterTrajectoryRequest) GetSampleKey() string {
+func (x *RegisterTrajectoryRequest) GetDescription() *TrajectoryDescription {
 	if x != nil {
-		return x.SampleKey
-	}
-	return ""
-}
-
-func (x *RegisterTrajectoryRequest) GetTaskId() string {
-	if x != nil {
-		return x.TaskId
-	}
-	return ""
-}
-
-func (x *RegisterTrajectoryRequest) GetGroupId() string {
-	if x != nil {
-		return x.GroupId
-	}
-	return ""
-}
-
-func (x *RegisterTrajectoryRequest) GetLabels() map[string]string {
-	if x != nil {
-		return x.Labels
+		return x.Description
 	}
 	return nil
 }
 
 type RegisterTrajectoryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The trajectory after the call, without extra data.
+	// The trajectory after the call, without details.
 	Summary       *TrajectorySummary `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -901,7 +1659,7 @@ type RegisterTrajectoryResponse struct {
 
 func (x *RegisterTrajectoryResponse) Reset() {
 	*x = RegisterTrajectoryResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[8]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -913,7 +1671,7 @@ func (x *RegisterTrajectoryResponse) String() string {
 func (*RegisterTrajectoryResponse) ProtoMessage() {}
 
 func (x *RegisterTrajectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[8]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -926,7 +1684,7 @@ func (x *RegisterTrajectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterTrajectoryResponse.ProtoReflect.Descriptor instead.
 func (*RegisterTrajectoryResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{8}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RegisterTrajectoryResponse) GetSummary() *TrajectorySummary {
@@ -942,21 +1700,15 @@ type OpenTrajectoryRequest struct {
 	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Required.
 	TrajectoryId string `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
-	// Replaces the stored sample key when not empty.
-	SampleKey string `protobuf:"bytes,3,opt,name=sample_key,json=sampleKey,proto3" json:"sample_key,omitempty"`
-	// Replaces the stored task id when not empty.
-	TaskId string `protobuf:"bytes,4,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	// Replaces the stored group id when not empty.
-	GroupId string `protobuf:"bytes,5,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	// Applied as in RegisterTrajectoryRequest.
-	Labels        map[string]string `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// The fields to set, applied as in RegisterTrajectoryRequest.
+	Description   *TrajectoryDescription `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OpenTrajectoryRequest) Reset() {
 	*x = OpenTrajectoryRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[9]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -968,7 +1720,7 @@ func (x *OpenTrajectoryRequest) String() string {
 func (*OpenTrajectoryRequest) ProtoMessage() {}
 
 func (x *OpenTrajectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[9]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -981,7 +1733,7 @@ func (x *OpenTrajectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenTrajectoryRequest.ProtoReflect.Descriptor instead.
 func (*OpenTrajectoryRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{9}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *OpenTrajectoryRequest) GetRunId() string {
@@ -998,30 +1750,9 @@ func (x *OpenTrajectoryRequest) GetTrajectoryId() string {
 	return ""
 }
 
-func (x *OpenTrajectoryRequest) GetSampleKey() string {
+func (x *OpenTrajectoryRequest) GetDescription() *TrajectoryDescription {
 	if x != nil {
-		return x.SampleKey
-	}
-	return ""
-}
-
-func (x *OpenTrajectoryRequest) GetTaskId() string {
-	if x != nil {
-		return x.TaskId
-	}
-	return ""
-}
-
-func (x *OpenTrajectoryRequest) GetGroupId() string {
-	if x != nil {
-		return x.GroupId
-	}
-	return ""
-}
-
-func (x *OpenTrajectoryRequest) GetLabels() map[string]string {
-	if x != nil {
-		return x.Labels
+		return x.Description
 	}
 	return nil
 }
@@ -1031,7 +1762,7 @@ type OpenTrajectoryResponse struct {
 	// The token to present on every turn write. It is an opaque string. Empty
 	// when the trajectory is finished, in which case it can only be read.
 	WriteToken string `protobuf:"bytes,1,opt,name=write_token,json=writeToken,proto3" json:"write_token,omitempty"`
-	// The trajectory after the call, without extra data. num_turns tells a
+	// The trajectory after the call, without details. num_turns tells a
 	// restarted writer how much is stored.
 	Summary       *TrajectorySummary `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1040,7 +1771,7 @@ type OpenTrajectoryResponse struct {
 
 func (x *OpenTrajectoryResponse) Reset() {
 	*x = OpenTrajectoryResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[10]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1052,7 +1783,7 @@ func (x *OpenTrajectoryResponse) String() string {
 func (*OpenTrajectoryResponse) ProtoMessage() {}
 
 func (x *OpenTrajectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[10]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1065,7 +1796,7 @@ func (x *OpenTrajectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenTrajectoryResponse.ProtoReflect.Descriptor instead.
 func (*OpenTrajectoryResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{10}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *OpenTrajectoryResponse) GetWriteToken() string {
@@ -1098,7 +1829,7 @@ type AppendTurnRequest struct {
 
 func (x *AppendTurnRequest) Reset() {
 	*x = AppendTurnRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[11]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1110,7 +1841,7 @@ func (x *AppendTurnRequest) String() string {
 func (*AppendTurnRequest) ProtoMessage() {}
 
 func (x *AppendTurnRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[11]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1123,7 +1854,7 @@ func (x *AppendTurnRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendTurnRequest.ProtoReflect.Descriptor instead.
 func (*AppendTurnRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{11}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *AppendTurnRequest) GetRunId() string {
@@ -1164,7 +1895,7 @@ type AppendTurnResponse struct {
 
 func (x *AppendTurnResponse) Reset() {
 	*x = AppendTurnResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[12]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1176,7 +1907,7 @@ func (x *AppendTurnResponse) String() string {
 func (*AppendTurnResponse) ProtoMessage() {}
 
 func (x *AppendTurnResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[12]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1189,7 +1920,7 @@ func (x *AppendTurnResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendTurnResponse.ProtoReflect.Descriptor instead.
 func (*AppendTurnResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{12}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *AppendTurnResponse) GetNumTurns() int32 {
@@ -1216,7 +1947,7 @@ type TruncateTrajectoryRequest struct {
 
 func (x *TruncateTrajectoryRequest) Reset() {
 	*x = TruncateTrajectoryRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[13]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1228,7 +1959,7 @@ func (x *TruncateTrajectoryRequest) String() string {
 func (*TruncateTrajectoryRequest) ProtoMessage() {}
 
 func (x *TruncateTrajectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[13]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1241,7 +1972,7 @@ func (x *TruncateTrajectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TruncateTrajectoryRequest.ProtoReflect.Descriptor instead.
 func (*TruncateTrajectoryRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{13}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *TruncateTrajectoryRequest) GetRunId() string {
@@ -1282,7 +2013,7 @@ type TruncateTrajectoryResponse struct {
 
 func (x *TruncateTrajectoryResponse) Reset() {
 	*x = TruncateTrajectoryResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[14]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1294,7 +2025,7 @@ func (x *TruncateTrajectoryResponse) String() string {
 func (*TruncateTrajectoryResponse) ProtoMessage() {}
 
 func (x *TruncateTrajectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[14]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1307,7 +2038,7 @@ func (x *TruncateTrajectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TruncateTrajectoryResponse.ProtoReflect.Descriptor instead.
 func (*TruncateTrajectoryResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{14}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *TruncateTrajectoryResponse) GetNumTurns() int32 {
@@ -1337,7 +2068,7 @@ type RecordCheckpointRequest struct {
 
 func (x *RecordCheckpointRequest) Reset() {
 	*x = RecordCheckpointRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[15]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1349,7 +2080,7 @@ func (x *RecordCheckpointRequest) String() string {
 func (*RecordCheckpointRequest) ProtoMessage() {}
 
 func (x *RecordCheckpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[15]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1362,7 +2093,7 @@ func (x *RecordCheckpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordCheckpointRequest.ProtoReflect.Descriptor instead.
 func (*RecordCheckpointRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{15}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *RecordCheckpointRequest) GetRunId() string {
@@ -1408,7 +2139,7 @@ type RecordCheckpointResponse struct {
 
 func (x *RecordCheckpointResponse) Reset() {
 	*x = RecordCheckpointResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[16]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1420,7 +2151,7 @@ func (x *RecordCheckpointResponse) String() string {
 func (*RecordCheckpointResponse) ProtoMessage() {}
 
 func (x *RecordCheckpointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[16]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1433,7 +2164,7 @@ func (x *RecordCheckpointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordCheckpointResponse.ProtoReflect.Descriptor instead.
 func (*RecordCheckpointResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{16}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{23}
 }
 
 type FinishTrajectoryRequest struct {
@@ -1448,18 +2179,20 @@ type FinishTrajectoryRequest struct {
 	// Required. One of COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED.
 	Status TrajectoryStatus `protobuf:"varint,4,opt,name=status,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"status,omitempty"`
 	// The final numeric result. Leave it unset when there is none.
-	Score *float64 `protobuf:"fixed64,5,opt,name=score,proto3,oneof" json:"score,omitempty"`
+	TotalReward *float64 `protobuf:"fixed64,5,opt,name=total_reward,json=totalReward,proto3,oneof" json:"total_reward,omitempty"`
 	// Free-form reason for the status.
 	Outcome string `protobuf:"bytes,6,opt,name=outcome,proto3" json:"outcome,omitempty"`
-	// Opaque data to keep with the trajectory.
-	Extra         map[string][]byte `protobuf:"bytes,7,rep,name=extra,proto3" json:"extra,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Opaque data to keep with the trajectory. Each top-level key is set in
+	// the extra data of the description, replacing a stored key of the same
+	// name. Must not have the top-level key "rl_blocks".
+	Extra         *structpb.Struct `protobuf:"bytes,7,opt,name=extra,proto3" json:"extra,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FinishTrajectoryRequest) Reset() {
 	*x = FinishTrajectoryRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1471,7 +2204,7 @@ func (x *FinishTrajectoryRequest) String() string {
 func (*FinishTrajectoryRequest) ProtoMessage() {}
 
 func (x *FinishTrajectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1484,7 +2217,7 @@ func (x *FinishTrajectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishTrajectoryRequest.ProtoReflect.Descriptor instead.
 func (*FinishTrajectoryRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{17}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *FinishTrajectoryRequest) GetRunId() string {
@@ -1515,9 +2248,9 @@ func (x *FinishTrajectoryRequest) GetStatus() TrajectoryStatus {
 	return TrajectoryStatus_TRAJECTORY_STATUS_UNSPECIFIED
 }
 
-func (x *FinishTrajectoryRequest) GetScore() float64 {
-	if x != nil && x.Score != nil {
-		return *x.Score
+func (x *FinishTrajectoryRequest) GetTotalReward() float64 {
+	if x != nil && x.TotalReward != nil {
+		return *x.TotalReward
 	}
 	return 0
 }
@@ -1529,7 +2262,7 @@ func (x *FinishTrajectoryRequest) GetOutcome() string {
 	return ""
 }
 
-func (x *FinishTrajectoryRequest) GetExtra() map[string][]byte {
+func (x *FinishTrajectoryRequest) GetExtra() *structpb.Struct {
 	if x != nil {
 		return x.Extra
 	}
@@ -1538,7 +2271,7 @@ func (x *FinishTrajectoryRequest) GetExtra() map[string][]byte {
 
 type FinishTrajectoryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The stored summary, without extra data.
+	// The stored summary, without details.
 	Summary *TrajectorySummary `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
 	// True when the trajectory was already finished with this status and the
 	// call changed nothing.
@@ -1549,7 +2282,7 @@ type FinishTrajectoryResponse struct {
 
 func (x *FinishTrajectoryResponse) Reset() {
 	*x = FinishTrajectoryResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[18]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1561,7 +2294,7 @@ func (x *FinishTrajectoryResponse) String() string {
 func (*FinishTrajectoryResponse) ProtoMessage() {}
 
 func (x *FinishTrajectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[18]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1574,7 +2307,7 @@ func (x *FinishTrajectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishTrajectoryResponse.ProtoReflect.Descriptor instead.
 func (*FinishTrajectoryResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{18}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *FinishTrajectoryResponse) GetSummary() *TrajectorySummary {
@@ -1591,6 +2324,115 @@ func (x *FinishTrajectoryResponse) GetAlreadyFinished() bool {
 	return false
 }
 
+type UpdateMetricsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Required.
+	TrajectoryId string `protobuf:"bytes,2,opt,name=trajectory_id,json=trajectoryId,proto3" json:"trajectory_id,omitempty"`
+	// Required, with at least one key. Each top-level key replaces the stored
+	// key of the same name.
+	Metrics       *structpb.Struct `protobuf:"bytes,3,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateMetricsRequest) Reset() {
+	*x = UpdateMetricsRequest{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateMetricsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateMetricsRequest) ProtoMessage() {}
+
+func (x *UpdateMetricsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateMetricsRequest.ProtoReflect.Descriptor instead.
+func (*UpdateMetricsRequest) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *UpdateMetricsRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *UpdateMetricsRequest) GetTrajectoryId() string {
+	if x != nil {
+		return x.TrajectoryId
+	}
+	return ""
+}
+
+func (x *UpdateMetricsRequest) GetMetrics() *structpb.Struct {
+	if x != nil {
+		return x.Metrics
+	}
+	return nil
+}
+
+type UpdateMetricsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The trajectory after the call, without details.
+	Summary       *TrajectorySummary `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateMetricsResponse) Reset() {
+	*x = UpdateMetricsResponse{}
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateMetricsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateMetricsResponse) ProtoMessage() {}
+
+func (x *UpdateMetricsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateMetricsResponse.ProtoReflect.Descriptor instead.
+func (*UpdateMetricsResponse) Descriptor() ([]byte, []int) {
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *UpdateMetricsResponse) GetSummary() *TrajectorySummary {
+	if x != nil {
+		return x.Summary
+	}
+	return nil
+}
+
 type GetTrajectoryRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required.
@@ -1601,15 +2443,15 @@ type GetTrajectoryRequest struct {
 	FromTurn int32 `protobuf:"varint,3,opt,name=from_turn,json=fromTurn,proto3" json:"from_turn,omitempty"`
 	// Return the summary alone.
 	SummaryOnly bool `protobuf:"varint,4,opt,name=summary_only,json=summaryOnly,proto3" json:"summary_only,omitempty"`
-	// Include the summary's extra data.
-	IncludeExtra  bool `protobuf:"varint,5,opt,name=include_extra,json=includeExtra,proto3" json:"include_extra,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Include the details in the summary.
+	IncludeDetails bool `protobuf:"varint,5,opt,name=include_details,json=includeDetails,proto3" json:"include_details,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetTrajectoryRequest) Reset() {
 	*x = GetTrajectoryRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[19]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1621,7 +2463,7 @@ func (x *GetTrajectoryRequest) String() string {
 func (*GetTrajectoryRequest) ProtoMessage() {}
 
 func (x *GetTrajectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[19]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1634,7 +2476,7 @@ func (x *GetTrajectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrajectoryRequest.ProtoReflect.Descriptor instead.
 func (*GetTrajectoryRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{19}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetTrajectoryRequest) GetRunId() string {
@@ -1665,9 +2507,9 @@ func (x *GetTrajectoryRequest) GetSummaryOnly() bool {
 	return false
 }
 
-func (x *GetTrajectoryRequest) GetIncludeExtra() bool {
+func (x *GetTrajectoryRequest) GetIncludeDetails() bool {
 	if x != nil {
-		return x.IncludeExtra
+		return x.IncludeDetails
 	}
 	return false
 }
@@ -1687,7 +2529,7 @@ type GetTrajectoryResponse struct {
 
 func (x *GetTrajectoryResponse) Reset() {
 	*x = GetTrajectoryResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1699,7 +2541,7 @@ func (x *GetTrajectoryResponse) String() string {
 func (*GetTrajectoryResponse) ProtoMessage() {}
 
 func (x *GetTrajectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1712,7 +2554,7 @@ func (x *GetTrajectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrajectoryResponse.ProtoReflect.Descriptor instead.
 func (*GetTrajectoryResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{20}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *GetTrajectoryResponse) GetItem() isGetTrajectoryResponse_Item {
@@ -1768,16 +2610,16 @@ type GetSummariesRequest struct {
 	SampleKeys []string `protobuf:"bytes,3,rep,name=sample_keys,json=sampleKeys,proto3" json:"sample_keys,omitempty"`
 	// When not empty, only trajectories in one of these statuses are returned.
 	Statuses []TrajectoryStatus `protobuf:"varint,4,rep,packed,name=statuses,proto3,enum=rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus" json:"statuses,omitempty"`
-	// Include the extra data, which can be large. A response too large to
-	// send gives RESOURCE_EXHAUSTED.
-	IncludeExtra  bool `protobuf:"varint,5,opt,name=include_extra,json=includeExtra,proto3" json:"include_extra,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Include the details, which can be large. A response too large to send
+	// gives RESOURCE_EXHAUSTED.
+	IncludeDetails bool `protobuf:"varint,5,opt,name=include_details,json=includeDetails,proto3" json:"include_details,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetSummariesRequest) Reset() {
 	*x = GetSummariesRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[21]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1789,7 +2631,7 @@ func (x *GetSummariesRequest) String() string {
 func (*GetSummariesRequest) ProtoMessage() {}
 
 func (x *GetSummariesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[21]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1802,7 +2644,7 @@ func (x *GetSummariesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSummariesRequest.ProtoReflect.Descriptor instead.
 func (*GetSummariesRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{21}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *GetSummariesRequest) GetRunId() string {
@@ -1833,9 +2675,9 @@ func (x *GetSummariesRequest) GetStatuses() []TrajectoryStatus {
 	return nil
 }
 
-func (x *GetSummariesRequest) GetIncludeExtra() bool {
+func (x *GetSummariesRequest) GetIncludeDetails() bool {
 	if x != nil {
-		return x.IncludeExtra
+		return x.IncludeDetails
 	}
 	return false
 }
@@ -1858,7 +2700,7 @@ type GetSummariesResponse struct {
 
 func (x *GetSummariesResponse) Reset() {
 	*x = GetSummariesResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[22]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1870,7 +2712,7 @@ func (x *GetSummariesResponse) String() string {
 func (*GetSummariesResponse) ProtoMessage() {}
 
 func (x *GetSummariesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[22]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1883,7 +2725,7 @@ func (x *GetSummariesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSummariesResponse.ProtoReflect.Descriptor instead.
 func (*GetSummariesResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{22}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *GetSummariesResponse) GetSummaries() []*TrajectorySummary {
@@ -1931,7 +2773,7 @@ type ListTrajectoriesRequest struct {
 
 func (x *ListTrajectoriesRequest) Reset() {
 	*x = ListTrajectoriesRequest{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[23]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1943,7 +2785,7 @@ func (x *ListTrajectoriesRequest) String() string {
 func (*ListTrajectoriesRequest) ProtoMessage() {}
 
 func (x *ListTrajectoriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[23]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1956,7 +2798,7 @@ func (x *ListTrajectoriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTrajectoriesRequest.ProtoReflect.Descriptor instead.
 func (*ListTrajectoriesRequest) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{23}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ListTrajectoriesRequest) GetRunId() string {
@@ -2010,7 +2852,7 @@ func (x *ListTrajectoriesRequest) GetPageToken() string {
 
 type ListTrajectoriesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The trajectories of this page, without extra data. The order is the
+	// The trajectories of this page, without details. The order is the
 	// implementation's choice.
 	Summaries []*TrajectorySummary `protobuf:"bytes,1,rep,name=summaries,proto3" json:"summaries,omitempty"`
 	// An opaque string. Empty on the last page.
@@ -2021,7 +2863,7 @@ type ListTrajectoriesResponse struct {
 
 func (x *ListTrajectoriesResponse) Reset() {
 	*x = ListTrajectoriesResponse{}
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[24]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2033,7 +2875,7 @@ func (x *ListTrajectoriesResponse) String() string {
 func (*ListTrajectoriesResponse) ProtoMessage() {}
 
 func (x *ListTrajectoriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[24]
+	mi := &file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2046,7 +2888,7 @@ func (x *ListTrajectoriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTrajectoriesResponse.ProtoReflect.Descriptor instead.
 func (*ListTrajectoriesResponse) Descriptor() ([]byte, []int) {
-	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{24}
+	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ListTrajectoriesResponse) GetSummaries() []*TrajectorySummary {
@@ -2067,109 +2909,153 @@ var File_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto protoreflect
 
 const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = "" +
 	"\n" +
-	":rl_blocks/trajectory_store/v1alpha1/trajectory_store.proto\x12#rl_blocks.trajectory_store.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\"L\n" +
-	"\bToolCall\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
-	"\targuments\x18\x03 \x01(\tR\targuments\"\xbb\x01\n" +
-	"\aMessage\x12\x12\n" +
-	"\x04role\x18\x01 \x01(\tR\x04role\x12\x18\n" +
-	"\acontent\x18\x02 \x01(\tR\acontent\x12L\n" +
+	":rl_blocks/trajectory_store/v1alpha1/trajectory_store.proto\x12#rl_blocks.trajectory_store.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n" +
+	"\vImageSource\x12\x1d\n" +
 	"\n" +
-	"tool_calls\x18\x03 \x03(\v2-.rl_blocks.trajectory_store.v1alpha1.ToolCallR\ttoolCalls\x12 \n" +
-	"\ftool_call_id\x18\x04 \x01(\tR\n" +
-	"toolCallId\x12\x12\n" +
-	"\x04name\x18\x05 \x01(\tR\x04name\"x\n" +
-	"\x05Usage\x12#\n" +
-	"\rprompt_tokens\x18\x01 \x01(\x05R\fpromptTokens\x12+\n" +
-	"\x11completion_tokens\x18\x02 \x01(\x05R\x10completionTokens\x12\x1d\n" +
+	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"y\n" +
+	"\vAudioSource\x12\x1d\n" +
 	"\n" +
-	"latency_ms\x18\x03 \x01(\x03R\tlatencyMs\"\xb2\x01\n" +
-	"\vTokenRecord\x12(\n" +
-	"\x10input_prefix_len\x18\x01 \x01(\x05R\x0einputPrefixLen\x12&\n" +
-	"\x0finput_token_ids\x18\x02 \x03(\x05R\rinputTokenIds\x12(\n" +
-	"\x10output_token_ids\x18\x03 \x03(\x05R\x0eoutputTokenIds\x12'\n" +
-	"\x0foutput_logprobs\x18\x04 \x03(\x02R\x0eoutputLogprobs\"\xd9\x04\n" +
+	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12&\n" +
+	"\fduration_sec\x18\x03 \x01(\x01H\x00R\vdurationSec\x88\x01\x01B\x0f\n" +
+	"\r_duration_sec\"\xbf\x01\n" +
+	"\vContentPart\x12\x14\n" +
+	"\x04text\x18\x01 \x01(\tH\x00R\x04text\x12H\n" +
+	"\x05image\x18\x02 \x01(\v20.rl_blocks.trajectory_store.v1alpha1.ImageSourceH\x00R\x05image\x12H\n" +
+	"\x05audio\x18\x03 \x01(\v20.rl_blocks.trajectory_store.v1alpha1.AudioSourceH\x00R\x05audioB\x06\n" +
+	"\x04part\"e\n" +
+	"\aContent\x12\x12\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\x12F\n" +
+	"\x05parts\x18\x02 \x03(\v20.rl_blocks.trajectory_store.v1alpha1.ContentPartR\x05parts\"\xb7\x01\n" +
+	"\bToolCall\x12 \n" +
+	"\ftool_call_id\x18\x01 \x01(\tR\n" +
+	"toolCallId\x12#\n" +
+	"\rfunction_name\x18\x02 \x01(\tR\ffunctionName\x125\n" +
+	"\targuments\x18\x03 \x01(\v2\x17.google.protobuf.StructR\targuments\x12-\n" +
+	"\x05extra\x18\x04 \x01(\v2\x17.google.protobuf.StructR\x05extra\"\xb3\x01\n" +
+	"\x15SubagentTrajectoryRef\x12#\n" +
+	"\rtrajectory_id\x18\x01 \x01(\tR\ftrajectoryId\x12'\n" +
+	"\x0ftrajectory_path\x18\x02 \x01(\tR\x0etrajectoryPath\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x03 \x01(\tR\tsessionId\x12-\n" +
+	"\x05extra\x18\x04 \x01(\v2\x17.google.protobuf.StructR\x05extra\"\xa4\x02\n" +
+	"\x11ObservationResult\x12$\n" +
+	"\x0esource_call_id\x18\x01 \x01(\tR\fsourceCallId\x12F\n" +
+	"\acontent\x18\x02 \x01(\v2,.rl_blocks.trajectory_store.v1alpha1.ContentR\acontent\x12r\n" +
+	"\x17subagent_trajectory_ref\x18\x03 \x03(\v2:.rl_blocks.trajectory_store.v1alpha1.SubagentTrajectoryRefR\x15subagentTrajectoryRef\x12-\n" +
+	"\x05extra\x18\x04 \x01(\v2\x17.google.protobuf.StructR\x05extra\"\xf3\x02\n" +
+	"\aMetrics\x12(\n" +
+	"\rprompt_tokens\x18\x01 \x01(\x05H\x00R\fpromptTokens\x88\x01\x01\x120\n" +
+	"\x11completion_tokens\x18\x02 \x01(\x05H\x01R\x10completionTokens\x88\x01\x01\x12(\n" +
+	"\rcached_tokens\x18\x03 \x01(\x05H\x02R\fcachedTokens\x88\x01\x01\x12\x1e\n" +
+	"\bcost_usd\x18\x04 \x01(\x01H\x03R\acostUsd\x88\x01\x01\x120\n" +
+	"\x14completion_token_ids\x18\x05 \x03(\x05R\x12completionTokenIds\x12\x1a\n" +
+	"\blogprobs\x18\x06 \x03(\x01R\blogprobs\x12-\n" +
+	"\x05extra\x18\a \x01(\v2\x17.google.protobuf.StructR\x05extraB\x10\n" +
+	"\x0e_prompt_tokensB\x14\n" +
+	"\x12_completion_tokensB\x10\n" +
+	"\x0e_cached_tokensB\v\n" +
+	"\t_cost_usd\"\xd8\a\n" +
+	"\x04Step\x12\x17\n" +
+	"\astep_id\x18\x01 \x01(\x05R\x06stepId\x128\n" +
+	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12G\n" +
+	"\x06source\x18\x03 \x01(\x0e2/.rl_blocks.trajectory_store.v1alpha1.StepSourceR\x06source\x12F\n" +
+	"\amessage\x18\x04 \x01(\v2,.rl_blocks.trajectory_store.v1alpha1.ContentR\amessage\x12\x1d\n" +
+	"\n" +
+	"model_name\x18\x05 \x01(\tR\tmodelName\x126\n" +
+	"\x16reasoning_effort_label\x18\x06 \x01(\tH\x00R\x14reasoningEffortLabel\x126\n" +
+	"\x16reasoning_effort_score\x18\a \x01(\x01H\x00R\x14reasoningEffortScore\x12+\n" +
+	"\x11reasoning_content\x18\b \x01(\tR\x10reasoningContent\x12L\n" +
+	"\n" +
+	"tool_calls\x18\t \x03(\v2-.rl_blocks.trajectory_store.v1alpha1.ToolCallR\ttoolCalls\x12F\n" +
+	"\ametrics\x18\n" +
+	" \x01(\v2,.rl_blocks.trajectory_store.v1alpha1.MetricsR\ametrics\x12)\n" +
+	"\x0ellm_call_count\x18\v \x01(\x05H\x01R\fllmCallCount\x88\x01\x01\x12/\n" +
+	"\x11is_copied_context\x18\f \x01(\bH\x02R\x0fisCopiedContext\x88\x01\x01\x12-\n" +
+	"\x05extra\x18\r \x01(\v2\x17.google.protobuf.StructR\x05extra\x12%\n" +
+	"\x0epolicy_version\x18\x0e \x01(\tR\rpolicyVersion\x12\x1b\n" +
+	"\x06reward\x18\x0f \x01(\x01H\x03R\x06reward\x88\x01\x01\x12\x17\n" +
+	"\x04done\x18\x10 \x01(\bH\x04R\x04done\x88\x01\x01\x12*\n" +
+	"\x11prompt_prefix_len\x18\x11 \x01(\x05R\x0fpromptPrefixLen\x125\n" +
+	"\x17prompt_suffix_token_ids\x18\x12 \x03(\x05R\x14promptSuffixTokenIdsB\x12\n" +
+	"\x10reasoning_effortB\x11\n" +
+	"\x0f_llm_call_countB\x14\n" +
+	"\x12_is_copied_contextB\t\n" +
+	"\a_rewardB\a\n" +
+	"\x05_done\"\xec\x01\n" +
 	"\x04Turn\x12\x14\n" +
-	"\x05index\x18\x01 \x01(\x05R\x05index\x12S\n" +
-	"\x0einput_messages\x18\x02 \x03(\v2,.rl_blocks.trajectory_store.v1alpha1.MessageR\rinputMessages\x12D\n" +
-	"\x06output\x18\x03 \x01(\v2,.rl_blocks.trajectory_store.v1alpha1.MessageR\x06output\x12\x14\n" +
-	"\x05model\x18\x04 \x01(\tR\x05model\x12@\n" +
-	"\x05usage\x18\x05 \x01(\v2*.rl_blocks.trajectory_store.v1alpha1.UsageR\x05usage\x12\x14\n" +
-	"\x05error\x18\x06 \x01(\tR\x05error\x12H\n" +
-	"\x06tokens\x18\a \x01(\v20.rl_blocks.trajectory_store.v1alpha1.TokenRecordR\x06tokens\x12%\n" +
-	"\x0epolicy_version\x18\b \x01(\tR\rpolicyVersion\x12J\n" +
-	"\x05extra\x18\t \x03(\v24.rl_blocks.trajectory_store.v1alpha1.Turn.ExtraEntryR\x05extra\x12;\n" +
-	"\vcreate_time\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"createTime\x1a8\n" +
+	"\x05index\x18\x01 \x01(\x05R\x05index\x12P\n" +
+	"\aresults\x18\x02 \x03(\v26.rl_blocks.trajectory_store.v1alpha1.ObservationResultR\aresults\x12?\n" +
+	"\x05steps\x18\x03 \x03(\v2).rl_blocks.trajectory_store.v1alpha1.StepR\x05steps\x12;\n" +
+	"\vcreate_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"createTime\"\xc7\x01\n" +
+	"\x05Agent\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
-	"ExtraEntry\x12\x10\n" +
+	"model_name\x18\x03 \x01(\tR\tmodelName\x12B\n" +
+	"\x10tool_definitions\x18\x04 \x03(\v2\x17.google.protobuf.StructR\x0ftoolDefinitions\x12-\n" +
+	"\x05extra\x18\x05 \x01(\v2\x17.google.protobuf.StructR\x05extra\"\xb5\x04\n" +
+	"\x15TrajectoryDescription\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"sample_key\x18\x02 \x01(\tR\tsampleKey\x12\x17\n" +
+	"\atask_id\x18\x03 \x01(\tR\x06taskId\x12\x19\n" +
+	"\bgroup_id\x18\x04 \x01(\tR\agroupId\x12$\n" +
+	"\vgroup_index\x18\x05 \x01(\x05H\x00R\n" +
+	"groupIndex\x88\x01\x01\x12\x18\n" +
+	"\aattempt\x18\x06 \x01(\x05R\aattempt\x12^\n" +
+	"\x06labels\x18\a \x03(\v2F.rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.LabelsEntryR\x06labels\x128\n" +
+	"\x18continued_trajectory_ref\x18\b \x01(\tR\x16continuedTrajectoryRef\x12@\n" +
+	"\x05agent\x18\t \x01(\v2*.rl_blocks.trajectory_store.v1alpha1.AgentR\x05agent\x12\x14\n" +
+	"\x05notes\x18\n" +
+	" \x01(\tR\x05notes\x12-\n" +
+	"\x05extra\x18\v \x01(\v2\x17.google.protobuf.StructR\x05extra\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x84\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0e\n" +
+	"\f_group_index\"\x84\x01\n" +
 	"\n" +
 	"Checkpoint\x12\x1b\n" +
 	"\tnum_turns\x18\x01 \x01(\x05R\bnumTurns\x12\x1c\n" +
 	"\treference\x18\x02 \x01(\tR\treference\x12;\n" +
 	"\vcreate_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"createTime\"\xb5\b\n" +
+	"createTime\"\xfa\x06\n" +
 	"\x11TrajectorySummary\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
-	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1d\n" +
-	"\n" +
-	"sample_key\x18\x03 \x01(\tR\tsampleKey\x12\x17\n" +
-	"\atask_id\x18\x04 \x01(\tR\x06taskId\x12\x19\n" +
-	"\bgroup_id\x18\x05 \x01(\tR\agroupId\x12Z\n" +
-	"\x06labels\x18\x06 \x03(\v2B.rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.LabelsEntryR\x06labels\x12M\n" +
-	"\x06status\x18\a \x01(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\x06status\x12\x19\n" +
-	"\x05score\x18\b \x01(\x01H\x00R\x05score\x88\x01\x01\x12\x18\n" +
-	"\aoutcome\x18\t \x01(\tR\aoutcome\x12\x1b\n" +
-	"\tnum_turns\x18\n" +
-	" \x01(\x05R\bnumTurns\x120\n" +
-	"\x14first_policy_version\x18\v \x01(\tR\x12firstPolicyVersion\x12.\n" +
-	"\x13last_policy_version\x18\f \x01(\tR\x11lastPolicyVersion\x122\n" +
-	"\x15mixed_policy_versions\x18\r \x01(\bR\x13mixedPolicyVersions\x12\x1c\n" +
-	"\ttakeovers\x18\x0e \x01(\x05R\ttakeovers\x12Q\n" +
-	"\vcheckpoints\x18\x0f \x03(\v2/.rl_blocks.trajectory_store.v1alpha1.CheckpointR\vcheckpoints\x12W\n" +
-	"\x05extra\x18\x10 \x03(\v2A.rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.ExtraEntryR\x05extra\x12;\n" +
-	"\vcreate_time\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\\\n" +
+	"\vdescription\x18\x03 \x01(\v2:.rl_blocks.trajectory_store.v1alpha1.TrajectoryDescriptionR\vdescription\x12M\n" +
+	"\x06status\x18\x04 \x01(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\x06status\x12&\n" +
+	"\ftotal_reward\x18\x05 \x01(\x01H\x00R\vtotalReward\x88\x01\x01\x12\x18\n" +
+	"\aoutcome\x18\x06 \x01(\tR\aoutcome\x12\x1b\n" +
+	"\tnum_turns\x18\a \x01(\x05R\bnumTurns\x12\x1b\n" +
+	"\tnum_steps\x18\b \x01(\x05R\bnumSteps\x120\n" +
+	"\x14first_policy_version\x18\t \x01(\tR\x12firstPolicyVersion\x12.\n" +
+	"\x13last_policy_version\x18\n" +
+	" \x01(\tR\x11lastPolicyVersion\x122\n" +
+	"\x15mixed_policy_versions\x18\v \x01(\bR\x13mixedPolicyVersions\x12\x1c\n" +
+	"\ttakeovers\x18\f \x01(\x05R\ttakeovers\x12Q\n" +
+	"\vcheckpoints\x18\r \x03(\v2/.rl_blocks.trajectory_store.v1alpha1.CheckpointR\vcheckpoints\x121\n" +
+	"\ametrics\x18\x0e \x01(\v2\x17.google.protobuf.StructR\ametrics\x12;\n" +
+	"\vcreate_time\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"createTime\x12;\n" +
-	"\vupdate_time\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"\vupdate_time\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"updateTime\x12;\n" +
-	"\vfinish_time\x18\x13 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"finishTime\x1a9\n" +
-	"\vLabelsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a8\n" +
-	"\n" +
-	"ExtraEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01B\b\n" +
-	"\x06_score\"\xc9\x02\n" +
+	"\vfinish_time\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"finishTimeB\x0f\n" +
+	"\r_total_reward\"\xb5\x01\n" +
 	"\x19RegisterTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
-	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1d\n" +
-	"\n" +
-	"sample_key\x18\x03 \x01(\tR\tsampleKey\x12\x17\n" +
-	"\atask_id\x18\x04 \x01(\tR\x06taskId\x12\x19\n" +
-	"\bgroup_id\x18\x05 \x01(\tR\agroupId\x12b\n" +
-	"\x06labels\x18\x06 \x03(\v2J.rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest.LabelsEntryR\x06labels\x1a9\n" +
-	"\vLabelsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"n\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\\\n" +
+	"\vdescription\x18\x03 \x01(\v2:.rl_blocks.trajectory_store.v1alpha1.TrajectoryDescriptionR\vdescription\"n\n" +
 	"\x1aRegisterTrajectoryResponse\x12P\n" +
-	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\"\xc1\x02\n" +
+	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\"\xb1\x01\n" +
 	"\x15OpenTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
-	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1d\n" +
-	"\n" +
-	"sample_key\x18\x03 \x01(\tR\tsampleKey\x12\x17\n" +
-	"\atask_id\x18\x04 \x01(\tR\x06taskId\x12\x19\n" +
-	"\bgroup_id\x18\x05 \x01(\tR\agroupId\x12^\n" +
-	"\x06labels\x18\x06 \x03(\v2F.rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.LabelsEntryR\x06labels\x1a9\n" +
-	"\vLabelsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8b\x01\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\\\n" +
+	"\vdescription\x18\x03 \x01(\v2:.rl_blocks.trajectory_store.v1alpha1.TrajectoryDescriptionR\vdescription\"\x8b\x01\n" +
 	"\x16OpenTrajectoryResponse\x12\x1f\n" +
 	"\vwrite_token\x18\x01 \x01(\tR\n" +
 	"writeToken\x12P\n" +
@@ -2197,41 +3083,43 @@ const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = 
 	"writeToken\x12\x1b\n" +
 	"\tnum_turns\x18\x04 \x01(\x05R\bnumTurns\x12\x1c\n" +
 	"\treference\x18\x05 \x01(\tR\treference\"\x1a\n" +
-	"\x18RecordCheckpointResponse\"\x9d\x03\n" +
+	"\x18RecordCheckpointResponse\"\xc7\x02\n" +
 	"\x17FinishTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
 	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1f\n" +
 	"\vwrite_token\x18\x03 \x01(\tR\n" +
 	"writeToken\x12M\n" +
-	"\x06status\x18\x04 \x01(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\x06status\x12\x19\n" +
-	"\x05score\x18\x05 \x01(\x01H\x00R\x05score\x88\x01\x01\x12\x18\n" +
-	"\aoutcome\x18\x06 \x01(\tR\aoutcome\x12]\n" +
-	"\x05extra\x18\a \x03(\v2G.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.ExtraEntryR\x05extra\x1a8\n" +
-	"\n" +
-	"ExtraEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01B\b\n" +
-	"\x06_score\"\x97\x01\n" +
+	"\x06status\x18\x04 \x01(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\x06status\x12&\n" +
+	"\ftotal_reward\x18\x05 \x01(\x01H\x00R\vtotalReward\x88\x01\x01\x12\x18\n" +
+	"\aoutcome\x18\x06 \x01(\tR\aoutcome\x12-\n" +
+	"\x05extra\x18\a \x01(\v2\x17.google.protobuf.StructR\x05extraB\x0f\n" +
+	"\r_total_reward\"\x97\x01\n" +
 	"\x18FinishTrajectoryResponse\x12P\n" +
 	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\x12)\n" +
-	"\x10already_finished\x18\x02 \x01(\bR\x0falreadyFinished\"\xb7\x01\n" +
+	"\x10already_finished\x18\x02 \x01(\bR\x0falreadyFinished\"\x85\x01\n" +
+	"\x14UpdateMetricsRequest\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
+	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x121\n" +
+	"\ametrics\x18\x03 \x01(\v2\x17.google.protobuf.StructR\ametrics\"i\n" +
+	"\x15UpdateMetricsResponse\x12P\n" +
+	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\asummary\"\xbb\x01\n" +
 	"\x14GetTrajectoryRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12#\n" +
 	"\rtrajectory_id\x18\x02 \x01(\tR\ftrajectoryId\x12\x1b\n" +
 	"\tfrom_turn\x18\x03 \x01(\x05R\bfromTurn\x12!\n" +
-	"\fsummary_only\x18\x04 \x01(\bR\vsummaryOnly\x12#\n" +
-	"\rinclude_extra\x18\x05 \x01(\bR\fincludeExtra\"\xb4\x01\n" +
+	"\fsummary_only\x18\x04 \x01(\bR\vsummaryOnly\x12'\n" +
+	"\x0finclude_details\x18\x05 \x01(\bR\x0eincludeDetails\"\xb4\x01\n" +
 	"\x15GetTrajectoryResponse\x12R\n" +
 	"\asummary\x18\x01 \x01(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryH\x00R\asummary\x12?\n" +
 	"\x04turn\x18\x02 \x01(\v2).rl_blocks.trajectory_store.v1alpha1.TurnH\x00R\x04turnB\x06\n" +
-	"\x04item\"\xec\x01\n" +
+	"\x04item\"\xf0\x01\n" +
 	"\x13GetSummariesRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12%\n" +
 	"\x0etrajectory_ids\x18\x02 \x03(\tR\rtrajectoryIds\x12\x1f\n" +
 	"\vsample_keys\x18\x03 \x03(\tR\n" +
 	"sampleKeys\x12Q\n" +
-	"\bstatuses\x18\x04 \x03(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\bstatuses\x12#\n" +
-	"\rinclude_extra\x18\x05 \x01(\bR\fincludeExtra\"\xd2\x01\n" +
+	"\bstatuses\x18\x04 \x03(\x0e25.rl_blocks.trajectory_store.v1alpha1.TrajectoryStatusR\bstatuses\x12'\n" +
+	"\x0finclude_details\x18\x05 \x01(\bR\x0eincludeDetails\"\xd2\x01\n" +
 	"\x14GetSummariesResponse\x12T\n" +
 	"\tsummaries\x18\x01 \x03(\v26.rl_blocks.trajectory_store.v1alpha1.TrajectorySummaryR\tsummaries\x124\n" +
 	"\x16missing_trajectory_ids\x18\x02 \x03(\tR\x14missingTrajectoryIds\x12.\n" +
@@ -2258,8 +3146,13 @@ const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = 
 	"\x1bTRAJECTORY_STATUS_COMPLETED\x10\x03\x12\x1f\n" +
 	"\x1bTRAJECTORY_STATUS_TRUNCATED\x10\x04\x12\"\n" +
 	"\x1eTRAJECTORY_STATUS_INFRA_FAILED\x10\x05\x12\x1f\n" +
-	"\x1bTRAJECTORY_STATUS_CANCELLED\x10\x062\x93\n" +
+	"\x1bTRAJECTORY_STATUS_CANCELLED\x10\x06*n\n" +
 	"\n" +
+	"StepSource\x12\x1b\n" +
+	"\x17STEP_SOURCE_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12STEP_SOURCE_SYSTEM\x10\x01\x12\x14\n" +
+	"\x10STEP_SOURCE_USER\x10\x02\x12\x15\n" +
+	"\x11STEP_SOURCE_AGENT\x10\x032\x9c\v\n" +
 	"\x0fTrajectoryStore\x12\x95\x01\n" +
 	"\x12RegisterTrajectory\x12>.rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest\x1a?.rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse\x12\x89\x01\n" +
 	"\x0eOpenTrajectory\x12:.rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest\x1a;.rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse\x12}\n" +
@@ -2267,7 +3160,8 @@ const file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc = 
 	"AppendTurn\x126.rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest\x1a7.rl_blocks.trajectory_store.v1alpha1.AppendTurnResponse\x12\x95\x01\n" +
 	"\x12TruncateTrajectory\x12>.rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryRequest\x1a?.rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryResponse\x12\x8f\x01\n" +
 	"\x10RecordCheckpoint\x12<.rl_blocks.trajectory_store.v1alpha1.RecordCheckpointRequest\x1a=.rl_blocks.trajectory_store.v1alpha1.RecordCheckpointResponse\x12\x8f\x01\n" +
-	"\x10FinishTrajectory\x12<.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest\x1a=.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse\x12\x88\x01\n" +
+	"\x10FinishTrajectory\x12<.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest\x1a=.rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse\x12\x86\x01\n" +
+	"\rUpdateMetrics\x129.rl_blocks.trajectory_store.v1alpha1.UpdateMetricsRequest\x1a:.rl_blocks.trajectory_store.v1alpha1.UpdateMetricsResponse\x12\x88\x01\n" +
 	"\rGetTrajectory\x129.rl_blocks.trajectory_store.v1alpha1.GetTrajectoryRequest\x1a:.rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse0\x01\x12\x83\x01\n" +
 	"\fGetSummaries\x128.rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest\x1a9.rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse\x12\x8f\x01\n" +
 	"\x10ListTrajectories\x12<.rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest\x1a=.rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponseBTZRgithub.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1;trajectorystorev1alpha1b\x06proto3"
@@ -2284,98 +3178,125 @@ func file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescGZIP
 	return file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDescData
 }
 
-var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_goTypes = []any{
 	(TrajectoryStatus)(0),              // 0: rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
-	(*ToolCall)(nil),                   // 1: rl_blocks.trajectory_store.v1alpha1.ToolCall
-	(*Message)(nil),                    // 2: rl_blocks.trajectory_store.v1alpha1.Message
-	(*Usage)(nil),                      // 3: rl_blocks.trajectory_store.v1alpha1.Usage
-	(*TokenRecord)(nil),                // 4: rl_blocks.trajectory_store.v1alpha1.TokenRecord
-	(*Turn)(nil),                       // 5: rl_blocks.trajectory_store.v1alpha1.Turn
-	(*Checkpoint)(nil),                 // 6: rl_blocks.trajectory_store.v1alpha1.Checkpoint
-	(*TrajectorySummary)(nil),          // 7: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	(*RegisterTrajectoryRequest)(nil),  // 8: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest
-	(*RegisterTrajectoryResponse)(nil), // 9: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse
-	(*OpenTrajectoryRequest)(nil),      // 10: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest
-	(*OpenTrajectoryResponse)(nil),     // 11: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse
-	(*AppendTurnRequest)(nil),          // 12: rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest
-	(*AppendTurnResponse)(nil),         // 13: rl_blocks.trajectory_store.v1alpha1.AppendTurnResponse
-	(*TruncateTrajectoryRequest)(nil),  // 14: rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryRequest
-	(*TruncateTrajectoryResponse)(nil), // 15: rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryResponse
-	(*RecordCheckpointRequest)(nil),    // 16: rl_blocks.trajectory_store.v1alpha1.RecordCheckpointRequest
-	(*RecordCheckpointResponse)(nil),   // 17: rl_blocks.trajectory_store.v1alpha1.RecordCheckpointResponse
-	(*FinishTrajectoryRequest)(nil),    // 18: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest
-	(*FinishTrajectoryResponse)(nil),   // 19: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse
-	(*GetTrajectoryRequest)(nil),       // 20: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryRequest
-	(*GetTrajectoryResponse)(nil),      // 21: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse
-	(*GetSummariesRequest)(nil),        // 22: rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest
-	(*GetSummariesResponse)(nil),       // 23: rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse
-	(*ListTrajectoriesRequest)(nil),    // 24: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest
-	(*ListTrajectoriesResponse)(nil),   // 25: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse
-	nil,                                // 26: rl_blocks.trajectory_store.v1alpha1.Turn.ExtraEntry
-	nil,                                // 27: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.LabelsEntry
-	nil,                                // 28: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.ExtraEntry
-	nil,                                // 29: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest.LabelsEntry
-	nil,                                // 30: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.LabelsEntry
-	nil,                                // 31: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.ExtraEntry
-	nil,                                // 32: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.LabelsEntry
-	(*timestamppb.Timestamp)(nil),      // 33: google.protobuf.Timestamp
+	(StepSource)(0),                    // 1: rl_blocks.trajectory_store.v1alpha1.StepSource
+	(*ImageSource)(nil),                // 2: rl_blocks.trajectory_store.v1alpha1.ImageSource
+	(*AudioSource)(nil),                // 3: rl_blocks.trajectory_store.v1alpha1.AudioSource
+	(*ContentPart)(nil),                // 4: rl_blocks.trajectory_store.v1alpha1.ContentPart
+	(*Content)(nil),                    // 5: rl_blocks.trajectory_store.v1alpha1.Content
+	(*ToolCall)(nil),                   // 6: rl_blocks.trajectory_store.v1alpha1.ToolCall
+	(*SubagentTrajectoryRef)(nil),      // 7: rl_blocks.trajectory_store.v1alpha1.SubagentTrajectoryRef
+	(*ObservationResult)(nil),          // 8: rl_blocks.trajectory_store.v1alpha1.ObservationResult
+	(*Metrics)(nil),                    // 9: rl_blocks.trajectory_store.v1alpha1.Metrics
+	(*Step)(nil),                       // 10: rl_blocks.trajectory_store.v1alpha1.Step
+	(*Turn)(nil),                       // 11: rl_blocks.trajectory_store.v1alpha1.Turn
+	(*Agent)(nil),                      // 12: rl_blocks.trajectory_store.v1alpha1.Agent
+	(*TrajectoryDescription)(nil),      // 13: rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription
+	(*Checkpoint)(nil),                 // 14: rl_blocks.trajectory_store.v1alpha1.Checkpoint
+	(*TrajectorySummary)(nil),          // 15: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	(*RegisterTrajectoryRequest)(nil),  // 16: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest
+	(*RegisterTrajectoryResponse)(nil), // 17: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse
+	(*OpenTrajectoryRequest)(nil),      // 18: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest
+	(*OpenTrajectoryResponse)(nil),     // 19: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse
+	(*AppendTurnRequest)(nil),          // 20: rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest
+	(*AppendTurnResponse)(nil),         // 21: rl_blocks.trajectory_store.v1alpha1.AppendTurnResponse
+	(*TruncateTrajectoryRequest)(nil),  // 22: rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryRequest
+	(*TruncateTrajectoryResponse)(nil), // 23: rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryResponse
+	(*RecordCheckpointRequest)(nil),    // 24: rl_blocks.trajectory_store.v1alpha1.RecordCheckpointRequest
+	(*RecordCheckpointResponse)(nil),   // 25: rl_blocks.trajectory_store.v1alpha1.RecordCheckpointResponse
+	(*FinishTrajectoryRequest)(nil),    // 26: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest
+	(*FinishTrajectoryResponse)(nil),   // 27: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse
+	(*UpdateMetricsRequest)(nil),       // 28: rl_blocks.trajectory_store.v1alpha1.UpdateMetricsRequest
+	(*UpdateMetricsResponse)(nil),      // 29: rl_blocks.trajectory_store.v1alpha1.UpdateMetricsResponse
+	(*GetTrajectoryRequest)(nil),       // 30: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryRequest
+	(*GetTrajectoryResponse)(nil),      // 31: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse
+	(*GetSummariesRequest)(nil),        // 32: rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest
+	(*GetSummariesResponse)(nil),       // 33: rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse
+	(*ListTrajectoriesRequest)(nil),    // 34: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest
+	(*ListTrajectoriesResponse)(nil),   // 35: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse
+	nil,                                // 36: rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.LabelsEntry
+	nil,                                // 37: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.LabelsEntry
+	(*structpb.Struct)(nil),            // 38: google.protobuf.Struct
+	(*timestamppb.Timestamp)(nil),      // 39: google.protobuf.Timestamp
 }
 var file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_depIdxs = []int32{
-	1,  // 0: rl_blocks.trajectory_store.v1alpha1.Message.tool_calls:type_name -> rl_blocks.trajectory_store.v1alpha1.ToolCall
-	2,  // 1: rl_blocks.trajectory_store.v1alpha1.Turn.input_messages:type_name -> rl_blocks.trajectory_store.v1alpha1.Message
-	2,  // 2: rl_blocks.trajectory_store.v1alpha1.Turn.output:type_name -> rl_blocks.trajectory_store.v1alpha1.Message
-	3,  // 3: rl_blocks.trajectory_store.v1alpha1.Turn.usage:type_name -> rl_blocks.trajectory_store.v1alpha1.Usage
-	4,  // 4: rl_blocks.trajectory_store.v1alpha1.Turn.tokens:type_name -> rl_blocks.trajectory_store.v1alpha1.TokenRecord
-	26, // 5: rl_blocks.trajectory_store.v1alpha1.Turn.extra:type_name -> rl_blocks.trajectory_store.v1alpha1.Turn.ExtraEntry
-	33, // 6: rl_blocks.trajectory_store.v1alpha1.Turn.create_time:type_name -> google.protobuf.Timestamp
-	33, // 7: rl_blocks.trajectory_store.v1alpha1.Checkpoint.create_time:type_name -> google.protobuf.Timestamp
-	27, // 8: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.LabelsEntry
-	0,  // 9: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.status:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
-	6,  // 10: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.checkpoints:type_name -> rl_blocks.trajectory_store.v1alpha1.Checkpoint
-	28, // 11: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.extra:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.ExtraEntry
-	33, // 12: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.create_time:type_name -> google.protobuf.Timestamp
-	33, // 13: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.update_time:type_name -> google.protobuf.Timestamp
-	33, // 14: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.finish_time:type_name -> google.protobuf.Timestamp
-	29, // 15: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest.LabelsEntry
-	7,  // 16: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	30, // 17: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.LabelsEntry
-	7,  // 18: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	5,  // 19: rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest.turn:type_name -> rl_blocks.trajectory_store.v1alpha1.Turn
-	0,  // 20: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.status:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
-	31, // 21: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.extra:type_name -> rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.ExtraEntry
-	7,  // 22: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	7,  // 23: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	5,  // 24: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse.turn:type_name -> rl_blocks.trajectory_store.v1alpha1.Turn
-	0,  // 25: rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest.statuses:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
-	7,  // 26: rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse.summaries:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	0,  // 27: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.statuses:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
-	32, // 28: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.LabelsEntry
-	7,  // 29: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse.summaries:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
-	8,  // 30: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RegisterTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest
-	10, // 31: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.OpenTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest
-	12, // 32: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.AppendTurn:input_type -> rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest
-	14, // 33: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.TruncateTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryRequest
-	16, // 34: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RecordCheckpoint:input_type -> rl_blocks.trajectory_store.v1alpha1.RecordCheckpointRequest
-	18, // 35: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.FinishTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest
-	20, // 36: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.GetTrajectoryRequest
-	22, // 37: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetSummaries:input_type -> rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest
-	24, // 38: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.ListTrajectories:input_type -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest
-	9,  // 39: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RegisterTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse
-	11, // 40: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.OpenTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse
-	13, // 41: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.AppendTurn:output_type -> rl_blocks.trajectory_store.v1alpha1.AppendTurnResponse
-	15, // 42: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.TruncateTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryResponse
-	17, // 43: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RecordCheckpoint:output_type -> rl_blocks.trajectory_store.v1alpha1.RecordCheckpointResponse
-	19, // 44: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.FinishTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse
-	21, // 45: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse
-	23, // 46: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetSummaries:output_type -> rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse
-	25, // 47: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.ListTrajectories:output_type -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse
-	39, // [39:48] is the sub-list for method output_type
-	30, // [30:39] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	2,  // 0: rl_blocks.trajectory_store.v1alpha1.ContentPart.image:type_name -> rl_blocks.trajectory_store.v1alpha1.ImageSource
+	3,  // 1: rl_blocks.trajectory_store.v1alpha1.ContentPart.audio:type_name -> rl_blocks.trajectory_store.v1alpha1.AudioSource
+	4,  // 2: rl_blocks.trajectory_store.v1alpha1.Content.parts:type_name -> rl_blocks.trajectory_store.v1alpha1.ContentPart
+	38, // 3: rl_blocks.trajectory_store.v1alpha1.ToolCall.arguments:type_name -> google.protobuf.Struct
+	38, // 4: rl_blocks.trajectory_store.v1alpha1.ToolCall.extra:type_name -> google.protobuf.Struct
+	38, // 5: rl_blocks.trajectory_store.v1alpha1.SubagentTrajectoryRef.extra:type_name -> google.protobuf.Struct
+	5,  // 6: rl_blocks.trajectory_store.v1alpha1.ObservationResult.content:type_name -> rl_blocks.trajectory_store.v1alpha1.Content
+	7,  // 7: rl_blocks.trajectory_store.v1alpha1.ObservationResult.subagent_trajectory_ref:type_name -> rl_blocks.trajectory_store.v1alpha1.SubagentTrajectoryRef
+	38, // 8: rl_blocks.trajectory_store.v1alpha1.ObservationResult.extra:type_name -> google.protobuf.Struct
+	38, // 9: rl_blocks.trajectory_store.v1alpha1.Metrics.extra:type_name -> google.protobuf.Struct
+	39, // 10: rl_blocks.trajectory_store.v1alpha1.Step.timestamp:type_name -> google.protobuf.Timestamp
+	1,  // 11: rl_blocks.trajectory_store.v1alpha1.Step.source:type_name -> rl_blocks.trajectory_store.v1alpha1.StepSource
+	5,  // 12: rl_blocks.trajectory_store.v1alpha1.Step.message:type_name -> rl_blocks.trajectory_store.v1alpha1.Content
+	6,  // 13: rl_blocks.trajectory_store.v1alpha1.Step.tool_calls:type_name -> rl_blocks.trajectory_store.v1alpha1.ToolCall
+	9,  // 14: rl_blocks.trajectory_store.v1alpha1.Step.metrics:type_name -> rl_blocks.trajectory_store.v1alpha1.Metrics
+	38, // 15: rl_blocks.trajectory_store.v1alpha1.Step.extra:type_name -> google.protobuf.Struct
+	8,  // 16: rl_blocks.trajectory_store.v1alpha1.Turn.results:type_name -> rl_blocks.trajectory_store.v1alpha1.ObservationResult
+	10, // 17: rl_blocks.trajectory_store.v1alpha1.Turn.steps:type_name -> rl_blocks.trajectory_store.v1alpha1.Step
+	39, // 18: rl_blocks.trajectory_store.v1alpha1.Turn.create_time:type_name -> google.protobuf.Timestamp
+	38, // 19: rl_blocks.trajectory_store.v1alpha1.Agent.tool_definitions:type_name -> google.protobuf.Struct
+	38, // 20: rl_blocks.trajectory_store.v1alpha1.Agent.extra:type_name -> google.protobuf.Struct
+	36, // 21: rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.LabelsEntry
+	12, // 22: rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.agent:type_name -> rl_blocks.trajectory_store.v1alpha1.Agent
+	38, // 23: rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription.extra:type_name -> google.protobuf.Struct
+	39, // 24: rl_blocks.trajectory_store.v1alpha1.Checkpoint.create_time:type_name -> google.protobuf.Timestamp
+	13, // 25: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.description:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription
+	0,  // 26: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.status:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
+	14, // 27: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.checkpoints:type_name -> rl_blocks.trajectory_store.v1alpha1.Checkpoint
+	38, // 28: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.metrics:type_name -> google.protobuf.Struct
+	39, // 29: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.create_time:type_name -> google.protobuf.Timestamp
+	39, // 30: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.update_time:type_name -> google.protobuf.Timestamp
+	39, // 31: rl_blocks.trajectory_store.v1alpha1.TrajectorySummary.finish_time:type_name -> google.protobuf.Timestamp
+	13, // 32: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest.description:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription
+	15, // 33: rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	13, // 34: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest.description:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryDescription
+	15, // 35: rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	11, // 36: rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest.turn:type_name -> rl_blocks.trajectory_store.v1alpha1.Turn
+	0,  // 37: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.status:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
+	38, // 38: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest.extra:type_name -> google.protobuf.Struct
+	15, // 39: rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	38, // 40: rl_blocks.trajectory_store.v1alpha1.UpdateMetricsRequest.metrics:type_name -> google.protobuf.Struct
+	15, // 41: rl_blocks.trajectory_store.v1alpha1.UpdateMetricsResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	15, // 42: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse.summary:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	11, // 43: rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse.turn:type_name -> rl_blocks.trajectory_store.v1alpha1.Turn
+	0,  // 44: rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest.statuses:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
+	15, // 45: rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse.summaries:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	0,  // 46: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.statuses:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectoryStatus
+	37, // 47: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.labels:type_name -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest.LabelsEntry
+	15, // 48: rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse.summaries:type_name -> rl_blocks.trajectory_store.v1alpha1.TrajectorySummary
+	16, // 49: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RegisterTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryRequest
+	18, // 50: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.OpenTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryRequest
+	20, // 51: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.AppendTurn:input_type -> rl_blocks.trajectory_store.v1alpha1.AppendTurnRequest
+	22, // 52: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.TruncateTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryRequest
+	24, // 53: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RecordCheckpoint:input_type -> rl_blocks.trajectory_store.v1alpha1.RecordCheckpointRequest
+	26, // 54: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.FinishTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryRequest
+	28, // 55: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.UpdateMetrics:input_type -> rl_blocks.trajectory_store.v1alpha1.UpdateMetricsRequest
+	30, // 56: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetTrajectory:input_type -> rl_blocks.trajectory_store.v1alpha1.GetTrajectoryRequest
+	32, // 57: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetSummaries:input_type -> rl_blocks.trajectory_store.v1alpha1.GetSummariesRequest
+	34, // 58: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.ListTrajectories:input_type -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesRequest
+	17, // 59: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RegisterTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.RegisterTrajectoryResponse
+	19, // 60: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.OpenTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.OpenTrajectoryResponse
+	21, // 61: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.AppendTurn:output_type -> rl_blocks.trajectory_store.v1alpha1.AppendTurnResponse
+	23, // 62: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.TruncateTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.TruncateTrajectoryResponse
+	25, // 63: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.RecordCheckpoint:output_type -> rl_blocks.trajectory_store.v1alpha1.RecordCheckpointResponse
+	27, // 64: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.FinishTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.FinishTrajectoryResponse
+	29, // 65: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.UpdateMetrics:output_type -> rl_blocks.trajectory_store.v1alpha1.UpdateMetricsResponse
+	31, // 66: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetTrajectory:output_type -> rl_blocks.trajectory_store.v1alpha1.GetTrajectoryResponse
+	33, // 67: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.GetSummaries:output_type -> rl_blocks.trajectory_store.v1alpha1.GetSummariesResponse
+	35, // 68: rl_blocks.trajectory_store.v1alpha1.TrajectoryStore.ListTrajectories:output_type -> rl_blocks.trajectory_store.v1alpha1.ListTrajectoriesResponse
+	59, // [59:69] is the sub-list for method output_type
+	49, // [49:59] is the sub-list for method input_type
+	49, // [49:49] is the sub-list for extension type_name
+	49, // [49:49] is the sub-list for extension extendee
+	0,  // [0:49] is the sub-list for field type_name
 }
 
 func init() { file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_init() }
@@ -2383,9 +3304,21 @@ func file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_init() {
 	if File_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto != nil {
 		return
 	}
-	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[6].OneofWrappers = []any{}
-	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[17].OneofWrappers = []any{}
-	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[20].OneofWrappers = []any{
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[1].OneofWrappers = []any{}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[2].OneofWrappers = []any{
+		(*ContentPart_Text)(nil),
+		(*ContentPart_Image)(nil),
+		(*ContentPart_Audio)(nil),
+	}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[7].OneofWrappers = []any{}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[8].OneofWrappers = []any{
+		(*Step_ReasoningEffortLabel)(nil),
+		(*Step_ReasoningEffortScore)(nil),
+	}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[11].OneofWrappers = []any{}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[13].OneofWrappers = []any{}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[24].OneofWrappers = []any{}
+	file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_msgTypes[29].OneofWrappers = []any{
 		(*GetTrajectoryResponse_Summary)(nil),
 		(*GetTrajectoryResponse_Turn)(nil),
 	}
@@ -2394,8 +3327,8 @@ func file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc), len(file_rl_blocks_trajectory_store_v1alpha1_trajectory_store_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   32,
+			NumEnums:      2,
+			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

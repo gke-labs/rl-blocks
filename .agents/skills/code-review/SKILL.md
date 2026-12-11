@@ -43,13 +43,13 @@ A change is ready when it improves the overall health of the code, even if it is
 - Look for inverted conditions, off-by-one errors, unhandled edge cases and mishandled errors.
 - Concurrency: two callers on the same record, a call repeated after a timeout, a call that arrives after the record has moved on. Prefer removing a race at the point of the write over adding copies for readers.
 - Failure: what happens on a restart, a dependency outage, a slow or stalled client, and input at the size limits.
-- Compatibility: data written and requests sent by the previous version keep working.
+- Compatibility: data written and requests sent by the previous version keep working. Only an alpha version may break this, and the change then says so and says what an operator does.
 
 ### 3. API
 
 For proto changes, the reference is the [API Improvement Proposals](https://aip.dev/). For Kubernetes resources it is the [Kubernetes API conventions](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api-conventions.md).
 
-- Changes within a version are backwards compatible: fields are added, never removed, renumbered or given a new meaning ([AIP-180](https://aip.dev/180)).
+- From beta on, changes within a version are backwards compatible: fields are added, never removed, renumbered or given a new meaning ([AIP-180](https://aip.dev/180)). An alpha version may change in place.
 - Every field and every enum value has a comment that states its meaning and its default.
 - No value means two things. A zero value that stands for "not set" must not also be a valid value with another meaning.
 - Each error condition has one documented status code, chosen so that a client can tell "retry" from "stop" without reading the message ([AIP-193](https://aip.dev/193)).

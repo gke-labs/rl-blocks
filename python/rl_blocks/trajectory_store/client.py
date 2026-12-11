@@ -21,9 +21,10 @@ protobuf messages unchanged. ``TrajectoryWriter`` only remembers the write token
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import grpc
+from google.protobuf import struct_pb2
 
 from rl_blocks.trajectory_store.v1alpha1 import trajectory_store_pb2 as pb
 from rl_blocks.trajectory_store.v1alpha1 import trajectory_store_pb2_grpc as pb_grpc
@@ -45,6 +46,49 @@ def _translate(err: grpc.RpcError) -> Exception:
     if err.code() == grpc.StatusCode.FAILED_PRECONDITION:
         return FinishedError(err.details())
     return err
+
+
+def to_struct(value: Mapping[str, Any] | struct_pb2.Struct | None) -> struct_pb2.Struct | None:
+    """Turns a dict of JSON values into the ``Struct`` that ``extra`` fields and metrics take."""
+    if value is None or isinstance(value, struct_pb2.Struct):
+        return value
+    out = struct_pb2.Struct()
+    out.update(value)
+    return out
+
+
+def describe(
+    *,
+    session_id: str = "",
+    sample_key: str = "",
+    task_id: str = "",
+    group_id: str = "",
+    group_index: int | None = None,
+    attempt: int = 0,
+    labels: Mapping[str, str] | None = None,
+    continued_trajectory_ref: str = "",
+    agent: pb.Agent | None = None,
+    notes: str = "",
+    extra: Mapping[str, Any] | struct_pb2.Struct | None = None,
+) -> pb.TrajectoryDescription:
+    """Builds the description that ``register`` and ``open`` take. A field that is left out is not changed."""
+    d = pb.TrajectoryDescription(
+        session_id=session_id, sample_key=sample_key, task_id=task_id, group_id=group_id, attempt=attempt, labels=labels,
+        continued_trajectory_ref=continued_trajectory_ref, agent=agent, notes=notes, extra=to_struct(extra),
+    )
+    if group_index is not None:
+        d.group_index = group_index
+    return d
+
+
+def _description(description: pb.TrajectoryDescription | None, fields: dict) -> pb.TrajectoryDescription:
+    # None means "not given" for every field of describe.
+    fields = {k: v for k, v in fields.items() if v is not None}
+    if description is None:
+        return describe(**fields)
+    if fields:
+        raise TypeError(f"pass a description or its fields as keyword arguments, not both: got {sorted(fields)} with a description")
+    return description
 
 
 class TrajectoryStoreClient:
@@ -82,34 +126,27 @@ class TrajectoryStoreClient:
     # Describing and owning a trajectory.
 
     def register(
-        self,
-        run_id: str,
-        trajectory_id: str,
-        *,
-        sample_key: str = "",
-        task_id: str = "",
-        group_id: str = "",
-        labels: Mapping[str, str] | None = None,
+        self, run_id: str, trajectory_id: str, description: pb.TrajectoryDescription | None = None, **fields
     ) -> pb.TrajectorySummary:
-        """Sets the descriptive fields of a trajectory. Needs no write token."""
+        """Sets the description of a trajectory. Needs no write token.
+
+        Pass a ``TrajectoryDescription``, or its fields as keyword arguments, which ``describe`` lists.
+        Passing both raises ``TypeError``.
+        """
         req = pb.RegisterTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, sample_key=sample_key, task_id=task_id, group_id=group_id, labels=labels
+            run_id=run_id, trajectory_id=trajectory_id, description=_description(description, fields)
         )
         return self._stub.RegisterTrajectory(req, timeout=self._timeout).summary
 
     def open(
-        self,
-        run_id: str,
-        trajectory_id: str,
-        *,
-        sample_key: str = "",
-        task_id: str = "",
-        group_id: str = "",
-        labels: Mapping[str, str] | None = None,
+        self, run_id: str, trajectory_id: str, description: pb.TrajectoryDescription | None = None, **fields
     ) -> "TrajectoryWriter":
-        """Becomes the writer of a trajectory. Any earlier writer can no longer add turns."""
+        """Becomes the writer of a trajectory. Any earlier writer can no longer add turns.
+
+        The description is given as for ``register``.
+        """
         req = pb.OpenTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, sample_key=sample_key, task_id=task_id, group_id=group_id, labels=labels
+            run_id=run_id, trajectory_id=trajectory_id, description=_description(description, fields)
         )
         resp = self._stub.OpenTrajectory(req, timeout=self._timeout)
         # An empty token means the trajectory is finished and has no writer.
@@ -121,23 +158,24 @@ class TrajectoryStoreClient:
         trajectory_id: str,
         status: "pb.TrajectoryStatus",
         *,
-        score: float | None = None,
+        total_reward: float | None = None,
         outcome: str = "",
-        extra: Mapping[str, bytes] | None = None,
+        extra: Mapping[str, Any] | struct_pb2.Struct | None = None,
         write_token: str | None = None,
     ) -> pb.FinishTrajectoryResponse:
         """Closes a trajectory. The owner of an episode can do this without a write token.
 
         The first finish wins. The response's ``already_finished`` is true when the
         trajectory was already finished with this status and nothing changed. A
-        different status raises ``FinishedError``.
+        different status raises ``FinishedError``. Each key of ``extra`` is set in the
+        extra data of the trajectory.
         """
         req = pb.FinishTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, status=status, outcome=outcome, extra=extra,
+            run_id=run_id, trajectory_id=trajectory_id, status=status, outcome=outcome, extra=to_struct(extra),
             write_token=write_token or "",
         )
-        if score is not None:
-            req.score = score
+        if total_reward is not None:
+            req.total_reward = total_reward
         try:
             return self._stub.FinishTrajectory(req, timeout=self._timeout)
         except grpc.RpcError as err:
@@ -156,6 +194,13 @@ class TrajectoryStoreClient:
         except grpc.RpcError as err:
             raise _translate(err) from err
 
+    def update_metrics(
+        self, run_id: str, trajectory_id: str, metrics: Mapping[str, Any] | struct_pb2.Struct
+    ) -> pb.TrajectorySummary:
+        """Sets keys of the metrics of a trajectory, also of a finished one. Needs no write token."""
+        req = pb.UpdateMetricsRequest(run_id=run_id, trajectory_id=trajectory_id, metrics=to_struct(metrics))
+        return self._stub.UpdateMetrics(req, timeout=self._timeout).summary
+
     # Reading.
 
     def get(
@@ -165,16 +210,19 @@ class TrajectoryStoreClient:
         *,
         from_turn: int = 0,
         summary_only: bool = False,
-        include_extra: bool = False,
+        include_details: bool = False,
     ) -> tuple[pb.TrajectorySummary, list[pb.Turn]]:
         """Returns the summary and the turns of one trajectory, in order.
+
+        ``atif.to_atif`` maps what this returns with ``include_details=True`` to an ATIF
+        document.
 
         Raises ``grpc.RpcError`` with code ABORTED when turns were replaced or dropped
         while reading. Read again in that case.
         """
         req = pb.GetTrajectoryRequest(
             run_id=run_id, trajectory_id=trajectory_id, from_turn=from_turn, summary_only=summary_only,
-            include_extra=include_extra,
+            include_details=include_details,
         )
         summary = None
         turns: list[pb.Turn] = []
@@ -185,6 +233,15 @@ class TrajectoryStoreClient:
                 turns.append(item.turn)
         return summary, turns
 
+    def get_for_atif(self, run_id: str, trajectory_id: str) -> tuple[pb.TrajectorySummary, list[pb.Turn]]:
+        """Reads one trajectory for ``atif.to_atif``: the summary with its details, and the turns it counts.
+
+        A read may carry turns that were appended after the store read the summary. They are
+        left out, so that the summary and the turns describe one state of the trajectory.
+        """
+        summary, turns = self.get(run_id, trajectory_id, include_details=True)
+        return summary, turns[: summary.num_turns]
+
     def get_summaries(
         self,
         run_id: str,
@@ -192,12 +249,12 @@ class TrajectoryStoreClient:
         trajectory_ids: Sequence[str] = (),
         sample_keys: Sequence[str] = (),
         statuses: Iterable["pb.TrajectoryStatus"] = (),
-        include_extra: bool = False,
+        include_details: bool = False,
     ) -> pb.GetSummariesResponse:
         """Looks up specific trajectories by id or by sample key."""
         req = pb.GetSummariesRequest(
             run_id=run_id, trajectory_ids=trajectory_ids, sample_keys=sample_keys, statuses=list(statuses),
-            include_extra=include_extra,
+            include_details=include_details,
         )
         return self._stub.GetSummaries(req, timeout=self._timeout)
 
@@ -276,11 +333,18 @@ class TrajectoryWriter:
             self.run_id, self.trajectory_id, num_turns, reference, write_token=self.write_token
         )
 
-    def finish(self, status, *, score: float | None = None, outcome: str = "", extra: Mapping[str, bytes] | None = None):
+    def finish(
+        self,
+        status,
+        *,
+        total_reward: float | None = None,
+        outcome: str = "",
+        extra: Mapping[str, Any] | struct_pb2.Struct | None = None,
+    ):
         """Finishes the trajectory. On a handle opened after the trajectory was finished,
         the store answers as for any repeated finish: ``already_finished`` for the same
         status, ``FinishedError`` for another."""
         return self._client.finish(
-            self.run_id, self.trajectory_id, status, score=score, outcome=outcome, extra=extra,
+            self.run_id, self.trajectory_id, status, total_reward=total_reward, outcome=outcome, extra=extra,
             write_token=self.write_token,
         )

@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
 )
@@ -114,28 +115,30 @@ var requirements = []requirement{
 	{"TS-4", "Every field comes back exactly as written", checkExactRoundTrip},
 	{"TS-5", "Errors are reported in the specified order", checkErrorOrder},
 	{"TS-6", "A call that fails changes nothing", checkFailureChangesNothing},
-	{"TS-7", "Extra data is returned only to reads that ask for it", checkExtraOnlyOnRequest},
 	{"TS-8", "The store sets all times and never moves them back", checkTimes},
+	{"TS-9", "Details are returned only to reads that ask for them", checkDetailsOnlyOnRequest},
+	{"TS-151", "Calls at the same time that set different labels and keys all take effect", checkConcurrentMerges},
 	{"TS-10", "A response of nearly 32 MiB is returned", checkMessageSize},
 	{"TS-11", "A turn of 16 MiB is accepted", checkTurnSize},
-	{"TS-12", "Extra data of 16 MiB is accepted", checkExtraSize},
 	{"TS-13", "Ids, sample keys, labels, policy versions and model names of 256 bytes are accepted", checkNameLength},
 	{"TS-14", "10,000 turns in one trajectory are accepted", nil},
 	{"TS-15", "32 labels on one trajectory are accepted", checkLabelCount},
 	{"TS-16", "1000 non-empty ids and sample keys in one GetSummaries call are accepted", checkLookupCount},
-	{"TS-17", "A checkpoint reference and an outcome of 4096 bytes are accepted", checkTextLength},
+	{"TS-17", "A checkpoint reference, a continuation reference and an outcome of 4096 bytes are accepted", checkTextLength},
 	{"TS-18", "100 checkpoints on one trajectory are accepted", checkCheckpointCount},
+	{"TS-19", "Details of 16 MiB are accepted", checkDetailsSize},
+	{"TS-150", "Metrics of 64 KiB are accepted", checkMetricsSize},
 	{"TS-20", "RegisterTrajectory creates a PENDING trajectory", checkRegisterCreates},
-	{"TS-21", "Descriptive fields are replaced when given and never cleared", checkRegisterMerges},
+	{"TS-21", "Fields of the description are replaced when given and never cleared", checkRegisterMerges},
 	{"TS-22", "Repeating RegisterTrajectory changes nothing", checkRegisterRepeat},
 	{"TS-23", "RegisterTrajectory leaves a finished trajectory unchanged", checkRegisterFinished},
 	{"TS-30", "OpenTrajectory creates, returns a token and sets RUNNING", checkOpen},
 	{"TS-31", "OpenTrajectory stops every earlier token", checkOpenFences},
 	{"TS-32", "A token is never issued twice", checkTokensUnique},
-	{"TS-33", "OpenTrajectory reports stored turns and counts takeovers", checkOpenSummary},
+	{"TS-33", "OpenTrajectory reports stored turns and steps and counts takeovers", checkOpenSummary},
 	{"TS-34", "OpenTrajectory on a finished trajectory returns no token", checkOpenFinished},
-	{"TS-35", "OpenTrajectory applies descriptive fields", checkOpenDescribes},
-	{"TS-40", "AppendTurn without a token or a turn, or with a negative index, gives INVALID_ARGUMENT", checkAppendRequired},
+	{"TS-35", "OpenTrajectory applies the description", checkOpenDescribes},
+	{"TS-40", "AppendTurn without a token or a turn, with a negative index or with a turn that breaks a rule gives INVALID_ARGUMENT", checkAppendRequired},
 	{"TS-41", "AppendTurn on an unknown trajectory gives NOT_FOUND", checkAppendNotFound},
 	{"TS-42", "AppendTurn on a finished trajectory gives FAILED_PRECONDITION", checkAppendFinished},
 	{"TS-43", "A token that is not current gives ABORTED", checkAppendStaleToken},
@@ -144,12 +147,22 @@ var requirements = []requirement{
 	{"TS-46", "Any other index that is not negative gives OUT_OF_RANGE", checkAppendOutOfRange},
 	{"TS-47", "A turn carries a time that the store set when it wrote the turn", checkTurnTime},
 	{"TS-48", "Turns stay contiguous and fenced under concurrent writers", checkConcurrentWriters},
+	{"TS-49", "The store numbers the steps from 1 and counts them", checkStepIDs},
+	{"TS-120", "A turn holds a result or a step, and at most one agent step, at its end", checkTurnShape},
+	{"TS-121", "The source of a step is SYSTEM, USER or AGENT", checkStepSource},
+	{"TS-122", "Only an agent step carries the fields of a model call", checkAgentOnlyFields},
+	{"TS-123", "A content sets its text or its parts, and every part has a kind", checkContentShape},
+	{"TS-124", "No two results of a turn answer one tool call, a prefix is not negative and a timestamp is a valid time", checkTurnResultsDistinct},
+	{"TS-125", "A number that is NaN or infinite gives INVALID_ARGUMENT", checkFiniteNumbers},
+	{"TS-126", "The key rl_blocks is reserved in the extra data of a step and of a trajectory", checkReservedKey},
+	{"TS-127", "Results answer open tool calls of the last agent step", checkResultsFit},
+	{"TS-128", "A prefix is not longer than the sequence before it", checkPrefixFits},
 	{"TS-50", "TruncateTrajectory applies the checks of AppendTurn", checkTruncateErrors},
 	{"TS-51", "TruncateTrajectory drops turns from the given index on", checkTruncate},
 	{"TS-52", "TruncateTrajectory drops later checkpoints", checkTruncateCheckpoints},
-	{"TS-60", "First and last policy version follow the stored turns", checkPolicyVersions},
-	{"TS-61", "mixed_policy_versions is true exactly for more than one version", checkMixedPolicyVersions},
-	{"TS-62", "Policy version fields hold after replacing and dropping turns", checkPolicyVersionsAfterChange},
+	{"TS-63", "First and last policy version follow the stored agent steps", checkPolicyVersions},
+	{"TS-64", "mixed_policy_versions is true exactly for more than one version", checkMixedPolicyVersions},
+	{"TS-65", "Policy version fields hold after replacing and dropping turns", checkPolicyVersionsAfterChange},
 	{"TS-70", "RecordCheckpoint stores references in order of num_turns", checkCheckpoint},
 	{"TS-71", "RecordCheckpoint reports its error conditions", checkCheckpointErrors},
 	{"TS-72", "RecordCheckpoint checks a write token only when given", checkCheckpointToken},
@@ -157,9 +170,13 @@ var requirements = []requirement{
 	{"TS-81", "FinishTrajectory stores the result", checkFinish},
 	{"TS-82", "Finishing again with the same status changes nothing", checkFinishRepeat},
 	{"TS-83", "Finishing again with another status gives FAILED_PRECONDITION", checkFinishConflict},
+	{"TS-140", "UpdateMetrics sets keys and keeps the others", checkMetrics},
+	{"TS-141", "UpdateMetrics works in every status and changes nothing else", checkMetricsAnyStatus},
+	{"TS-142", "UpdateMetrics without a key, or on an unknown trajectory, is refused", checkMetricsErrors},
 	{"TS-90", "GetTrajectory streams the summary, then the turns in order", checkGet},
 	{"TS-91", "GetTrajectory on an unknown trajectory gives NOT_FOUND", checkGetNotFound},
 	{"TS-92", "A read that overlaps a change never succeeds with a mixture", nil},
+	{"TS-130", "Every stored trajectory with a step maps to a valid ATIF document", checkATIF},
 	{"TS-100", "GetSummaries returns each match once, in order", checkSummaries},
 	{"TS-101", "GetSummaries lists what matched nothing", checkSummariesMissing},
 	{"TS-102", "A bad status filter gives INVALID_ARGUMENT", checkStatusFilter},
@@ -304,20 +321,55 @@ const (
 	cancelled   = pb.TrajectoryStatus_TRAJECTORY_STATUS_CANCELLED
 )
 
-// turn is a small turn at an index, generated by a policy version.
+const (
+	system = pb.StepSource_STEP_SOURCE_SYSTEM
+	user   = pb.StepSource_STEP_SOURCE_USER
+	agent  = pb.StepSource_STEP_SOURCE_AGENT
+)
+
+// text is a content that is text only.
+func text(s string) *pb.Content { return &pb.Content{Text: s} }
+
+// object builds a JSON object for extra data and metrics.
+func object(fields map[string]any) *structpb.Struct {
+	s, err := structpb.NewStruct(fields)
+	if err != nil {
+		panic(fmt.Sprintf("the suite built a JSON object that is not one: %v", err))
+	}
+	return s
+}
+
+// turn is a small turn at an index, as a turn writer stores one for a model
+// call: a user step, then an agent step generated by a policy version.
 func turn(index int, version string) *pb.Turn {
 	return &pb.Turn{
-		Index:         int32(index),
-		InputMessages: []*pb.Message{{Role: "user", Content: fmt.Sprintf("input %d", index)}},
-		Output:        &pb.Message{Role: "assistant", Content: fmt.Sprintf("reply %d", index)},
-		PolicyVersion: version,
+		Index: int32(index),
+		Steps: []*pb.Step{
+			{Source: user, Message: text(fmt.Sprintf("input %d", index))},
+			{Source: agent, Message: text(fmt.Sprintf("reply %d", index)), PolicyVersion: version},
+		},
 	}
 }
 
-// sameTurn compares two turns apart from the time the store set.
+// reply is the agent step of a turn made by turn.
+func reply(t *pb.Turn) *pb.Step { return t.GetSteps()[len(t.GetSteps())-1] }
+
+// agentTurn is a turn that holds one agent step and nothing else.
+func agentTurn(index int, step *pb.Step) *pb.Turn {
+	step.Source = agent
+	return &pb.Turn{Index: int32(index), Steps: []*pb.Step{step}}
+}
+
+// sameTurn compares two turns apart from what the store sets: the time of
+// the turn and the ids of its steps.
 func sameTurn(a, b *pb.Turn) bool {
 	a, b = proto.Clone(a).(*pb.Turn), proto.Clone(b).(*pb.Turn)
 	a.CreateTime, b.CreateTime = nil, nil
+	for _, t := range []*pb.Turn{a, b} {
+		for _, step := range t.GetSteps() {
+			step.StepId = 0
+		}
+	}
 	return proto.Equal(a, b)
 }
 
@@ -397,6 +449,23 @@ func (e *env) finish(id string, req *pb.FinishTrajectoryRequest) (*pb.FinishTraj
 	return e.c.FinishTrajectory(e.ctx, req, callOptions...)
 }
 
+// describe is a RegisterTrajectory request with a description.
+func describe(d *pb.TrajectoryDescription) *pb.RegisterTrajectoryRequest {
+	return &pb.RegisterTrajectoryRequest{Description: d}
+}
+
+func (e *env) metrics(id string, metrics *structpb.Struct) (*pb.TrajectorySummary, error) {
+	resp, err := e.c.UpdateMetrics(e.ctx, &pb.UpdateMetricsRequest{RunId: e.run, TrajectoryId: id, Metrics: metrics}, callOptions...)
+	return resp.GetSummary(), err
+}
+
+// details reads the summary of one trajectory with its details.
+func (e *env) details(id string) *pb.TrajectorySummary {
+	sum, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: id, SummaryOnly: true, IncludeDetails: true})
+	e.ok(err, "GetTrajectory with summary_only and include_details")
+	return sum
+}
+
 func (e *env) mustFinish(id string, st pb.TrajectoryStatus) *pb.FinishTrajectoryResponse {
 	resp, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: st})
 	e.ok(err, "FinishTrajectory")
@@ -435,7 +504,7 @@ func (e *env) get(req *pb.GetTrajectoryRequest) (*pb.TrajectorySummary, []*pb.Tu
 	}
 }
 
-// summary reads the summary of one trajectory, without extra data.
+// summary reads the summary of one trajectory, without details.
 func (e *env) summary(id string) *pb.TrajectorySummary {
 	sum, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: id, SummaryOnly: true})
 	e.ok(err, "GetTrajectory with summary_only")

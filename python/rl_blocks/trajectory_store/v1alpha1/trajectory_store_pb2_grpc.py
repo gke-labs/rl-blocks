@@ -27,19 +27,27 @@ if _version_not_supported:
 
 class TrajectoryStoreStub(object):
     """TrajectoryStore is a durable record of agent episodes, saved one model call
-    at a time.
+    at a time. The record follows the Agent Trajectory Interchange Format
+    (ATIF) of the Harbor project.
 
     The specification, blocks/trajectory-store/SPEC.md, is the definition of
     what an implementation must do. It defines the terms used here, the error
     that each condition gives, the minimum limits, and what a retry of each
     call does. The comments in this file summarize it.
 
+    The messages Step, Content, ContentPart, ImageSource, AudioSource, ToolCall,
+    ObservationResult, SubagentTrajectoryRef, Metrics and Agent are the objects
+    of ATIF v1.8, with the field names of ATIF. The fields that ATIF does not
+    have are marked. "ATIF mapping" in the specification says how what
+    GetTrajectory returns becomes an ATIF document. The mapping runs in the
+    reader.
+
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
-    The store never interprets messages, tokens or extra data. It saves them
-    and returns them. Every field of a message and of a tool call, the error
-    of a turn and extra data may hold anything. The other strings a caller
-    sets must not hold a NUL character. "Strings" in the specification lists
-    them.
+    The store never interprets messages, token ids or extra data. It saves them
+    and returns them. The names a caller sets must not hold a NUL character.
+    "Strings" in the specification lists them. No number in a request may be
+    NaN or infinite. Both give INVALID_ARGUMENT, and so does the top-level key
+    "rl_blocks" in the extra data of a step or of a trajectory.
     """
 
     def __init__(self, channel):
@@ -78,6 +86,11 @@ class TrajectoryStoreStub(object):
                 request_serializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryRequest.SerializeToString,
                 response_deserializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryResponse.FromString,
                 _registered_method=True)
+        self.UpdateMetrics = channel.unary_unary(
+                '/rl_blocks.trajectory_store.v1alpha1.TrajectoryStore/UpdateMetrics',
+                request_serializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsRequest.SerializeToString,
+                response_deserializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsResponse.FromString,
+                _registered_method=True)
         self.GetTrajectory = channel.unary_stream(
                 '/rl_blocks.trajectory_store.v1alpha1.TrajectoryStore/GetTrajectory',
                 request_serializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.GetTrajectoryRequest.SerializeToString,
@@ -97,25 +110,41 @@ class TrajectoryStoreStub(object):
 
 class TrajectoryStoreServicer(object):
     """TrajectoryStore is a durable record of agent episodes, saved one model call
-    at a time.
+    at a time. The record follows the Agent Trajectory Interchange Format
+    (ATIF) of the Harbor project.
 
     The specification, blocks/trajectory-store/SPEC.md, is the definition of
     what an implementation must do. It defines the terms used here, the error
     that each condition gives, the minimum limits, and what a retry of each
     call does. The comments in this file summarize it.
 
+    The messages Step, Content, ContentPart, ImageSource, AudioSource, ToolCall,
+    ObservationResult, SubagentTrajectoryRef, Metrics and Agent are the objects
+    of ATIF v1.8, with the field names of ATIF. The fields that ATIF does not
+    have are marked. "ATIF mapping" in the specification says how what
+    GetTrajectory returns becomes an ATIF document. The mapping runs in the
+    reader.
+
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
-    The store never interprets messages, tokens or extra data. It saves them
-    and returns them. Every field of a message and of a tool call, the error
-    of a turn and extra data may hold anything. The other strings a caller
-    sets must not hold a NUL character. "Strings" in the specification lists
-    them.
+    The store never interprets messages, token ids or extra data. It saves them
+    and returns them. The names a caller sets must not hold a NUL character.
+    "Strings" in the specification lists them. No number in a request may be
+    NaN or infinite. Both give INVALID_ARGUMENT, and so does the top-level key
+    "rl_blocks" in the extra data of a step or of a trajectory.
     """
 
     def RegisterTrajectory(self, request, context):
-        """RegisterTrajectory sets the descriptive fields of a trajectory and
-        creates it, with status PENDING, when it does not exist. It needs no
-        write token. A finished trajectory is left unchanged.
+        """RegisterTrajectory sets the description of a trajectory and creates it,
+        with status PENDING, when it does not exist. It needs no write token. A
+        finished trajectory is left unchanged.
+
+        Errors, in the order they are checked:
+        INVALID_ARGUMENT    an empty label key, a negative attempt or group
+        index, a NUL character in a name, a number that is
+        NaN or infinite, or the key "rl_blocks" in extra.
+        RESOURCE_EXHAUSTED  a name is longer, or the trajectory would carry
+        more labels or larger details, than the store
+        accepts.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -126,7 +155,7 @@ class TrajectoryStoreServicer(object):
         it when it does not exist. It returns a write token and sets the status
         to RUNNING. Every token returned earlier for the trajectory stops
         working. A finished trajectory is left unchanged and no token is
-        returned.
+        returned. Its errors are those of RegisterTrajectory.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -138,14 +167,23 @@ class TrajectoryStoreServicer(object):
         turn.
 
         Errors, in the order they are checked:
-        INVALID_ARGUMENT     no write token, no turn, or a negative index.
-        RESOURCE_EXHAUSTED   the turn is larger than the store accepts, or
-        the trajectory already has as many turns as the
-        store accepts.
+        INVALID_ARGUMENT     no write token, no turn, a negative index, or a
+        turn that breaks a rule of "Steps" in the
+        specification: its shape, a NUL character in a
+        name, a number that is NaN or infinite, or the
+        key "rl_blocks" in the extra data of a step.
+        RESOURCE_EXHAUSTED   the turn or a name in it is larger than the store
+        accepts, or the trajectory already has as many
+        turns as the store accepts.
         NOT_FOUND            the trajectory does not exist.
         FAILED_PRECONDITION  the trajectory is finished.
         ABORTED              the write token is not the current one.
         OUT_OF_RANGE         the index is neither the next turn nor the last.
+        Or the turn does not fit what is stored before
+        it: a result names no tool call of the last agent
+        step or one that is answered already, or
+        prompt_prefix_len is above the length of the
+        previous agent step's full sequence.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -153,9 +191,13 @@ class TrajectoryStoreServicer(object):
 
     def TruncateTrajectory(self, request, context):
         """TruncateTrajectory drops every turn at or after num_turns_to_keep, and
-        every checkpoint recorded for more turns than are kept. Its errors are
-        those of AppendTurn without OUT_OF_RANGE. A negative num_turns_to_keep
-        gives INVALID_ARGUMENT.
+        every checkpoint recorded for more turns than are kept.
+
+        Errors, in the order they are checked:
+        INVALID_ARGUMENT     no write token, or a negative num_turns_to_keep.
+        NOT_FOUND            the trajectory does not exist.
+        FAILED_PRECONDITION  the trajectory is finished.
+        ABORTED              the write token is not the current one.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -167,7 +209,8 @@ class TrajectoryStoreServicer(object):
         replaces the reference.
 
         Errors, in the order they are checked:
-        INVALID_ARGUMENT     no reference, or a negative num_turns.
+        INVALID_ARGUMENT     no reference, a NUL character in it, or a
+        negative num_turns.
         RESOURCE_EXHAUSTED   the reference is longer, or the trajectory has
         more checkpoints, than the store accepts.
         NOT_FOUND            the trajectory does not exist.
@@ -180,20 +223,40 @@ class TrajectoryStoreServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def FinishTrajectory(self, request, context):
-        """FinishTrajectory closes a trajectory with its final status, score,
-        outcome and extra data. A finished trajectory accepts no further change.
+        """FinishTrajectory closes a trajectory with its final status, total reward,
+        outcome and extra data. A finished trajectory accepts no further change
+        except to its metrics.
 
         The first finish wins. Finishing again with the same status changes
         nothing and returns the stored summary with already_finished set. The
         write token is not checked in that case. Finishing again with another
         status gives FAILED_PRECONDITION.
 
-        Other errors, in the order they are checked:
-        INVALID_ARGUMENT    the status is not a finished status.
-        RESOURCE_EXHAUSTED  the outcome or the extra data is larger than the
-        store accepts.
+        Errors, in the order they are checked:
+        INVALID_ARGUMENT     the status is not a finished status, a NUL
+        character in the outcome, a number that is NaN or
+        infinite, or the key "rl_blocks" in extra.
+        RESOURCE_EXHAUSTED   the outcome is longer, or the details would be
+        larger, than the store accepts.
+        NOT_FOUND            the trajectory does not exist.
+        FAILED_PRECONDITION  the trajectory is finished with another status.
+        ABORTED              a write token was given and is not the current one.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpdateMetrics(self, request, context):
+        """UpdateMetrics sets keys of the metrics of a trajectory. Each top-level
+        key in the request replaces the stored key of the same name. Every other
+        key stays. It needs no write token. It is the one call that changes a
+        finished trajectory, and it changes nothing but the metrics.
+
+        Errors, in the order they are checked:
+        INVALID_ARGUMENT    no key in metrics, or a number that is NaN or
+        infinite.
+        RESOURCE_EXHAUSTED  the metrics would be larger than the store accepts.
         NOT_FOUND           the trajectory does not exist.
-        ABORTED             a write token was given and is not the current one.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -258,6 +321,11 @@ def add_TrajectoryStoreServicer_to_server(servicer, server):
                     request_deserializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryRequest.FromString,
                     response_serializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryResponse.SerializeToString,
             ),
+            'UpdateMetrics': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateMetrics,
+                    request_deserializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsRequest.FromString,
+                    response_serializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsResponse.SerializeToString,
+            ),
             'GetTrajectory': grpc.unary_stream_rpc_method_handler(
                     servicer.GetTrajectory,
                     request_deserializer=rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.GetTrajectoryRequest.FromString,
@@ -283,19 +351,27 @@ def add_TrajectoryStoreServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class TrajectoryStore(object):
     """TrajectoryStore is a durable record of agent episodes, saved one model call
-    at a time.
+    at a time. The record follows the Agent Trajectory Interchange Format
+    (ATIF) of the Harbor project.
 
     The specification, blocks/trajectory-store/SPEC.md, is the definition of
     what an implementation must do. It defines the terms used here, the error
     that each condition gives, the minimum limits, and what a retry of each
     call does. The comments in this file summarize it.
 
+    The messages Step, Content, ContentPart, ImageSource, AudioSource, ToolCall,
+    ObservationResult, SubagentTrajectoryRef, Metrics and Agent are the objects
+    of ATIF v1.8, with the field names of ATIF. The fields that ATIF does not
+    have are marked. "ATIF mapping" in the specification says how what
+    GetTrajectory returns becomes an ATIF document. The mapping runs in the
+    reader.
+
     Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
-    The store never interprets messages, tokens or extra data. It saves them
-    and returns them. Every field of a message and of a tool call, the error
-    of a turn and extra data may hold anything. The other strings a caller
-    sets must not hold a NUL character. "Strings" in the specification lists
-    them.
+    The store never interprets messages, token ids or extra data. It saves them
+    and returns them. The names a caller sets must not hold a NUL character.
+    "Strings" in the specification lists them. No number in a request may be
+    NaN or infinite. Both give INVALID_ARGUMENT, and so does the top-level key
+    "rl_blocks" in the extra data of a step or of a trajectory.
     """
 
     @staticmethod
@@ -450,6 +526,33 @@ class TrajectoryStore(object):
             '/rl_blocks.trajectory_store.v1alpha1.TrajectoryStore/FinishTrajectory',
             rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryRequest.SerializeToString,
             rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.FinishTrajectoryResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateMetrics(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rl_blocks.trajectory_store.v1alpha1.TrajectoryStore/UpdateMetrics',
+            rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsRequest.SerializeToString,
+            rl__blocks_dot_trajectory__store_dot_v1alpha1_dot_trajectory__store__pb2.UpdateMetricsResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -1,0 +1,123 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "session-1",
+  "trajectory_id": "episode-1",
+  "agent": {
+    "name": "example-agent",
+    "version": "1.2.0",
+    "model_name": "model-a",
+    "tool_definitions": [{"type": "function", "function": {"name": "run_tests"}}],
+    "extra": {"prompting": "plain"}
+  },
+  "notes": "A note.",
+  "continued_trajectory_ref": "episode-1b",
+  "final_metrics": {
+    "total_steps": 5,
+    "total_prompt_tokens": 13,
+    "total_completion_tokens": 3,
+    "total_cached_tokens": 0,
+    "total_cost_usd": 0.25,
+    "extra": {"advantage": 0.5}
+  },
+  "extra": {
+    "seed": 7,
+    "rl_blocks": {
+      "run_id": "run-1",
+      "sample_key": "r7_g12_s0",
+      "task_id": "fix-test",
+      "group_id": "g12",
+      "group_index": 0,
+      "attempt": 2,
+      "labels": {"split": "train"},
+      "status": "COMPLETED",
+      "total_reward": 1,
+      "outcome": "tests passed",
+      "num_turns": 3,
+      "first_policy_version": "7",
+      "last_policy_version": "8",
+      "mixed_policy_versions": true,
+      "takeovers": 1,
+      "checkpoints": [{"num_turns": 1, "reference": "snapshot://1", "create_time": "2026-01-02T03:04:06Z"}],
+      "create_time": "2026-01-02T03:04:05Z",
+      "update_time": "2026-01-02T03:04:09.500Z",
+      "finish_time": "2026-01-02T03:04:09.500Z"
+    }
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-01-02T03:04:05.000250Z",
+      "source": "system",
+      "message": "You fix tests.",
+      "is_copied_context": false,
+      "extra": {"rl_blocks": {"turn_index": 0}}
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-01-02T03:04:05.250Z",
+      "source": "user",
+      "message": [
+        {"type": "text", "text": "Fix the failing test."},
+        {"type": "image", "source": {"media_type": "image/png", "path": "images/screen.png"}},
+        {"type": "audio", "source": {"media_type": "audio/wav", "path": "audio/q.wav", "duration_sec": 3.5}},
+        {"type": "audio", "source": {"media_type": "audio/mpeg", "path": "audio/b.mp3"}}
+      ],
+      "extra": {"rl_blocks": {"turn_index": 0}}
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-01-02T03:04:06Z",
+      "source": "agent",
+      "message": "Running the tests.",
+      "model_name": "model-a",
+      "reasoning_effort": "low",
+      "reasoning_content": "Look first.",
+      "tool_calls": [
+        {"tool_call_id": "c1", "function_name": "run_tests", "arguments": {"path": "tests/"}},
+        {"tool_call_id": "c2", "function_name": "noop", "arguments": {}}
+      ],
+      "observation": {
+        "results": [
+          {"source_call_id": "c1", "content": "1 failed", "extra": {"exit_code": 1}},
+          {"source_call_id": "c2", "subagent_trajectory_ref": [{"trajectory_id": "episode-1-sub"}]}
+        ]
+      },
+      "metrics": {
+        "prompt_tokens": 4,
+        "completion_tokens": 2,
+        "cached_tokens": 0,
+        "cost_usd": 0.25,
+        "prompt_token_ids": [11, 12, 13, 14],
+        "completion_token_ids": [21, 22],
+        "logprobs": [-0.5, -0.25],
+        "extra": {"latency_ms": 12}
+      },
+      "llm_call_count": 1,
+      "extra": {"note": "x", "rl_blocks": {"turn_index": 0, "policy_version": "7"}}
+    },
+    {
+      "step_id": 4,
+      "timestamp": "2026-01-02T03:04:06.000000001Z",
+      "source": "agent",
+      "message": "Fixed.",
+      "reasoning_effort": 0,
+      "observation": {"results": [{"content": "environment closed"}]},
+      "metrics": {
+        "prompt_tokens": 9,
+        "completion_tokens": 1,
+        "prompt_token_ids": [11, 12, 13, 14, 21, 22, 15, 16, 17],
+        "completion_token_ids": [31],
+        "logprobs": [-0.125]
+      },
+      "llm_call_count": 1,
+      "extra": {"rl_blocks": {"turn_index": 1, "policy_version": "8", "reward": 1, "done": true, "prompt_prefix_len": 6}}
+    },
+    {
+      "step_id": 5,
+      "timestamp": "2026-01-02T03:04:08Z",
+      "source": "user",
+      "message": "Thanks.",
+      "extra": {"rl_blocks": {"turn_index": 2, "reward": 0}}
+    }
+  ]
+}

@@ -14,10 +14,10 @@ These instructions apply to every coding agent that works in this repository. `C
 ## Constraints
 
 - **The spec is normative.** Each block's `blocks/<block>/SPEC.md` says what an implementation must do. Where it and the code disagree, the code is wrong.
-- **The proto files are the source of truth for the interface.** Every interface is defined under `proto/`. Within a version, changes are additive only: do not remove or renumber fields, and do not change what an existing field means.
+- **The proto files are the source of truth for the interface.** Every interface is defined under `proto/`. An alpha version may change in place. From beta on, changes within a version are additive only: do not remove or renumber fields, and do not change what an existing field means.
 - **Generated files are read-only.** Never hand-edit `*.pb.go` or `*_pb2*.py*`. Change the proto file and regenerate with `make generate`.
 - **The rules of a block live in one place.** For a block with a backend seam that is its server core, `blocks/<block>/server/`. A backend stores and returns data and applies no rule.
-- **Every requirement that can be checked has a check** in the block's conformance suite, `blocks/<block>/conformance/`. The suite uses the generated client only.
+- **Every requirement that can be checked has a check** in the block's conformance suite, `blocks/<block>/conformance/`. The suite uses only the generated client and the client code under `api/`.
 - **Blocks hold no references to each other.** A block never calls an implementation of another block. Only clients and adapters hold addresses.
 - **A block does not interpret what it stores or forwards** unless its spec says so.
 - **Nothing in a proto file, a spec or `docs/blocks.md` names a vendor, a product or a storage engine.**

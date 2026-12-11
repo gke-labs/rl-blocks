@@ -15,7 +15,6 @@
 package conformance
 
 import (
-	"bytes"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -24,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
@@ -32,48 +32,99 @@ import (
 // The requirements on the calls that write.
 
 func checkRegisterCreates(e *env) {
-	sum := e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}})
+	sum := e.mustRegister("a", describe(&pb.TrajectoryDescription{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}}))
 	e.that(sum.GetStatus() == pending, "a trajectory created by RegisterTrajectory has status %s, want PENDING", sum.GetStatus())
-	e.that(sum.GetRunId() == e.run && sum.GetTrajectoryId() == "a" && sum.GetSampleKey() == "key" && sum.GetTaskId() == "task" &&
-		sum.GetGroupId() == "group" && len(sum.GetLabels()) == 1 && sum.GetLabels()["k"] == "v", "the summary does not carry the fields of the request: %v", sum)
-	e.that(sum.GetNumTurns() == 0 && sum.GetTakeovers() == 0 && sum.Score == nil && sum.GetFinishTime() == nil, "a new trajectory is not empty: %v", sum)
+	d := sum.GetDescription()
+	e.that(sum.GetRunId() == e.run && sum.GetTrajectoryId() == "a" && d.GetSampleKey() == "key" && d.GetTaskId() == "task" &&
+		d.GetGroupId() == "group" && len(d.GetLabels()) == 1 && d.GetLabels()["k"] == "v", "the summary does not carry the fields of the request: %v", sum)
+	e.that(sum.GetNumTurns() == 0 && sum.GetNumSteps() == 0 && sum.GetTakeovers() == 0 && sum.TotalReward == nil && sum.GetFinishTime() == nil, "a new trajectory is not empty: %v", sum)
 	e.that(proto.Equal(e.summary("a"), sum), "a read does not return the summary that RegisterTrajectory returned")
-	// No token is involved: the trajectory stays PENDING and any token is foreign to it.
-	_, err := e.append("a", "token", turn(0, ""))
-	e.code(err, "AppendTurn with a made-up token on a PENDING trajectory", codes.Aborted)
 	e.that(e.mustRegister("b", nil).GetStatus() == pending, "a trajectory created by an empty RegisterTrajectory is not PENDING")
 }
 
-// description is the descriptive fields of a summary, for comparing.
+// description prints the description of a summary, for comparing. The
+// details are printed as the store returned them, which is not at all
+// unless the read asked for them.
 func description(sum *pb.TrajectorySummary) string {
-	return fmt.Sprintf("sample_key=%q task_id=%q group_id=%q labels=%q", sum.GetSampleKey(), sum.GetTaskId(), sum.GetGroupId(), sum.GetLabels())
+	d := sum.GetDescription()
+	index := "none"
+	if d != nil && d.GroupIndex != nil {
+		index = fmt.Sprint(d.GetGroupIndex())
+	}
+	return fmt.Sprintf("session_id=%q sample_key=%q task_id=%q group_id=%q group_index=%s attempt=%d continued=%q labels=%q",
+		d.GetSessionId(), d.GetSampleKey(), d.GetTaskId(), d.GetGroupId(), index, d.GetAttempt(), d.GetContinuedTrajectoryRef(), d.GetLabels())
 }
 
-// mergeSteps is a sequence of descriptive fields and what the trajectory
-// must hold after each, by TS-21.
+func int32p(i int32) *int32 { return &i }
+
+// mergeSteps is a sequence of descriptions and what the trajectory must
+// hold after each, by TS-21.
 var mergeSteps = []struct {
-	key, task, group string
-	labels           map[string]string
-	want             string
+	set  *pb.TrajectoryDescription
+	want string
 }{
-	{"key", "task", "", map[string]string{"a": "1", "b": "2"}, `sample_key="key" task_id="task" group_id="" labels=map["a":"1" "b":"2"]`},
-	{"", "", "group", nil, `sample_key="key" task_id="task" group_id="group" labels=map["a":"1" "b":"2"]`},
-	{"key2", "", "", map[string]string{"b": "3", "c": "4"}, `sample_key="key2" task_id="task" group_id="group" labels=map["a":"1" "b":"3" "c":"4"]`},
-	{"", "task2", "group2", map[string]string{"a": ""}, `sample_key="key2" task_id="task2" group_id="group2" labels=map["a":"" "b":"3" "c":"4"]`},
-	{"", "", "", map[string]string{}, `sample_key="key2" task_id="task2" group_id="group2" labels=map["a":"" "b":"3" "c":"4"]`},
+	{&pb.TrajectoryDescription{SampleKey: "key", TaskId: "task", SessionId: "session", Labels: map[string]string{"a": "1", "b": "2"}},
+		`session_id="session" sample_key="key" task_id="task" group_id="" group_index=none attempt=0 continued="" labels=map["a":"1" "b":"2"]`},
+	{&pb.TrajectoryDescription{GroupId: "group", GroupIndex: int32p(0), Attempt: 2},
+		`session_id="session" sample_key="key" task_id="task" group_id="group" group_index=0 attempt=2 continued="" labels=map["a":"1" "b":"2"]`},
+	{&pb.TrajectoryDescription{SampleKey: "key2", ContinuedTrajectoryRef: "next", Labels: map[string]string{"b": "3", "c": "4"}},
+		`session_id="session" sample_key="key2" task_id="task" group_id="group" group_index=0 attempt=2 continued="next" labels=map["a":"1" "b":"3" "c":"4"]`},
+	{&pb.TrajectoryDescription{TaskId: "task2", GroupId: "group2", GroupIndex: int32p(3), SessionId: "session2", Labels: map[string]string{"a": ""}},
+		`session_id="session2" sample_key="key2" task_id="task2" group_id="group2" group_index=3 attempt=2 continued="next" labels=map["a":"" "b":"3" "c":"4"]`},
+	{&pb.TrajectoryDescription{Labels: map[string]string{}},
+		`session_id="session2" sample_key="key2" task_id="task2" group_id="group2" group_index=3 attempt=2 continued="next" labels=map["a":"" "b":"3" "c":"4"]`},
+	{nil,
+		`session_id="session2" sample_key="key2" task_id="task2" group_id="group2" group_index=3 attempt=2 continued="next" labels=map["a":"" "b":"3" "c":"4"]`},
+}
+
+// detailSteps is a sequence of details and what the trajectory must hold
+// after each, by TS-21: an agent replaces the stored agent as a whole, notes
+// replace the notes, and each key of the extra data is set.
+var detailSteps = []struct {
+	set  *pb.TrajectoryDescription
+	want *pb.TrajectoryDescription
+}{
+	{&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent", Version: "1", ModelName: "model", Extra: object(map[string]any{"k": "v"})}, Extra: object(map[string]any{"a": 1.0, "b": "two"})},
+		&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent", Version: "1", ModelName: "model", Extra: object(map[string]any{"k": "v"})}, Extra: object(map[string]any{"a": 1.0, "b": "two"})}},
+	{&pb.TrajectoryDescription{Notes: "a note", Extra: object(map[string]any{"b": map[string]any{"nested": true}, "c": nil})},
+		&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent", Version: "1", ModelName: "model", Extra: object(map[string]any{"k": "v"})}, Notes: "a note",
+			Extra: object(map[string]any{"a": 1.0, "b": map[string]any{"nested": true}, "c": nil})}},
+	{&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent2", ToolDefinitions: []*structpb.Struct{object(map[string]any{"type": "function"})}}},
+		&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent2", ToolDefinitions: []*structpb.Struct{object(map[string]any{"type": "function"})}}, Notes: "a note",
+			Extra: object(map[string]any{"a": 1.0, "b": map[string]any{"nested": true}, "c": nil})}},
+	{&pb.TrajectoryDescription{TaskId: "task"},
+		&pb.TrajectoryDescription{Agent: &pb.Agent{Name: "agent2", ToolDefinitions: []*structpb.Struct{object(map[string]any{"type": "function"})}}, Notes: "a note",
+			Extra: object(map[string]any{"a": 1.0, "b": map[string]any{"nested": true}, "c": nil})}},
+}
+
+// sameDetails compares the details of a summary with those wanted.
+func sameDetails(sum *pb.TrajectorySummary, want *pb.TrajectoryDescription) bool {
+	d := sum.GetDescription()
+	return proto.Equal(d.GetAgent(), want.GetAgent()) && d.GetNotes() == want.GetNotes() && proto.Equal(d.GetExtra(), want.GetExtra())
 }
 
 func checkRegisterMerges(e *env) {
 	for i, step := range mergeSteps {
-		sum := e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: step.key, TaskId: step.task, GroupId: step.group, Labels: step.labels})
+		sum := e.mustRegister("a", describe(step.set))
 		e.that(description(sum) == step.want, "after step %d RegisterTrajectory returned %s, want %s", i, description(sum), step.want)
 		e.that(description(e.summary("a")) == step.want, "after step %d the trajectory holds %s, want %s", i, description(e.summary("a")), step.want)
+	}
+	for i, step := range detailSteps {
+		e.mustRegister("b", describe(step.set))
+		e.that(sameDetails(e.details("b"), step.want), "after step %d of the details the trajectory holds %v, want %v", i, e.details("b").GetDescription(), step.want)
+	}
+	for what, d := range map[string]*pb.TrajectoryDescription{"attempt": {Attempt: -1}, "group_index": {GroupIndex: int32p(-1)}} {
+		_, err := e.register("a", describe(d))
+		e.code(err, "RegisterTrajectory with a negative "+what, codes.InvalidArgument)
+		_, err = e.open("a", &pb.OpenTrajectoryRequest{Description: d})
+		e.code(err, "OpenTrajectory with a negative "+what, codes.InvalidArgument)
 	}
 }
 
 func checkRegisterRepeat(e *env) {
 	req := func() *pb.RegisterTrajectoryRequest {
-		return &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}}
+		return describe(&pb.TrajectoryDescription{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"},
+			Agent: &pb.Agent{Name: "agent"}, Notes: "note", Extra: object(map[string]any{"k": "v"})})
 	}
 	first := e.mustRegister("a", req())
 	e.that(sameSummary(e.mustRegister("a", req()), first), "repeating RegisterTrajectory on a PENDING trajectory changed it")
@@ -83,18 +134,24 @@ func checkRegisterRepeat(e *env) {
 	again := e.mustRegister("a", req())
 	e.that(sameSummary(again, before), "repeating RegisterTrajectory on a RUNNING trajectory changed it: before %v, after %v", before, again)
 	e.that(sameSummary(e.summary("a"), before), "repeating RegisterTrajectory changed the stored trajectory")
+	details := e.details("a")
+	e.mustRegister("a", req())
+	e.that(sameSummary(e.details("a"), details), "repeating RegisterTrajectory changed the details")
 	e.mustAppend("a", token, turn(2, "v2"))
 }
 
 func checkRegisterFinished(e *env) {
-	e.mustRegister("a", &pb.RegisterTrajectoryRequest{SampleKey: "key", TaskId: "task", Labels: map[string]string{"k": "v"}})
+	e.mustRegister("a", &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{SampleKey: "key", TaskId: "task", Labels: map[string]string{"k": "v"}}})
 	e.writer("a", "v1")
 	e.mustFinish("a", completed)
 	before := e.summary("a")
-	sum, err := e.register("a", &pb.RegisterTrajectoryRequest{SampleKey: "key2", TaskId: "task2", GroupId: "group2", Labels: map[string]string{"k": "v2", "new": "1"}})
+	details := e.details("a")
+	sum, err := e.register("a", describe(&pb.TrajectoryDescription{SampleKey: "key2", TaskId: "task2", GroupId: "group2", SessionId: "s", Attempt: 3,
+		Labels: map[string]string{"k": "v2", "new": "1"}, Agent: &pb.Agent{Name: "other"}, Notes: "other", Extra: object(map[string]any{"new": 1.0})}))
 	e.ok(err, "RegisterTrajectory on a finished trajectory")
 	e.that(proto.Equal(sum, before), "RegisterTrajectory on a finished trajectory did not return the stored summary: stored %v, returned %v", before, sum)
 	e.that(proto.Equal(e.summary("a"), before), "RegisterTrajectory changed a finished trajectory")
+	e.that(proto.Equal(e.details("a"), details), "RegisterTrajectory changed the details of a finished trajectory")
 }
 
 func checkOpen(e *env) {
@@ -183,7 +240,7 @@ func checkOpenSummary(e *env) {
 		e.mustAppend("a", resp.GetWriteToken(), turn(i, "v1"))
 	}
 	// RegisterTrajectory issues no token, so it is no takeover.
-	e.mustRegister("a", &pb.RegisterTrajectoryRequest{TaskId: "task"})
+	e.mustRegister("a", &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{TaskId: "task"}})
 	for takeovers := int32(1); takeovers <= 3; takeovers++ {
 		resp = e.mustOpen("a")
 		e.that(resp.GetSummary().GetNumTurns() == 3, "OpenTrajectory reports %d turns, want the 3 stored", resp.GetSummary().GetNumTurns())
@@ -191,15 +248,19 @@ func checkOpenSummary(e *env) {
 		e.that(e.summary("a").GetTakeovers() == takeovers, "the stored summary reports %d takeovers, want %d", e.summary("a").GetTakeovers(), takeovers)
 	}
 	e.mustAppend("a", resp.GetWriteToken(), turn(3, "v1"))
-	e.that(e.mustOpen("a").GetSummary().GetNumTurns() == 4, "OpenTrajectory does not report a turn stored after the previous open")
+	last := e.mustOpen("a").GetSummary()
+	e.that(last.GetNumTurns() == 4 && last.GetNumSteps() == 8, "OpenTrajectory reports %d turns and %d steps after 4 turns of 2 steps", last.GetNumTurns(), last.GetNumSteps())
 }
 
 func checkOpenFinished(e *env) {
 	e.writer("a", "v1")
 	e.mustFinish("a", infraFailed)
 	before := e.summary("a")
-	resp, err := e.open("a", &pb.OpenTrajectoryRequest{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"}})
+	details := e.details("a")
+	resp, err := e.open("a", &pb.OpenTrajectoryRequest{Description: &pb.TrajectoryDescription{SampleKey: "key", TaskId: "task", GroupId: "group", Labels: map[string]string{"k": "v"},
+		Notes: "note", Extra: object(map[string]any{"k": "v"})}})
 	e.ok(err, "OpenTrajectory on a finished trajectory")
+	e.that(proto.Equal(e.details("a"), details), "OpenTrajectory changed the details of a finished trajectory")
 	e.that(resp.GetWriteToken() == "", "OpenTrajectory on a finished trajectory returned a write token")
 	e.that(proto.Equal(resp.GetSummary(), before), "OpenTrajectory on a finished trajectory did not return the stored summary: stored %v, returned %v", before, resp.GetSummary())
 	e.that(proto.Equal(e.summary("a"), before), "OpenTrajectory changed a finished trajectory")
@@ -207,10 +268,15 @@ func checkOpenFinished(e *env) {
 
 func checkOpenDescribes(e *env) {
 	for i, step := range mergeSteps {
-		resp, err := e.open("a", &pb.OpenTrajectoryRequest{SampleKey: step.key, TaskId: step.task, GroupId: step.group, Labels: step.labels})
+		resp, err := e.open("a", &pb.OpenTrajectoryRequest{Description: step.set})
 		e.ok(err, "OpenTrajectory")
 		e.that(description(resp.GetSummary()) == step.want, "after step %d OpenTrajectory returned %s, want %s", i, description(resp.GetSummary()), step.want)
 		e.that(description(e.summary("a")) == step.want, "after step %d the trajectory holds %s, want %s", i, description(e.summary("a")), step.want)
+	}
+	for i, step := range detailSteps {
+		_, err := e.open("b", &pb.OpenTrajectoryRequest{Description: step.set})
+		e.ok(err, "OpenTrajectory")
+		e.that(sameDetails(e.details("b"), step.want), "after step %d of the details the trajectory holds %v, want %v", i, e.details("b").GetDescription(), step.want)
 	}
 }
 
@@ -230,6 +296,13 @@ func checkAppendRequired(e *env) {
 			_, err = e.append(id, tok, turn(index, ""))
 			e.code(err, fmt.Sprintf("AppendTurn with index %d on the trajectory %q", index, id), codes.InvalidArgument)
 		}
+	}
+	// A turn that breaks a rule of TS-120 to TS-126 is refused the same way,
+	// whatever the state of the trajectory. The checks of those requirements
+	// cover each rule.
+	for id, tok := range map[string]string{"open": token, "pending": "token", "finished": finishedToken, "unknown": "token"} {
+		_, err := e.append(id, tok, &pb.Turn{Index: 1})
+		e.code(err, fmt.Sprintf("AppendTurn with a turn that holds nothing on the trajectory %q", id), codes.InvalidArgument)
 	}
 	e.that(e.summary("open").GetNumTurns() == 1, "a rejected AppendTurn changed the number of turns")
 }
@@ -301,7 +374,7 @@ func checkAppendReplacesLast(e *env) {
 		e.ok(e.checkpoint("a", token, int32(n), ref), "RecordCheckpoint")
 	}
 	replacement := turn(2, "v2")
-	replacement.Output.Content = "replaced"
+	reply(replacement).Message = text("replaced")
 	n := e.mustAppend("a", token, replacement)
 	e.that(n == 3, "AppendTurn that replaces the last turn returned num_turns %d, want 3", n)
 	turns := e.turns("a")
@@ -416,7 +489,7 @@ func checkConcurrentWriters(e *env) {
 				n := resp.GetSummary().GetNumTurns()
 				for step := 0; step < 5; step++ {
 					t := turn(int(n), "v1")
-					t.Model = token
+					reply(t).ModelName = token
 					start := clock.Add(1)
 					done := written{start, token, n}
 					switch step {
@@ -475,7 +548,7 @@ func checkConcurrentWriters(e *env) {
 	}
 	for i, t := range turns {
 		e.that(int(t.GetIndex()) == i, "position %d holds the turn with index %d: the turns are not contiguous", i, t.GetIndex())
-		e.that(acknowledged[fmt.Sprint(t.GetIndex(), " ", t.GetModel())], "turn %d is stored but its write was never acknowledged", i)
+		e.that(acknowledged[fmt.Sprint(t.GetIndex(), " ", reply(t).GetModelName())], "turn %d is stored but its write was never acknowledged", i)
 	}
 	e.that(int(sum.GetTakeovers()) == workers*rounds-1, "%d OpenTrajectory calls gave %d takeovers", workers*rounds, sum.GetTakeovers())
 }
@@ -576,6 +649,20 @@ func checkPolicyVersions(e *env) {
 	e.versions("a", "with turns of versions a, b, c", "a", "c", true)
 	e.writer("b", "", "v1")
 	e.versions("b", "with turns of an empty version and v1", "", "v1", true)
+	// Only agent steps count. Turns without one change nothing, wherever
+	// they are.
+	token = e.writer("c")
+	only := func(i int, source pb.StepSource) *pb.Turn {
+		return &pb.Turn{Index: int32(i), Steps: []*pb.Step{{Source: source, Message: text("no reply")}}}
+	}
+	e.mustAppend("c", token, only(0, system))
+	e.versions("c", "with a system step and no agent step", "", "", false)
+	e.mustAppend("c", token, turn(1, "v1"))
+	e.mustAppend("c", token, only(2, user))
+	e.versions("c", "with a v1 agent step between turns without one", "v1", "v1", false)
+	e.mustAppend("c", token, turn(3, "v2"))
+	e.mustAppend("c", token, only(4, user))
+	e.versions("c", "with agent steps of v1 and v2, and a last turn without one", "v1", "v2", true)
 }
 
 func checkMixedPolicyVersions(e *env) {
@@ -654,6 +741,30 @@ func checkPolicyVersionsAfterChange(e *env) {
 	e.versions("c", "after keeping 2 turns of v1, v3, v3", "v1", "v3", true)
 	e.mustAppend("c", token, turn(1, "v1"))
 	e.versions("c", "after replacing the v3 turn of v1, v3 with a v1 turn", "v1", "v1", false)
+
+	// Turns without an agent step, replaced and dropped around agent steps.
+	only := func(i int) *pb.Turn {
+		return &pb.Turn{Index: int32(i), Steps: []*pb.Step{{Source: user, Message: text("no reply")}}}
+	}
+	token = e.writer("d", "v1")
+	e.mustAppend("d", token, only(1))
+	e.mustAppend("d", token, turn(2, "v2"))
+	e.mustAppend("d", token, only(2))
+	e.versions("d", "after replacing the only v2 turn with a turn that has no agent step", "v1", "v1", false)
+	e.mustAppend("d", token, turn(2, "v2"))
+	e.mustAppend("d", token, only(3))
+	e.versions("d", "with v1, a turn without an agent step, v2 and another such turn", "v1", "v2", true)
+	_, err = e.truncate("d", token, 3)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("d", "after dropping a last turn that has no agent step", "v1", "v2", true)
+	_, err = e.truncate("d", token, 2)
+	e.ok(err, "TruncateTrajectory")
+	e.versions("d", "after dropping the v2 turn", "v1", "v1", false)
+	e.mustAppend("d", token, only(0+2))
+	_, err = e.truncate("d", token, 0)
+	e.ok(err, "TruncateTrajectory")
+	e.mustAppend("d", token, only(0))
+	e.versions("d", "after starting over with a turn that has no agent step", "", "", false)
 }
 
 func checkCheckpoint(e *env) {
@@ -730,33 +841,38 @@ func checkFinishErrors(e *env) {
 }
 
 func checkFinish(e *env) {
-	score := 0.25
-	extra := map[string][]byte{"sample": []byte("opaque"), "more": {0, 1, 2}}
+	reward := 0.25
+	extra := object(map[string]any{"sample": "opaque", "more": []any{0.0, 1.0, 2.0}})
 	for i, st := range []pb.TrajectoryStatus{completed, truncated, infraFailed, cancelled} {
 		id := fmt.Sprint("t", i)
+		e.mustRegister(id, describe(&pb.TrajectoryDescription{Notes: "note", Extra: object(map[string]any{"sample": "from register", "kept": true})}))
 		token := e.writer(id, "v1", "v2")
 		if i%2 == 1 {
 			token = "" // The owner of an episode finishes without a token.
 		}
-		resp, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: st, WriteToken: token, Score: &score, Outcome: "the reason", Extra: extra})
+		resp, err := e.finish(id, &pb.FinishTrajectoryRequest{Status: st, WriteToken: token, TotalReward: &reward, Outcome: "the reason", Extra: extra})
 		e.ok(err, fmt.Sprintf("FinishTrajectory as %s", st))
 		e.that(!resp.GetAlreadyFinished(), "the first FinishTrajectory reports already_finished")
-		sum, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: id, SummaryOnly: true, IncludeExtra: true})
-		e.ok(err, "GetTrajectory")
-		e.that(sum.GetStatus() == st && sum.Score != nil && sum.GetScore() == score && sum.GetOutcome() == "the reason" && sum.GetNumTurns() == 2,
+		sum := e.details(id)
+		e.that(sum.GetStatus() == st && sum.TotalReward != nil && sum.GetTotalReward() == reward && sum.GetOutcome() == "the reason" && sum.GetNumTurns() == 2,
 			"after FinishTrajectory as %s the summary is %v", st, sum)
 		e.that(sum.GetFinishTime().IsValid(), "finish_time is not set on a finished trajectory")
-		e.that(len(sum.GetExtra()) == 2 && bytes.Equal(sum.GetExtra()["sample"], extra["sample"]) && bytes.Equal(sum.GetExtra()["more"], extra["more"]),
-			"the extra data of FinishTrajectory was not stored")
-		sum.Extra = nil
-		e.that(proto.Equal(resp.GetSummary(), sum), "FinishTrajectory returned %v, and the stored summary is %v", resp.GetSummary(), sum)
+		// Each key of the request is set in the extra data, and the others stay.
+		e.that(sameDetails(sum, &pb.TrajectoryDescription{Notes: "note", Extra: object(map[string]any{"sample": "opaque", "more": []any{0.0, 1.0, 2.0}, "kept": true})}),
+			"the extra data of FinishTrajectory was not merged into the trajectory's: %v", sum.GetDescription())
+		e.that(proto.Equal(resp.GetSummary(), e.summary(id)), "FinishTrajectory returned %v, and the stored summary is %v", resp.GetSummary(), e.summary(id))
 	}
-	// Without a score, an outcome or extra data, on a trajectory that was never opened.
+	// Without a total reward, an outcome or extra data, on a trajectory that was never opened.
 	e.mustRegister("pending", nil)
 	sum := e.mustFinish("pending", cancelled).GetSummary()
-	e.that(sum.GetStatus() == cancelled && sum.Score == nil && sum.GetOutcome() == "" && sum.GetFinishTime().IsValid(), "FinishTrajectory on a PENDING trajectory returned %v", sum)
+	e.that(sum.GetStatus() == cancelled && sum.TotalReward == nil && sum.GetOutcome() == "" && sum.GetFinishTime().IsValid(), "FinishTrajectory on a PENDING trajectory returned %v", sum)
 	e.writer("open", "v1")
 	e.that(e.summary("pending").GetFinishTime() != nil && e.summary("open").GetFinishTime() == nil, "finish_time is not set exactly on the finished trajectories")
+	// A total reward of 0 is a total reward.
+	zero := 0.0
+	_, err := e.finish("open", &pb.FinishTrajectoryRequest{Status: completed, TotalReward: &zero})
+	e.ok(err, "FinishTrajectory with a total reward of 0")
+	e.that(e.summary("open").TotalReward != nil && e.summary("open").GetTotalReward() == 0, "a total reward of 0 was not stored as one")
 }
 
 func checkFinishRepeat(e *env) {
@@ -769,20 +885,17 @@ func checkFinishRepeat(e *env) {
 	}
 	e.that(e.summary("a").GetStatus() == running, "a FinishTrajectory that gave ABORTED changed the status")
 	score, other := 1.0, 2.0
-	first, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: token, Score: &score, Outcome: "first", Extra: map[string][]byte{"k": []byte("first")}})
+	first, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: token, TotalReward: &score, Outcome: "first", Extra: object(map[string]any{"k": "first"})})
 	e.ok(err, "FinishTrajectory")
 	e.that(!first.GetAlreadyFinished(), "the first FinishTrajectory reports already_finished")
-	stored, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
-	e.ok(err, "GetTrajectory")
+	stored := e.details("a")
 	// The same status again, whatever else the request holds and whoever sends it.
 	for what, tok := range map[string]string{"no token": "", "the current token": token, "a stale token": stale, "a string that was never a token": token + stale} {
-		again, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok, Score: &other, Outcome: "second", Extra: map[string][]byte{"k": []byte("second")}})
+		again, err := e.finish("a", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: tok, TotalReward: &other, Outcome: "second", Extra: object(map[string]any{"k": "second", "new": 1.0})})
 		e.ok(err, "FinishTrajectory with the same status and "+what)
 		e.that(again.GetAlreadyFinished(), "FinishTrajectory with the same status and %s does not report already_finished", what)
 		e.that(proto.Equal(again.GetSummary(), first.GetSummary()), "FinishTrajectory with the same status and %s returned %v, and the stored summary is %v", what, again.GetSummary(), first.GetSummary())
-		now, _, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: "a", SummaryOnly: true, IncludeExtra: true})
-		e.ok(err, "GetTrajectory")
-		e.that(proto.Equal(now, stored), "FinishTrajectory with the same status and %s changed the trajectory", what)
+		e.that(proto.Equal(e.details("a"), stored), "FinishTrajectory with the same status and %s changed the trajectory", what)
 	}
 }
 

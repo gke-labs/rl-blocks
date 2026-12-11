@@ -16,35 +16,52 @@ syntax = "proto3";
 
 package rl_blocks.trajectory_store.v1alpha1;
 
+import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1;trajectorystorev1alpha1";
 
 // TrajectoryStore is a durable record of agent episodes, saved one model call
-// at a time.
+// at a time. The record follows the Agent Trajectory Interchange Format
+// (ATIF) of the Harbor project.
 //
 // The specification, blocks/trajectory-store/SPEC.md, is the definition of
 // what an implementation must do. It defines the terms used here, the error
 // that each condition gives, the minimum limits, and what a retry of each
 // call does. The comments in this file summarize it.
 //
+// The messages Step, Content, ContentPart, ImageSource, AudioSource, ToolCall,
+// ObservationResult, SubagentTrajectoryRef, Metrics and Agent are the objects
+// of ATIF v1.8, with the field names of ATIF. The fields that ATIF does not
+// have are marked. "ATIF mapping" in the specification says how what
+// GetTrajectory returns becomes an ATIF document. The mapping runs in the
+// reader.
+//
 // Every call rejects an empty run_id or trajectory_id with INVALID_ARGUMENT.
-// The store never interprets messages, tokens or extra data. It saves them
-// and returns them. Every field of a message and of a tool call, the error
-// of a turn and extra data may hold anything. The other strings a caller
-// sets must not hold a NUL character. "Strings" in the specification lists
-// them.
+// The store never interprets messages, token ids or extra data. It saves them
+// and returns them. The names a caller sets must not hold a NUL character.
+// "Strings" in the specification lists them. No number in a request may be
+// NaN or infinite. Both give INVALID_ARGUMENT, and so does the top-level key
+// "rl_blocks" in the extra data of a step or of a trajectory.
 service TrajectoryStore {
-  // RegisterTrajectory sets the descriptive fields of a trajectory and
-  // creates it, with status PENDING, when it does not exist. It needs no
-  // write token. A finished trajectory is left unchanged.
+  // RegisterTrajectory sets the description of a trajectory and creates it,
+  // with status PENDING, when it does not exist. It needs no write token. A
+  // finished trajectory is left unchanged.
+  //
+  // Errors, in the order they are checked:
+  //   INVALID_ARGUMENT    an empty label key, a negative attempt or group
+  //                       index, a NUL character in a name, a number that is
+  //                       NaN or infinite, or the key "rl_blocks" in extra.
+  //   RESOURCE_EXHAUSTED  a name is longer, or the trajectory would carry
+  //                       more labels or larger details, than the store
+  //                       accepts.
   rpc RegisterTrajectory(RegisterTrajectoryRequest) returns (RegisterTrajectoryResponse);
 
   // OpenTrajectory makes the caller the writer of a trajectory and creates
   // it when it does not exist. It returns a write token and sets the status
   // to RUNNING. Every token returned earlier for the trajectory stops
   // working. A finished trajectory is left unchanged and no token is
-  // returned.
+  // returned. Its errors are those of RegisterTrajectory.
   rpc OpenTrajectory(OpenTrajectoryRequest) returns (OpenTrajectoryResponse);
 
   // AppendTurn stores one turn. The turn's index must be the number of turns
@@ -52,20 +69,33 @@ service TrajectoryStore {
   // turn.
   //
   // Errors, in the order they are checked:
-  //   INVALID_ARGUMENT     no write token, no turn, or a negative index.
-  //   RESOURCE_EXHAUSTED   the turn is larger than the store accepts, or
-  //                        the trajectory already has as many turns as the
-  //                        store accepts.
+  //   INVALID_ARGUMENT     no write token, no turn, a negative index, or a
+  //                        turn that breaks a rule of "Steps" in the
+  //                        specification: its shape, a NUL character in a
+  //                        name, a number that is NaN or infinite, or the
+  //                        key "rl_blocks" in the extra data of a step.
+  //   RESOURCE_EXHAUSTED   the turn or a name in it is larger than the store
+  //                        accepts, or the trajectory already has as many
+  //                        turns as the store accepts.
   //   NOT_FOUND            the trajectory does not exist.
   //   FAILED_PRECONDITION  the trajectory is finished.
   //   ABORTED              the write token is not the current one.
   //   OUT_OF_RANGE         the index is neither the next turn nor the last.
+  //                        Or the turn does not fit what is stored before
+  //                        it: a result names no tool call of the last agent
+  //                        step or one that is answered already, or
+  //                        prompt_prefix_len is above the length of the
+  //                        previous agent step's full sequence.
   rpc AppendTurn(AppendTurnRequest) returns (AppendTurnResponse);
 
   // TruncateTrajectory drops every turn at or after num_turns_to_keep, and
-  // every checkpoint recorded for more turns than are kept. Its errors are
-  // those of AppendTurn without OUT_OF_RANGE. A negative num_turns_to_keep
-  // gives INVALID_ARGUMENT.
+  // every checkpoint recorded for more turns than are kept.
+  //
+  // Errors, in the order they are checked:
+  //   INVALID_ARGUMENT     no write token, or a negative num_turns_to_keep.
+  //   NOT_FOUND            the trajectory does not exist.
+  //   FAILED_PRECONDITION  the trajectory is finished.
+  //   ABORTED              the write token is not the current one.
   rpc TruncateTrajectory(TruncateTrajectoryRequest) returns (TruncateTrajectoryResponse);
 
   // RecordCheckpoint notes that a snapshot kept outside the store matches the
@@ -73,7 +103,8 @@ service TrajectoryStore {
   // replaces the reference.
   //
   // Errors, in the order they are checked:
-  //   INVALID_ARGUMENT     no reference, or a negative num_turns.
+  //   INVALID_ARGUMENT     no reference, a NUL character in it, or a
+  //                        negative num_turns.
   //   RESOURCE_EXHAUSTED   the reference is longer, or the trajectory has
   //                        more checkpoints, than the store accepts.
   //   NOT_FOUND            the trajectory does not exist.
@@ -82,21 +113,37 @@ service TrajectoryStore {
   //   OUT_OF_RANGE         num_turns is above the number of turns stored.
   rpc RecordCheckpoint(RecordCheckpointRequest) returns (RecordCheckpointResponse);
 
-  // FinishTrajectory closes a trajectory with its final status, score,
-  // outcome and extra data. A finished trajectory accepts no further change.
+  // FinishTrajectory closes a trajectory with its final status, total reward,
+  // outcome and extra data. A finished trajectory accepts no further change
+  // except to its metrics.
   //
   // The first finish wins. Finishing again with the same status changes
   // nothing and returns the stored summary with already_finished set. The
   // write token is not checked in that case. Finishing again with another
   // status gives FAILED_PRECONDITION.
   //
-  // Other errors, in the order they are checked:
-  //   INVALID_ARGUMENT    the status is not a finished status.
-  //   RESOURCE_EXHAUSTED  the outcome or the extra data is larger than the
-  //                       store accepts.
-  //   NOT_FOUND           the trajectory does not exist.
-  //   ABORTED             a write token was given and is not the current one.
+  // Errors, in the order they are checked:
+  //   INVALID_ARGUMENT     the status is not a finished status, a NUL
+  //                        character in the outcome, a number that is NaN or
+  //                        infinite, or the key "rl_blocks" in extra.
+  //   RESOURCE_EXHAUSTED   the outcome is longer, or the details would be
+  //                        larger, than the store accepts.
+  //   NOT_FOUND            the trajectory does not exist.
+  //   FAILED_PRECONDITION  the trajectory is finished with another status.
+  //   ABORTED              a write token was given and is not the current one.
   rpc FinishTrajectory(FinishTrajectoryRequest) returns (FinishTrajectoryResponse);
+
+  // UpdateMetrics sets keys of the metrics of a trajectory. Each top-level
+  // key in the request replaces the stored key of the same name. Every other
+  // key stays. It needs no write token. It is the one call that changes a
+  // finished trajectory, and it changes nothing but the metrics.
+  //
+  // Errors, in the order they are checked:
+  //   INVALID_ARGUMENT    no key in metrics, or a number that is NaN or
+  //                       infinite.
+  //   RESOURCE_EXHAUSTED  the metrics would be larger than the store accepts.
+  //   NOT_FOUND           the trajectory does not exist.
+  rpc UpdateMetrics(UpdateMetricsRequest) returns (UpdateMetricsResponse);
 
   // GetTrajectory streams one trajectory: its summary first, then its turns
   // in ascending order. If turns are replaced or dropped while the stream is
@@ -132,79 +179,257 @@ enum TrajectoryStatus {
   TRAJECTORY_STATUS_CANCELLED = 6;
 }
 
-// ToolCall is one tool call in a model reply.
+// StepSource is ATIF's source of a step.
+enum StepSource {
+  // Not a source. Rejected in a step.
+  STEP_SOURCE_UNSPECIFIED = 0;
+  // A system prompt, or an event of the system around the agent.
+  STEP_SOURCE_SYSTEM = 1;
+  // A message of the user or of the environment.
+  STEP_SOURCE_USER = 2;
+  // A reply of the agent.
+  STEP_SOURCE_AGENT = 3;
+}
+
+// ImageSource is ATIF's reference to an image kept outside the trajectory.
+message ImageSource {
+  // The MIME type of the image. ATIF lists the types it allows. The store
+  // does not check it.
+  string media_type = 1;
+  // A file path or a URL.
+  string path = 2;
+}
+
+// AudioSource is ATIF's reference to an audio file kept outside the
+// trajectory.
+message AudioSource {
+  // The MIME type of the audio. ATIF lists the types it allows. The store
+  // does not check it.
+  string media_type = 1;
+  // A file path or a URL.
+  string path = 2;
+  // Length in seconds.
+  optional double duration_sec = 3;
+}
+
+// ContentPart is ATIF's part of a multimodal content. Exactly one field is
+// set.
+message ContentPart {
+  oneof part {
+    // A text part.
+    string text = 1;
+    // An image part.
+    ImageSource image = 2;
+    // An audio part.
+    AudioSource audio = 3;
+  }
+}
+
+// Content is a text, or a list of parts for multimodal content. ATIF writes
+// it as a string or as an array. At most one of the two fields is set.
+message Content {
+  // The text of a content that is text only.
+  string text = 1;
+  // The parts of a multimodal content.
+  repeated ContentPart parts = 2;
+}
+
+// ToolCall is ATIF's tool call of an agent step.
 message ToolCall {
-  // The id the model gave the call.
-  string id = 1;
+  // The id of the call. An observation result names it in source_call_id.
+  string tool_call_id = 1;
   // The tool that is called.
-  string name = 2;
-  // Arguments as the model produced them, normally a JSON object.
-  string arguments = 3;
+  string function_name = 2;
+  // The arguments, as a JSON object.
+  google.protobuf.Struct arguments = 3;
+  // Opaque data owned by the caller.
+  google.protobuf.Struct extra = 4;
 }
 
-// Message is one chat message.
-message Message {
-  // "system", "user", "assistant" or "tool".
-  string role = 1;
-  // The text of the message.
-  string content = 2;
-  // The tool calls an assistant message makes.
-  repeated ToolCall tool_calls = 3;
-  // For role "tool": the id of the tool call this message answers.
-  string tool_call_id = 4;
-  // The name of the author or of the tool, where the chat format has one.
-  string name = 5;
+// SubagentTrajectoryRef is ATIF's reference to the trajectory of a subagent.
+// trajectory_id or trajectory_path must be set.
+message SubagentTrajectoryRef {
+  // The id of the subagent's trajectory. In this store, a trajectory of the
+  // same run.
+  string trajectory_id = 1;
+  // Where the subagent's trajectory lives outside the store.
+  string trajectory_path = 2;
+  // The session id of the subagent's trajectory, for information.
+  string session_id = 3;
+  // Opaque data owned by the caller.
+  google.protobuf.Struct extra = 4;
 }
 
-// Usage holds the cost of one model call.
-message Usage {
-  // Number of tokens in the model input.
-  int32 prompt_tokens = 1;
+// ObservationResult is ATIF's result of one tool call or action of an agent
+// step. A turn carries the results for the last agent step stored before it.
+message ObservationResult {
+  // The tool_call_id of the tool call this result answers. Empty for a
+  // result that answers no tool call.
+  string source_call_id = 1;
+  // The output of the tool or action.
+  Content content = 2;
+  // The subagent trajectories the action delegated to.
+  repeated SubagentTrajectoryRef subagent_trajectory_ref = 3;
+  // Opaque data owned by the caller.
+  google.protobuf.Struct extra = 4;
+}
+
+// Metrics is ATIF's record of one model call. ATIF's prompt_token_ids is not
+// stored: Step.prompt_prefix_len and Step.prompt_suffix_token_ids hold the
+// model input without repeating the history, and the ATIF mapping rebuilds it.
+message Metrics {
+  // Number of tokens in the model input, cached ones included.
+  optional int32 prompt_tokens = 1;
   // Number of tokens the model generated.
-  int32 completion_tokens = 2;
-  // Wall-clock time of the model call, in milliseconds.
-  int64 latency_ms = 3;
-}
-
-// TokenRecord holds the exact tokens of one turn. Only RL training needs it.
-message TokenRecord {
-  // Number of tokens at the start of this turn's model input that are
-  // identical to the previous turn's full sequence (its input plus its
-  // output). 0 for the first turn.
-  int32 input_prefix_len = 1;
-  // The model input tokens of this turn after the shared prefix.
-  repeated int32 input_token_ids = 2;
-  // The tokens the model generated.
-  repeated int32 output_token_ids = 3;
+  optional int32 completion_tokens = 2;
+  // How many of prompt_tokens came from a cache.
+  optional int32 cached_tokens = 3;
+  // The cost of the call.
+  optional double cost_usd = 4;
+  // The token ids the model generated.
+  repeated int32 completion_token_ids = 5;
   // Log-probability of each generated token under the serving policy.
-  repeated float output_logprobs = 4;
+  repeated double logprobs = 6;
+  // Opaque data owned by the caller, such as the latency of the call.
+  google.protobuf.Struct extra = 7;
 }
 
-// Turn is one model call in a trajectory. Every field except index and
-// create_time is optional and is returned exactly as written.
+// Step is ATIF's step: a system message, a user message, or one agent reply.
+// Every field except step_id is set by the caller and is returned exactly as
+// written. ATIF's observation is not a field of a step: the results of an
+// agent step are in the turns after it, in Turn.results.
+message Step {
+  // Position in the trajectory, starting at 1. Set by the store. A value
+  // sent by a caller is ignored.
+  int32 step_id = 1;
+  // When the step happened. Optional. It must be a valid timestamp: the
+  // years 1 to 9999. The ATIF mapping uses the create_time
+  // of the turn when it is not set.
+  google.protobuf.Timestamp timestamp = 2;
+  // Required.
+  StepSource source = 3;
+  // The system prompt, the user message or the agent's reply.
+  Content message = 4;
+  // Name of the model that was called. Agent steps only.
+  string model_name = 5;
+  // ATIF's reasoning_effort, a label or a score. Agent steps only.
+  oneof reasoning_effort {
+    string reasoning_effort_label = 6;
+    double reasoning_effort_score = 7;
+  }
+  // The agent's reasoning. Agent steps only.
+  string reasoning_content = 8;
+  // The tool calls of the reply. Agent steps only.
+  repeated ToolCall tool_calls = 9;
+  // The record of the model call. Agent steps only.
+  Metrics metrics = 10;
+  // How many model calls the step stands for. 1 for a step that a turn
+  // writer stores. An agent step with 0 made no model call: it carries no
+  // metrics, no reasoning_content, no prompt_prefix_len above 0 and no
+  // prompt_suffix_token_ids.
+  optional int32 llm_call_count = 11;
+  // True for a step copied from an earlier trajectory to give context.
+  optional bool is_copied_context = 12;
+  // Opaque data owned by the caller. Must not have the top-level key
+  // "rl_blocks".
+  google.protobuf.Struct extra = 13;
+
+  // The fields below are not in ATIF. The ATIF mapping writes them in
+  // extra.rl_blocks of the step.
+
+  // The caller's name for the model weights that produced the reply. An
+  // empty value counts as a value when agent steps are compared. Agent steps
+  // only.
+  string policy_version = 14;
+  // The reward the environment gave at this step.
+  optional double reward = 15;
+  // True when the environment ended the episode at this step.
+  optional bool done = 16;
+  // How many token ids at the start of this step's model input are the
+  // start of the full sequence of the agent step before it. The full
+  // sequence of an agent step is its model input followed by
+  // metrics.completion_token_ids. 0 on the first agent step. Must not be
+  // negative or above the length of that sequence. Agent steps only.
+  int32 prompt_prefix_len = 17;
+  // The token ids of this step's model input after that prefix. Agent steps
+  // only.
+  repeated int32 prompt_suffix_token_ids = 18;
+}
+
+// Turn is what one AppendTurn call stores. A turn writer stores one turn per
+// model call: the results of the previous reply's tool calls, then the
+// messages that the call added as system and user steps, then the reply as
+// one agent step. A turn holds at least one result or step. It holds at most
+// one agent step, which is its last step.
 message Turn {
   // Position in the trajectory, starting at 0.
   int32 index = 1;
-  // Messages added since the previous turn.
-  repeated Message input_messages = 2;
-  // The model's reply.
-  Message output = 3;
-  // Name of the model that was called.
-  string model = 4;
-  // The cost of the model call.
-  Usage usage = 5;
-  // Set when the model call failed.
-  string error = 6;
-  // Exact tokens, for RL training.
-  TokenRecord tokens = 7;
-  // The caller's name for the model weights that produced the reply. An
-  // empty value counts as a value when turns are compared.
-  string policy_version = 8;
-  // Opaque data owned by the caller.
-  map<string, bytes> extra = 9;
+  // Results of the tool calls and actions of the last agent step stored
+  // before this turn. That step must exist when there are results. A result
+  // with a source_call_id must name a tool call of that step that no turn
+  // has answered yet. No two results of a turn share a non-empty
+  // source_call_id.
+  repeated ObservationResult results = 2;
+  // The steps this turn adds, in order.
+  repeated Step steps = 3;
   // The time the store last wrote this turn. Set by the store. A value sent
   // by a caller is ignored.
-  google.protobuf.Timestamp create_time = 10;
+  google.protobuf.Timestamp create_time = 4;
+}
+
+// Agent is ATIF's description of the agent system.
+message Agent {
+  // The name of the agent system.
+  string name = 1;
+  // The version of the agent system.
+  string version = 2;
+  // The model the agent uses when a step names none.
+  string model_name = 3;
+  // The tools the agent can call, each a JSON object in the form the model
+  // API takes.
+  repeated google.protobuf.Struct tool_definitions = 4;
+  // Opaque data owned by the caller.
+  google.protobuf.Struct extra = 5;
+}
+
+// TrajectoryDescription holds the fields a caller sets to describe a
+// trajectory. In a request, a field that is set replaces the stored value and
+// a field that is not set leaves it.
+message TrajectoryDescription {
+  // ATIF's session_id: the agent run the trajectory belongs to. A trajectory,
+  // its subagents and its continuations may share one.
+  string session_id = 1;
+  // A name for the sample that the caller can compute again after a restart.
+  // Several trajectories may share one.
+  string sample_key = 2;
+  // The caller's name for the task the episode attempts.
+  string task_id = 3;
+  // The caller's name for a set of sibling trajectories sampled from one
+  // task.
+  string group_id = 4;
+  // The position of the trajectory among the siblings of its group. Must not
+  // be negative.
+  optional int32 group_index = 5;
+  // How many times the episode was started, from 1. 0 means not stated. Must
+  // not be negative.
+  int32 attempt = 6;
+  // Key and value names to filter on. In a request each label is set,
+  // replacing a stored label with the same key. A key is never empty.
+  map<string, string> labels = 7;
+  // ATIF's continued_trajectory_ref: where the trajectory continues.
+  string continued_trajectory_ref = 8;
+
+  // The three fields below are the details. A summary carries them only in
+  // the response to a read that set include_details.
+
+  // The agent system. In a request it replaces the stored agent as a whole.
+  Agent agent = 9;
+  // ATIF's notes: free text about the trajectory.
+  string notes = 10;
+  // Opaque data owned by the caller. In a request each top-level key is set,
+  // replacing a stored key of the same name. Must not have the top-level key
+  // "rl_blocks".
+  google.protobuf.Struct extra = 11;
 }
 
 // Checkpoint is a caller's reference to a snapshot kept outside the store.
@@ -224,46 +449,40 @@ message TrajectorySummary {
   string run_id = 1;
   // Identifies the trajectory within its run.
   string trajectory_id = 2;
-  // A name for the sample that the caller can compute again after a restart.
-  // Several trajectories may share one.
-  string sample_key = 3;
-  // The caller's name for the task the episode attempts.
-  string task_id = 4;
-  // The caller's name for a set of sibling trajectories sampled from one
-  // task.
-  string group_id = 5;
-  // Key and value names the caller attached, to filter on. A key is never
-  // empty.
-  map<string, string> labels = 6;
+  // What callers set to describe the trajectory.
+  TrajectoryDescription description = 3;
   // PENDING, RUNNING or one of the finished statuses.
-  TrajectoryStatus status = 7;
+  TrajectoryStatus status = 4;
   // The final numeric result. Set when the trajectory was finished with one.
-  optional double score = 8;
+  optional double total_reward = 5;
   // Free-form reason for the final status.
-  string outcome = 9;
+  string outcome = 6;
   // Number of turns stored.
-  int32 num_turns = 10;
-  // policy_version of the first stored turn. Empty when there are no turns.
-  string first_policy_version = 11;
-  // policy_version of the last stored turn. Empty when there are no turns.
-  string last_policy_version = 12;
-  // True when the stored turns carry more than one distinct policy_version.
-  bool mixed_policy_versions = 13;
+  int32 num_turns = 7;
+  // Number of steps stored.
+  int32 num_steps = 8;
+  // policy_version of the first stored agent step. Empty when there is none.
+  string first_policy_version = 9;
+  // policy_version of the last stored agent step. Empty when there is none.
+  string last_policy_version = 10;
+  // True when the stored agent steps carry more than one distinct
+  // policy_version.
+  bool mixed_policy_versions = 11;
   // How many times a write token was issued for this trajectory when it
   // already had one.
-  int32 takeovers = 14;
+  int32 takeovers = 12;
   // The checkpoints recorded, in order of num_turns.
-  repeated Checkpoint checkpoints = 15;
-  // Opaque data owned by the caller. Present only in the response to a read
-  // that set include_extra.
-  map<string, bytes> extra = 16;
+  repeated Checkpoint checkpoints = 13;
+  // The metrics of the trajectory: values measured on it, set with
+  // UpdateMetrics. The ATIF mapping writes them as final_metrics.extra.
+  google.protobuf.Struct metrics = 14;
   // Set by the store when the trajectory is created. Never changes.
-  google.protobuf.Timestamp create_time = 17;
+  google.protobuf.Timestamp create_time = 15;
   // Set by the store when the trajectory changes. Never earlier than
   // create_time.
-  google.protobuf.Timestamp update_time = 18;
+  google.protobuf.Timestamp update_time = 16;
   // Set by the store when the trajectory is finished.
-  google.protobuf.Timestamp finish_time = 19;
+  google.protobuf.Timestamp finish_time = 17;
 }
 
 message RegisterTrajectoryRequest {
@@ -271,19 +490,12 @@ message RegisterTrajectoryRequest {
   string run_id = 1;
   // Required.
   string trajectory_id = 2;
-  // Replaces the stored sample key when not empty.
-  string sample_key = 3;
-  // Replaces the stored task id when not empty.
-  string task_id = 4;
-  // Replaces the stored group id when not empty.
-  string group_id = 5;
-  // Each label is set, replacing a stored label with the same key. Stored
-  // labels that are not named here stay. A key must not be empty.
-  map<string, string> labels = 6;
+  // The fields to set.
+  TrajectoryDescription description = 3;
 }
 
 message RegisterTrajectoryResponse {
-  // The trajectory after the call, without extra data.
+  // The trajectory after the call, without details.
   TrajectorySummary summary = 1;
 }
 
@@ -292,21 +504,15 @@ message OpenTrajectoryRequest {
   string run_id = 1;
   // Required.
   string trajectory_id = 2;
-  // Replaces the stored sample key when not empty.
-  string sample_key = 3;
-  // Replaces the stored task id when not empty.
-  string task_id = 4;
-  // Replaces the stored group id when not empty.
-  string group_id = 5;
-  // Applied as in RegisterTrajectoryRequest.
-  map<string, string> labels = 6;
+  // The fields to set, applied as in RegisterTrajectoryRequest.
+  TrajectoryDescription description = 3;
 }
 
 message OpenTrajectoryResponse {
   // The token to present on every turn write. It is an opaque string. Empty
   // when the trajectory is finished, in which case it can only be read.
   string write_token = 1;
-  // The trajectory after the call, without extra data. num_turns tells a
+  // The trajectory after the call, without details. num_turns tells a
   // restarted writer how much is stored.
   TrajectorySummary summary = 2;
 }
@@ -372,19 +578,36 @@ message FinishTrajectoryRequest {
   // Required. One of COMPLETED, TRUNCATED, INFRA_FAILED or CANCELLED.
   TrajectoryStatus status = 4;
   // The final numeric result. Leave it unset when there is none.
-  optional double score = 5;
+  optional double total_reward = 5;
   // Free-form reason for the status.
   string outcome = 6;
-  // Opaque data to keep with the trajectory.
-  map<string, bytes> extra = 7;
+  // Opaque data to keep with the trajectory. Each top-level key is set in
+  // the extra data of the description, replacing a stored key of the same
+  // name. Must not have the top-level key "rl_blocks".
+  google.protobuf.Struct extra = 7;
 }
 
 message FinishTrajectoryResponse {
-  // The stored summary, without extra data.
+  // The stored summary, without details.
   TrajectorySummary summary = 1;
   // True when the trajectory was already finished with this status and the
   // call changed nothing.
   bool already_finished = 2;
+}
+
+message UpdateMetricsRequest {
+  // Required.
+  string run_id = 1;
+  // Required.
+  string trajectory_id = 2;
+  // Required, with at least one key. Each top-level key replaces the stored
+  // key of the same name.
+  google.protobuf.Struct metrics = 3;
+}
+
+message UpdateMetricsResponse {
+  // The trajectory after the call, without details.
+  TrajectorySummary summary = 1;
 }
 
 message GetTrajectoryRequest {
@@ -396,8 +619,8 @@ message GetTrajectoryRequest {
   int32 from_turn = 3;
   // Return the summary alone.
   bool summary_only = 4;
-  // Include the summary's extra data.
-  bool include_extra = 5;
+  // Include the details in the summary.
+  bool include_details = 5;
 }
 
 // GetTrajectoryResponse is one item of the stream: the summary first, then
@@ -420,9 +643,9 @@ message GetSummariesRequest {
   repeated string sample_keys = 3;
   // When not empty, only trajectories in one of these statuses are returned.
   repeated TrajectoryStatus statuses = 4;
-  // Include the extra data, which can be large. A response too large to
-  // send gives RESOURCE_EXHAUSTED.
-  bool include_extra = 5;
+  // Include the details, which can be large. A response too large to send
+  // gives RESOURCE_EXHAUSTED.
+  bool include_details = 5;
 }
 
 message GetSummariesResponse {
@@ -458,7 +681,7 @@ message ListTrajectoriesRequest {
 }
 
 message ListTrajectoriesResponse {
-  // The trajectories of this page, without extra data. The order is the
+  // The trajectories of this page, without details. The order is the
   // implementation's choice.
   repeated TrajectorySummary summaries = 1;
   // An opaque string. Empty on the last page.

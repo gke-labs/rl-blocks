@@ -109,28 +109,28 @@ func mapError(err error) error {
 	return server.Unavailable(err)
 }
 
-// noExtra and withExtra are what recordColumns takes for the extra data. It
-// can be large, so it is read only when the caller asked for it.
+// noDetails and storedDetails are what recordColumns takes for the details.
+// They can be large, so they are read only when the caller asked for them.
 const (
-	noExtra     = "NULL::bytea"
-	storedExtra = "t.extra"
+	noDetails     = "NULL::bytea"
+	storedDetails = "t.details"
 )
 
-func extraColumn(with bool) string {
+func detailsColumn(with bool) string {
 	if with {
-		return storedExtra
+		return storedDetails
 	}
-	return noExtra
+	return noDetails
 }
 
 // recordColumns lists what scanRecord reads from "trajectories t", with the
-// given expression for the extra data. The checkpoints come along as three
+// given expression for the details. The checkpoints come along as three
 // arrays, which saves a second query.
-func recordColumns(extra string) string {
+func recordColumns(details string) string {
 	const checkpoint = `ARRAY(SELECT c.%s FROM checkpoints c
 		WHERE c.run_id = t.run_id AND c.trajectory_id = t.trajectory_id ORDER BY c.num_turns)`
 	return `t.run_id, t.trajectory_id, t.sample_key, t.task_id, t.group_id, t.labels::text, t.status, t.create_time, t.blob, ` +
-		extra + `, ` + fmt.Sprintf(checkpoint, "num_turns") + `, ` + fmt.Sprintf(checkpoint, "reference") + `, ` +
+		details + `, ` + fmt.Sprintf(checkpoint, "num_turns") + `, ` + fmt.Sprintf(checkpoint, "reference") + `, ` +
 		fmt.Sprintf(checkpoint, "create_time")
 }
 
@@ -150,7 +150,7 @@ func scanRecord(row scanner, more ...any) (*server.Record, error) {
 		times    []time.Time
 	)
 	dest := append([]any{&rec.RunID, &rec.TrajectoryID, &rec.SampleKey, &rec.TaskID, &rec.GroupID, &labels, &st,
-		&rec.CreateTime, &rec.Blob, &rec.Extra, &numTurns, &refs, &times}, more...)
+		&rec.CreateTime, &rec.Blob, &rec.Details, &numTurns, &refs, &times}, more...)
 	if err := row.Scan(dest...); err != nil {
 		return nil, err
 	}
@@ -206,16 +206,39 @@ type tx struct {
 	ops  []statement
 }
 
-// Turn reads inside the transaction that holds the trajectory's row lock.
-// Nothing the callback changed has been sent yet, so it sees what is stored.
-func (t *tx) Turn(index int32) ([]byte, error) {
-	var payload []byte
-	err := t.dbtx.QueryRow(t.ctx, `SELECT payload FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index = $3`,
-		t.key.RunID, t.key.TrajectoryID, index).Scan(&payload)
+// Details reads inside the transaction that holds the trajectory's row lock.
+func (t *tx) Details() ([]byte, error) {
+	var details []byte
+	err := t.dbtx.QueryRow(t.ctx, `SELECT details FROM trajectories WHERE run_id = $1 AND trajectory_id = $2`,
+		t.key.RunID, t.key.TrajectoryID).Scan(&details)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return payload, err
+	// The error goes back to the caller through the callback, so it is
+	// mapped here: a lost connection must reach the caller as one to retry.
+	return details, mapError(err)
+}
+
+// Turns reads inside the transaction that holds the trajectory's row lock.
+// Nothing the callback changed has been sent yet, so it sees what is stored.
+// One query returns the whole range.
+func (t *tx) Turns(from, to int32) ([][]byte, error) {
+	rows, err := t.dbtx.Query(t.ctx, `SELECT payload FROM turns
+		WHERE run_id = $1 AND trajectory_id = $2 AND turn_index >= $3 AND turn_index < $4 ORDER BY turn_index`,
+		t.key.RunID, t.key.TrajectoryID, from, to)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	defer rows.Close()
+	var turns [][]byte
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return nil, mapError(err)
+		}
+		turns = append(turns, payload)
+	}
+	return turns, mapError(rows.Err())
 }
 
 type statement struct {
@@ -239,8 +262,8 @@ func (t *tx) exec(sql string, args ...any) {
 	t.ops = append(t.ops, statement{sql: sql, args: append([]any{t.key.RunID, t.key.TrajectoryID}, args...)})
 }
 
-func (t *tx) SetExtra(extra []byte) {
-	t.exec(`UPDATE trajectories SET extra = $3 WHERE run_id = $1 AND trajectory_id = $2`, extra)
+func (t *tx) SetDetails(details []byte) {
+	t.exec(`UPDATE trajectories SET details = $3 WHERE run_id = $1 AND trajectory_id = $2`, details)
 }
 
 func (t *tx) PutTurn(index int32, payload []byte) {
@@ -289,7 +312,7 @@ func lockRecord(ctx context.Context, dbtx pgx.Tx, key server.Key) (*server.Recor
 	// tables as they were when it started, so checkpoints read by the
 	// locking statement itself could be out of date.
 	batch := &pgx.Batch{}
-	batch.Queue(`SELECT `+recordColumns(noExtra)+`
+	batch.Queue(`SELECT `+recordColumns(noDetails)+`
 		FROM trajectories t WHERE t.run_id = $1 AND t.trajectory_id = $2 FOR UPDATE OF t`, key.RunID, key.TrajectoryID)
 	batch.Queue(`SELECT num_turns, reference, create_time FROM checkpoints
 		WHERE run_id = $1 AND trajectory_id = $2 ORDER BY num_turns`, key.RunID, key.TrajectoryID)
@@ -376,8 +399,8 @@ func update(ctx context.Context, dbtx pgx.Tx, key server.Key, fn func(server.Tx)
 }
 
 // Get implements server.Backend.
-func (b *Backend) Get(ctx context.Context, key server.Key, withExtra bool) (*server.Record, error) {
-	rec, err := scanRecord(b.pool.QueryRow(ctx, `SELECT `+recordColumns(extraColumn(withExtra))+`
+func (b *Backend) Get(ctx context.Context, key server.Key, withDetails bool) (*server.Record, error) {
+	rec, err := scanRecord(b.pool.QueryRow(ctx, `SELECT `+recordColumns(detailsColumn(withDetails))+`
 		FROM trajectories t WHERE t.run_id = $1 AND t.trajectory_id = $2`, key.RunID, key.TrajectoryID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, server.ErrNotFound
@@ -388,13 +411,13 @@ func (b *Backend) Get(ctx context.Context, key server.Key, withExtra bool) (*ser
 // recordSize is the SQL for the bytes that a record of "trajectories t"
 // carries, as the budgets of Find and List count them. It reads lengths
 // only: the size of a large value is known without fetching the value.
-func recordSize(withExtra bool) string {
+func recordSize(withDetails bool) string {
 	size := `octet_length(t.run_id) + octet_length(t.trajectory_id) + octet_length(t.sample_key) + octet_length(t.task_id)
 		+ octet_length(t.group_id) + octet_length(t.labels::text) + octet_length(t.blob)
 		+ coalesce((SELECT sum(octet_length(c.reference) + 16) FROM checkpoints c
 			WHERE c.run_id = t.run_id AND c.trajectory_id = t.trajectory_id), 0)`
-	if withExtra {
-		size += ` + coalesce(octet_length(t.extra), 0)`
+	if withDetails {
+		size += ` + coalesce(octet_length(t.details), 0)`
 	}
 	return `(` + size + `)::bigint`
 }
@@ -406,7 +429,7 @@ func (b *Backend) Find(ctx context.Context, runID string, q server.Query) ([]*se
 	args := []any{runID, append([]string{}, q.IDs...), append([]string{}, q.SampleKeys...), statusArray(q.Statuses)}
 	const match = `t.run_id = $1 AND (t.trajectory_id = ANY($2::text[]) OR (t.sample_key <> '' AND t.sample_key = ANY($3::text[])))
 		AND (cardinality($4::smallint[]) = 0 OR t.status = ANY($4::smallint[]))`
-	total := `SELECT coalesce(sum(` + recordSize(q.WithExtra) + `), 0)::bigint FROM trajectories t WHERE ` + match
+	total := `SELECT coalesce(sum(` + recordSize(q.WithDetails) + `), 0)::bigint FROM trajectories t WHERE ` + match
 	// The two statements run in one transaction that reads one snapshot, so
 	// the total is that of the very records the second one returns. The
 	// second returns no record at all when they are over the budget.
@@ -418,7 +441,7 @@ func (b *Backend) Find(ctx context.Context, runID string, q server.Query) ([]*se
 	err := pgx.BeginTxFunc(ctx, b.pool, snapshot, func(dbtx pgx.Tx) error {
 		batch := &pgx.Batch{}
 		batch.Queue(total, args...)
-		batch.Queue(`SELECT `+recordColumns(extraColumn(q.WithExtra))+` FROM trajectories t
+		batch.Queue(`SELECT `+recordColumns(detailsColumn(q.WithDetails))+` FROM trajectories t
 			WHERE `+match+` AND (`+total+`) <= $5::bigint
 			ORDER BY t.create_time, t.trajectory_id COLLATE "C"`, append(args[:len(args):len(args)], q.MaxBytes)...)
 		results := dbtx.SendBatch(ctx, batch)
@@ -511,7 +534,7 @@ func (b *Backend) List(ctx context.Context, runID string, f server.Filter, curso
 		FROM page JOIN trajectories t ON t.run_id = page.run_id AND t.trajectory_id = page.trajectory_id
 		WHERE page.bytes_before <= $%d::bigint
 		ORDER BY t.trajectory_id COLLATE "C"`,
-		recordSize(false), strings.Join(where, " AND "), len(args)-1, recordColumns(noExtra), len(args)), args...)
+		recordSize(false), strings.Join(where, " AND "), len(args)-1, recordColumns(noDetails), len(args)), args...)
 	if err != nil {
 		return nil, "", mapError(err)
 	}
