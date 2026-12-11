@@ -23,6 +23,7 @@
 #   make image     build the image, tagged $(IMAGE)
 #   make conformance   the conformance suite against the image on both backends
 #   make python-check  the Python client against both stores
+#   make miles-test    the Miles adapter, without Miles and in the Miles image
 #   make clean     remove the containers, the network and the caches
 
 # The tag of the image. Override it to build for a registry:
@@ -30,7 +31,7 @@
 IMAGE ?= trajectory-store:dev
 export IMAGE
 
-.PHONY: ci generate verify test image conformance python-check clean
+.PHONY: ci generate verify test image conformance python-check miles-test clean
 
 ci:
 	hack/ci.sh
@@ -52,6 +53,9 @@ conformance:
 
 python-check:
 	hack/python-check.sh
+
+miles-test:
+	hack/miles-test.sh
 
 clean:
 	hack/clean.sh
