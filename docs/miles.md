@@ -28,7 +28,7 @@ One model call is one turn. The trajectory maps to an [ATIF](trajectory-store.md
 | Part of the turn | Content |
 |---|---|
 | `results` | The tool messages the call added, each linked to the tool call it answers |
-| System and user steps | The system and user messages the call added |
+| System and user steps | The system and user messages the call added. A message of another role that the agent added, such as an assistant message the model did not generate, is kept only in `extra["miles.turn"]` |
 | The agent step | The model's reply, its reasoning and tool calls, the model name |
 | `metrics` of the agent step | Token counts, the generated token ids and their log-probs |
 | `prompt_prefix_len`, `prompt_suffix_token_ids` | The exact prompt token ids, without repeating the tokens of the turn before |
@@ -53,11 +53,13 @@ All of these must hold.
 - The engines still serve the weight version that this attempt started with. After the first weight update of an attempt nothing more is reused: weights trained again after a restart carry the same version number, but they are not guaranteed to be identical.
 - The task id and the prompt of the sample are the ones the episode was recorded for.
 
-The adapter reads the engines' weight version through the router: the worker list from `/workers`, then `/model_info` of each worker. When it cannot read it, or the engines do not agree, nothing is reused.
+The adapter reads the engines' weight version through the router: the worker list from `/workers`, then `/model_info` of each worker, or `/get_weight_version` on an engine that has no `/model_info`. When it cannot read it, or the engines do not agree, nothing is reused. When it cannot read it at the start of an attempt, nothing is reused in that attempt.
+
+Each sample is looked up in the store when it is drawn, by its key. A stored episode is returned at most once per attempt.
 
 ### What a restarted job does with unfinished episodes
 
-On its first episode, a job attempt finishes every trajectory of the run that another attempt left unfinished as `CANCELLED`. The first finish of a trajectory wins, so a late result from the dead attempt does not replace it. A session process stops serving a session whose trajectory is finished, so an agent left over from the dead attempt gets "session not found" at its next model call.
+On its first episode, a job attempt starts to finish every trajectory of the run that another attempt left unfinished as `CANCELLED`. This runs in the background, and is tried again for an hour while the store cannot be reached. The first finish of a trajectory wins, so a late result from the dead attempt does not replace it. A session process stops serving a session whose trajectory is finished, so an agent left over from the dead attempt gets "session not found" at its next model call.
 
 ## Turning it on and off
 
@@ -130,12 +132,13 @@ The session processes are children of the rollout process and import what it imp
 | Process | Started by | When it dies |
 |---|---|---|
 | Rollout process, which runs the generate function | Miles | The job fails, as in stock Miles. Resubmit it |
-| The adapter's session processes | The generate function, on the first training episode. They are children of the rollout process | The adapter starts the process again on the same port, more slowly when it dies at once |
+| The adapter's session processes | The generate function, on the first training episode. They are children of the rollout process | The adapter starts the process again on the same port, more slowly when it dies at once. A process that is alive but answers no health check for 60 seconds is killed and started again |
 | Miles' own session servers | Miles, because `--use-session-server` is set | As in stock Miles. They serve evaluation episodes only |
 
 This is the same on Miles' Ray backend and on its Kubernetes backend: the session processes live wherever the rollout process lives.
 
 - **Addresses:** a session process binds `--session-server-ip`, or the node's address. Agents outside the cluster reach it on `--session-server-external-host` or the node's `MILES_NODE_EXTERNAL_IP`, as for Miles' own session servers. The ports are the adapter's own.
+- **One rollout process per job:** each rollout process is a job attempt of its own. A job that ran the generate function in several processes at once would have each cancel the others' episodes.
 - **Agent URLs:** the base URL an agent function receives is `http://<host>:<port>/ep/<trajectory id>/sessions/<session id>`. Treat it as opaque, as Miles asks.
 - **Instance ids:** the adapter's processes report the instance ids of Miles' own session servers, so an agent integration that acts on those ids still matches.
 
@@ -164,15 +167,19 @@ Do not run two jobs with the same run id at the same time.
 
 ## Supported Miles versions
 
-The adapter is tested with these Miles commits, in the images named by digest.
+| Miles commit | Image | How it is tested |
+|---|---|---|
+| `c6facb7` (2026-12-07) | `radixark/miles@sha256:0a4f213404d40b0e1e3a4ab9622df644db252ae40eae0da8ac0bfc5b18939613` | `make miles-test` runs on this image by default. It is pinned in `hack/versions.env` |
+| `28dac25` (2026-11-17) | `radixark/miles@sha256:0490e03a28ccd6855992bf17e0a9ccf006d05f282cb74d8729e4de22d285cfbe` | Run by hand on 2026-12-11, with `MILES_IMAGE_OVERRIDE` |
+| `3809ad6` (2026-12-10) | `radixark/miles@sha256:9d5988d969884aa02fe5ccf772e2a8c5e6779e6312a90ee1ae37fe92cf7a64e1` | Run by hand on 2026-12-11, with `MILES_IMAGE_OVERRIDE` |
 
-| Miles commit | Image |
-|---|---|
-| `28dac25` (2026-11-17) | `radixark/miles@sha256:0490e03a28ccd6855992bf17e0a9ccf006d05f282cb74d8729e4de22d285cfbe` |
-| `c6facb7` (2026-12-07) | `radixark/miles@sha256:0a4f213404d40b0e1e3a4ab9622df644db252ae40eae0da8ac0bfc5b18939613` |
-| `3809ad6` (2026-12-10) | `radixark/miles@sha256:9d5988d969884aa02fe5ccf772e2a8c5e6779e6312a90ee1ae37fe92cf7a64e1` |
+To test another Miles image:
 
-Miles does not promise the parts of its session code that the adapter uses. Every such use is in one module, [`miles_seam.py`](../integrations/miles/rl_blocks_miles/miles_seam.py), which lists them:
+```bash
+MILES_IMAGE_OVERRIDE=radixark/miles:dev make miles-test
+```
+
+Miles does not promise the parts of its code that the adapter uses, nor do the engines promise the fields of their replies. Every such use is in one module, [`miles_seam.py`](../integrations/miles/rl_blocks_miles/miles_seam.py), which lists them:
 
 | Dependency | What the adapter relies on |
 |---|---|
@@ -182,13 +189,12 @@ Miles does not promise the parts of its session code that the adapter uses. Ever
 | `session-app` | `SessionServer(config)` keeps its app in `.app` and its core in the protected attribute `._core` |
 | `session-routes` | The paths of the session routes and the shape of the create reply |
 | `session-state` | The fields of a v1 session and of a session record that the adapter reads |
+| `engine-reply` | Where a session record keeps the prompt token ids, the generated tokens with their log-probs, and the weight version |
+| `router-endpoints` | The router's `/workers` and an engine's `/model_info` or `/get_weight_version` |
+| `wrapper-mark` | The attributes Miles reads on a generate function that wraps its agentic one |
 | `session-replay` | A turn is committed to a session with `update_pretokenized_state` and `append_record`, and a large `max_trim_tokens` switches the prefix check of the first off |
 
-With another Miles version, run the contract test first. It names the dependency that changed:
-
-```bash
-MILES_IMAGE_OVERRIDE=radixark/miles:dev make miles-test
-```
+With another Miles version, run `make miles-test` on it first, as above. The contract test names the dependency that changed. A test also checks that no other module of the adapter imports Miles or names these fields and routes.
 
 A session process also logs every dependency it finds broken when it starts.
 
@@ -233,12 +239,15 @@ The store's specification sets limits, and a request beyond one fails with `RESO
 
 ```bash
 make image
+make miles-unit
 make miles-test
 ```
 
-`make miles-test` needs only `make` and Docker. It starts the store image and runs the tests in `integrations/miles/tests` twice:
+Both need only `make` and Docker. They start the store image and run the tests in `integrations/miles/tests`.
 
-- **Without Miles:** in a plain Python image, on the in-memory backend. The turn mapping, the turn writer, the episode owner, the wrapper and the supervisor run on stand-ins for Miles' classes.
-- **On Miles:** in the Miles image named in `hack/versions.env`, on PostgreSQL, with no GPU and no inference engine. A fake engine answers the model calls. The tests run whole episodes through Miles' real argument parser, generate state, agentic generate function and session server code, kill a session process in the middle of an episode, resubmit a job, and check the contract with Miles' internals.
+| Target | Where | What runs |
+|---|---|---|
+| `make miles-unit` | A plain Python image, the in-memory backend. Part of `make ci` | The turn mapping, the turn writer, the episode owner, the wrapper and the supervisor, on stand-ins for Miles' classes. The tests that need Miles are skipped |
+| `make miles-test` | The Miles image pinned by digest in `hack/versions.env`, PostgreSQL. Not part of `make ci`: the image is tens of gigabytes | Every test. With a fake engine, no GPU and no inference engine, the tests run whole episodes through Miles' real argument parser, generate state, agentic generate function and session server code, kill a session process in the middle of an episode, resubmit a job, and check the contract with Miles' internals |
 
-The Miles image is tens of gigabytes. `make ci` runs `make miles-test` too.
+`make miles-test` downloads the tokenizer files of a small public model, at the revision pinned in `hack/versions.env`. Run it for every change under `integrations/miles`.
