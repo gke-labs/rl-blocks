@@ -56,7 +56,7 @@ make ci
 | Target | What it does |
 |---|---|
 | `make generate` | Writes the Go and Python code generated from the proto files into the tree |
-| `make verify` | Checks formatting, `go vet`, `go.mod`, and that the generated files are what the proto files generate |
+| `make verify` | Checks license headers, formatting, `go vet`, `go.mod`, that no conformance suite imports an implementation, and that the generated files are what the proto files generate |
 | `make test` | Runs the Go tests, with the race detector, against a PostgreSQL started for them |
 | `make image` | Builds the image, tagged `trajectory-store:dev` unless `IMAGE` says otherwise |
 | `make conformance` | Runs the conformance suite against the image: the durable profile on PostgreSQL, with both containers killed between the two phases, and the core profile on the in-memory backend |
