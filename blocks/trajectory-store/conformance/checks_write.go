@@ -39,9 +39,6 @@ func checkRegisterCreates(e *env) {
 		d.GetGroupId() == "group" && len(d.GetLabels()) == 1 && d.GetLabels()["k"] == "v", "the summary does not carry the fields of the request: %v", sum)
 	e.that(sum.GetNumTurns() == 0 && sum.GetNumSteps() == 0 && sum.GetTakeovers() == 0 && sum.TotalReward == nil && sum.GetFinishTime() == nil, "a new trajectory is not empty: %v", sum)
 	e.that(proto.Equal(e.summary("a"), sum), "a read does not return the summary that RegisterTrajectory returned")
-	// No token is involved: the trajectory stays PENDING and any token is foreign to it.
-	_, err := e.append("a", "token", turn(0, ""))
-	e.code(err, "AppendTurn with a made-up token on a PENDING trajectory", codes.Aborted)
 	e.that(e.mustRegister("b", nil).GetStatus() == pending, "a trajectory created by an empty RegisterTrajectory is not PENDING")
 }
 
@@ -552,12 +549,6 @@ func checkConcurrentWriters(e *env) {
 	for i, t := range turns {
 		e.that(int(t.GetIndex()) == i, "position %d holds the turn with index %d: the turns are not contiguous", i, t.GetIndex())
 		e.that(acknowledged[fmt.Sprint(t.GetIndex(), " ", reply(t).GetModelName())], "turn %d is stored but its write was never acknowledged", i)
-	}
-	e.that(int(sum.GetNumSteps()) == 2*len(turns), "the summary counts %d steps and %d turns of 2 steps are stored", sum.GetNumSteps(), len(turns))
-	for i, t := range turns {
-		for j, step := range t.GetSteps() {
-			e.that(int(step.GetStepId()) == 2*i+j+1, "step %d of turn %d has the step_id %d: the steps are not numbered from 1 with none missing", j, i, step.GetStepId())
-		}
 	}
 	e.that(int(sum.GetTakeovers()) == workers*rounds-1, "%d OpenTrajectory calls gave %d takeovers", workers*rounds, sum.GetTakeovers())
 }

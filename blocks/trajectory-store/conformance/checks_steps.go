@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/gke-labs/rl-blocks/api/trajectorystore/atif"
 	pb "github.com/gke-labs/rl-blocks/api/trajectorystore/v1alpha1"
@@ -163,10 +164,10 @@ func checkAgentOnlyFields(e *env) {
 	fields := map[string]func(step *pb.Step){
 		"model_name":               func(step *pb.Step) { step.ModelName = "model" },
 		"a reasoning effort label": func(step *pb.Step) { step.ReasoningEffort = &pb.Step_ReasoningEffortLabel{ReasoningEffortLabel: "low"} },
-		"a reasoning effort score": func(step *pb.Step) { step.ReasoningEffort = &pb.Step_ReasoningEffortScore{} },
+		"a reasoning effort score": func(step *pb.Step) { step.ReasoningEffort = &pb.Step_ReasoningEffortScore{ReasoningEffortScore: 0.5} },
 		"reasoning_content":        func(step *pb.Step) { step.ReasoningContent = "thinking" },
 		"tool_calls":               func(step *pb.Step) { step.ToolCalls = []*pb.ToolCall{{ToolCallId: "c"}} },
-		"metrics":                  func(step *pb.Step) { step.Metrics = &pb.Metrics{} },
+		"metrics":                  func(step *pb.Step) { step.Metrics = &pb.Metrics{CompletionTokenIds: []int32{1}} },
 		"policy_version":           func(step *pb.Step) { step.PolicyVersion = "v1" },
 		"prompt_prefix_len":        func(step *pb.Step) { step.PromptPrefixLen = 1 },
 		"prompt_suffix_token_ids":  func(step *pb.Step) { step.PromptSuffixTokenIds = []int32{1} },
@@ -183,7 +184,7 @@ func checkAgentOnlyFields(e *env) {
 	// call leaves behind.
 	none := int32(0)
 	for what, set := range map[string]func(step *pb.Step){
-		"metrics":                     func(step *pb.Step) { step.Metrics = &pb.Metrics{} },
+		"metrics":                     func(step *pb.Step) { step.Metrics = &pb.Metrics{CompletionTokenIds: []int32{1}} },
 		"reasoning_content":           func(step *pb.Step) { step.ReasoningContent = "thinking" },
 		"a prompt_prefix_len above 0": func(step *pb.Step) { step.PromptPrefixLen = 1 },
 		"prompt_suffix_token_ids":     func(step *pb.Step) { step.PromptSuffixTokenIds = []int32{1} },
@@ -246,12 +247,23 @@ func checkTurnResultsDistinct(e *env) {
 		"two results for one tool call":                 {Index: 1, Results: results("c1", "c1")},
 		"two results for one tool call, around another": {Index: 1, Results: results("c1", "c2", "", "c1")},
 		"a negative prompt_prefix_len":                  {Index: 1, Steps: []*pb.Step{{Source: agent, PromptPrefixLen: -1}}},
+		// A protobuf timestamp holds the years 1 to 9999, and nanoseconds
+		// below a second.
+		"a timestamp in the year 10000":      {Index: 1, Steps: []*pb.Step{{Source: user, Timestamp: &timestamppb.Timestamp{Seconds: 253402300800}}}},
+		"a timestamp before the year 1":      {Index: 1, Steps: []*pb.Step{{Source: agent, Timestamp: &timestamppb.Timestamp{Seconds: -62135596801}}}},
+		"a timestamp with negative nanos":    {Index: 1, Steps: []*pb.Step{{Source: user, Timestamp: &timestamppb.Timestamp{Seconds: 1, Nanos: -1}}}},
+		"a timestamp with a second of nanos": {Index: 1, Steps: []*pb.Step{{Source: user, Timestamp: &timestamppb.Timestamp{Seconds: 1, Nanos: 1000000000}}}},
 	})
 	e.refused("unknown", "token", codes.InvalidArgument, map[string]*pb.Turn{
 		"two results for one tool call, on an unknown trajectory": {Index: 0, Results: results("c1", "c1")},
 	})
-	// Results that answer no tool call are not told apart.
-	e.mustAppend("a", token, &pb.Turn{Index: 1, Results: results("", "c2", "", "c1")})
+	// Results that answer no tool call are not told apart. The first and
+	// the last time that a timestamp holds are valid.
+	e.mustAppend("a", token, &pb.Turn{Index: 1, Results: results("", "c2", "", "c1"), Steps: []*pb.Step{
+		{Source: user, Timestamp: &timestamppb.Timestamp{Seconds: -62135596800}},
+		{Source: user, Timestamp: &timestamppb.Timestamp{Seconds: 253402300799, Nanos: 999999999}},
+	}})
+	e.document("a")
 }
 
 // number is a JSON object with one number in it, which may be one that JSON
@@ -592,13 +604,29 @@ func checkConcurrentMerges(e *env) {
 	e.that(len(d.GetLabels()) == 2*workers, "%d of the %d labels set at the same time are stored", len(d.GetLabels()), 2*workers)
 	e.that(len(d.GetExtra().GetFields()) == 2*workers*rounds, "%d of the %d keys of extra set at the same time are stored", len(d.GetExtra().GetFields()), 2*workers*rounds)
 	e.that(len(sum.GetMetrics().GetFields()) == workers*rounds, "%d of the %d keys of the metrics set at the same time are stored", len(sum.GetMetrics().GetFields()), workers*rounds)
+	// Each key holds the value that its one caller set.
+	for w := 0; w < workers; w++ {
+		for kind := 0; kind < 3; kind++ {
+			if label := fmt.Sprintf("l%d-%d", kind, w); kind < 2 {
+				e.that(d.GetLabels()[label] == "v", "the label %q holds %q, want the value that was set", label, d.GetLabels()[label])
+			}
+			for r := 0; r < rounds; r++ {
+				key, stored := fmt.Sprintf("k%d-%d-%d", kind, w, r), d.GetExtra().GetFields()
+				if kind == 2 {
+					stored = sum.GetMetrics().GetFields()
+				}
+				value, ok := stored[key]
+				e.that(ok && value.GetNumberValue() == float64(r), "the key %q holds %v, want the number %d that was set", key, value, r)
+			}
+		}
+	}
 }
 
 // document reads a trajectory with its details, maps it to an ATIF document
 // and fails the check unless that document is valid ATIF. It returns the
 // document as plain JSON values.
 func (e *env) document(id string) map[string]any {
-	sum, turns, err := e.get(&pb.GetTrajectoryRequest{RunId: e.run, TrajectoryId: id, IncludeDetails: true})
+	sum, turns, err := atif.Read(e.ctx, e.c, e.run, id, callOptions...)
 	e.ok(err, "GetTrajectory")
 	text, err := atif.Marshal(sum, turns)
 	e.ok(err, fmt.Sprintf("mapping the trajectory %q to an ATIF document", id))
@@ -702,6 +730,8 @@ func checkATIF(e *env) {
 	doc = e.document("least")
 	named, _ := doc["agent"].(map[string]any)
 	e.that(named["name"] == "" && named["version"] == "", "the agent of a trajectory that names none is %v, want an empty name and version", named)
+	final, _ = doc["final_metrics"].(map[string]any)
+	e.that(len(final) == 1 && final["total_steps"] == 1.0, "final_metrics of a trajectory whose steps carry no metrics is %v, want only total_steps", final)
 
 	token = e.writer("single")
 	dispatch, none := calling("x"), int32(0)

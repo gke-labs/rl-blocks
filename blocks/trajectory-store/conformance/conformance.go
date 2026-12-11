@@ -152,7 +152,7 @@ var requirements = []requirement{
 	{"TS-121", "The source of a step is SYSTEM, USER or AGENT", checkStepSource},
 	{"TS-122", "Only an agent step carries the fields of a model call", checkAgentOnlyFields},
 	{"TS-123", "A content sets its text or its parts, and every part has a kind", checkContentShape},
-	{"TS-124", "No two results of a turn answer one tool call, and a prefix is not negative", checkTurnResultsDistinct},
+	{"TS-124", "No two results of a turn answer one tool call, a prefix is not negative and a timestamp is a valid time", checkTurnResultsDistinct},
 	{"TS-125", "A number that is NaN or infinite gives INVALID_ARGUMENT", checkFiniteNumbers},
 	{"TS-126", "The key rl_blocks is reserved in the extra data of a step and of a trajectory", checkReservedKey},
 	{"TS-127", "Results answer open tool calls of the last agent step", checkResultsFit},

@@ -107,22 +107,6 @@ func checkIDs(e *env) {
 		_, err := e.append("a", token, agentTurn(0, step))
 		e.code(err, "AppendTurn with a NUL character in "+what, codes.InvalidArgument)
 	}
-	// Every other string of a step may hold one, and so may the details.
-	// They come back as written.
-	nul := &pb.Turn{Steps: []*pb.Step{
-		{Source: user, Message: text("\x00"), Extra: object(map[string]any{"k\x00": "v\x00"})},
-		{Source: agent, Message: &pb.Content{Parts: []*pb.ContentPart{{Part: &pb.ContentPart_Text{Text: "t\x00"}}}}, ReasoningContent: "r\x00",
-			ReasoningEffort: &pb.Step_ReasoningEffortLabel{ReasoningEffortLabel: "low\x00"},
-			ToolCalls:       []*pb.ToolCall{{ToolCallId: "\x00id", FunctionName: "bash\x00", Arguments: object(map[string]any{"cmd": "ls\x00"})}}},
-	}}
-	e.mustAppend("a", token, nul)
-	e.mustAppend("a", token, &pb.Turn{Index: 1, Results: []*pb.ObservationResult{{SourceCallId: "\x00id", Content: text("out\x00")}}})
-	stored := e.turns("a")
-	e.that(len(stored) == 2 && sameTurn(stored[0], nul) && stored[1].GetResults()[0].GetSourceCallId() == "\x00id",
-		"a turn with NUL characters in its content did not come back as written")
-	nulDetails := &pb.TrajectoryDescription{Agent: &pb.Agent{Name: "a\x00", Version: "\x00"}, Notes: "n\x00", Extra: object(map[string]any{"\x00": "\x00"})}
-	e.mustRegister("a", describe(nulDetails))
-	e.that(sameDetails(e.details("a"), nulDetails), "details with NUL characters did not come back as written")
 	// A label key must not be empty.
 	noKey := map[string]string{"": "v", "k": "v"}
 	_, err = e.register("a", &pb.RegisterTrajectoryRequest{Description: &pb.TrajectoryDescription{Labels: noKey}})
@@ -131,7 +115,7 @@ func checkIDs(e *env) {
 	e.code(err, "OpenTrajectory with an empty label key", codes.InvalidArgument)
 	_, err = e.list(&pb.ListTrajectoriesRequest{Labels: noKey})
 	e.code(err, "ListTrajectories with an empty label key", codes.InvalidArgument)
-	e.mustAppend("a", token, turn(2, ""))
+	e.mustAppend("a", token, turn(0, ""))
 	_, err = e.summaries(&pb.GetSummariesRequest{TrajectoryIds: []string{"a", "b\x00"}})
 	e.code(err, "GetSummaries with a NUL character in a trajectory id", codes.InvalidArgument)
 	_, err = e.summaries(&pb.GetSummariesRequest{SampleKeys: []string{"k\x00"}})
@@ -223,6 +207,24 @@ func checkExactRoundTrip(e *env) {
 	e.that(sum.TotalReward != nil && math.Float64bits(sum.GetTotalReward()) == math.Float64bits(reward), "the total reward did not come back as written: %v", sum.TotalReward)
 	e.that(sum.GetOutcome() == outcome, "the outcome did not come back as written: %q", sum.GetOutcome())
 	e.that(sum.GetFirstPolicyVersion() == reply(full).GetPolicyVersion(), "the policy version did not come back as written: %q", sum.GetFirstPolicyVersion())
+
+	// Every string that is not a name may hold a NUL character, in a turn
+	// and in the details.
+	token = e.writer("nul")
+	nul := &pb.Turn{Steps: []*pb.Step{
+		{Source: user, Message: text("\x00"), Extra: object(map[string]any{"k\x00": "v\x00"})},
+		{Source: agent, Message: &pb.Content{Parts: []*pb.ContentPart{{Part: &pb.ContentPart_Text{Text: "t\x00"}}}}, ReasoningContent: "r\x00",
+			ReasoningEffort: &pb.Step_ReasoningEffortLabel{ReasoningEffortLabel: "low\x00"},
+			ToolCalls:       []*pb.ToolCall{{ToolCallId: "\x00id", FunctionName: "bash\x00", Arguments: object(map[string]any{"cmd": "ls\x00"})}}},
+	}}
+	e.mustAppend("nul", token, nul)
+	e.mustAppend("nul", token, &pb.Turn{Index: 1, Results: []*pb.ObservationResult{{SourceCallId: "\x00id", Content: text("out\x00")}}})
+	stored := e.turns("nul")
+	e.that(len(stored) == 2 && sameTurn(stored[0], nul) && stored[1].GetResults()[0].GetSourceCallId() == "\x00id",
+		"a turn with NUL characters in its content did not come back as written")
+	nulDetails := &pb.TrajectoryDescription{Agent: &pb.Agent{Name: "a\x00", Version: "\x00"}, Notes: "n\x00", Extra: object(map[string]any{"\x00": "\x00"})}
+	e.mustRegister("nul", describe(nulDetails))
+	e.that(sameDetails(e.details("nul"), nulDetails), "details with NUL characters did not come back as written")
 }
 
 func checkErrorOrder(e *env) {
@@ -286,6 +288,11 @@ func checkErrorOrder(e *env) {
 	}
 	_, err = e.finish("large", &pb.FinishTrajectoryRequest{Status: cancelled, WriteToken: staleLarge, Extra: more})
 	e.code(err, "FinishTrajectory with another status, a stale token and details past the limit", codes.FailedPrecondition)
+	// Finishing again with the same status changes nothing, so neither the
+	// token nor the size of a merge is looked at (TS-82).
+	again, err := e.finish("large", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: staleLarge, Extra: more})
+	e.ok(err, "FinishTrajectory with the same status, a stale token and details past the limit")
+	e.that(again.GetAlreadyFinished(), "FinishTrajectory with the same status does not report already_finished")
 
 	// RESOURCE_EXHAUSTED, when the implementation has such a limit, comes
 	// before NOT_FOUND.
@@ -451,7 +458,7 @@ func checkDetailsOnlyOnRequest(e *env) {
 	none := func(sum *pb.TrajectorySummary, what string) {
 		e.that(sum != nil, "%s returned no summary", what)
 		d := sum.GetDescription()
-		e.that(d.GetAgent() == nil && d.GetNotes() == "" && d.GetExtra() == nil, "%s carries details: %v", what, d)
+		e.that(proto.Size(d.GetAgent()) == 0 && d.GetNotes() == "" && len(d.GetExtra().GetFields()) == 0, "%s carries details: %v", what, d)
 		e.that(d.GetSampleKey() == "key" && d.GetLabels()["k"] == "v", "%s lacks the rest of the description: %v", what, d)
 	}
 	has := func(sum *pb.TrajectorySummary, what string) {
