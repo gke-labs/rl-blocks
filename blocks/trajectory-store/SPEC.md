@@ -116,7 +116,7 @@ The input of the step is the first `prompt_prefix_len` ids of the previous agent
 | TS-2 | A write that returned success must survive a restart of the implementation. That includes a restart it did not shut down cleanly for, and a restart of its storage | restart |
 | TS-3 | Reads and writes of one trajectory must be strongly consistent: a call that starts after a write returned success must see that write | yes |
 | TS-4 | Every field a caller set on a turn or a trajectory must be returned exactly as written. A JSON object is returned with equal keys and values, in any key order. The two exceptions are the `step_id` of a step and the `create_time` of a turn, which the store sets (TS-47, TS-49). The store must not interpret messages, token ids or `extra` data. It reads only what the requirements of this document name | yes |
-| TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE`. The one exception is a request message too large to be received: it may give `RESOURCE_EXHAUSTED` before anything in it is checked | yes |
+| TS-5 | When several error conditions hold at once, the store must report the first that applies in this order: `INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `FAILED_PRECONDITION`, `ABORTED`, `OUT_OF_RANGE`. A request that is invalid or over a limit by itself is refused in every state of the trajectory, also where the call would otherwise succeed and change nothing (TS-23, TS-34, TS-82). The one exception is a request message too large to be received: it may give `RESOURCE_EXHAUSTED` before anything in it is checked | yes |
 | TS-6 | A call that fails must change nothing | yes |
 | TS-7 | Retired. TS-9 replaces it | |
 | TS-8 | `create_time` of a trajectory must be set when it is created and never change. `update_time` must never be earlier than `create_time` and must never move backwards. The store sets all times and ignores any a caller sends, except the `timestamp` of a step, which belongs to the caller | yes |
@@ -206,8 +206,8 @@ The rules a turn must meet. They are what the store needs for its own rules and 
 | TS-120 | A turn must hold at least one result or one step. It must hold at most one agent step, and that step must be its last | yes |
 | TS-121 | The source of every step must be `SYSTEM`, `USER` or `AGENT` | yes |
 | TS-122 | `model_name`, the reasoning effort, `reasoning_content`, `tool_calls`, `metrics`, `policy_version`, `prompt_prefix_len` and `prompt_suffix_token_ids` must be set only on an agent step. An agent step whose `llm_call_count` is 0 made no model call: it must carry no `metrics`, no `reasoning_content`, no `prompt_prefix_len` above 0 and no `prompt_suffix_token_ids` | yes |
-| TS-123 | A content must set its text or its parts, not both. Every content part must be a text, an image or an audio part | yes |
-| TS-124 | No two results of one turn may carry the same non-empty `source_call_id`. `prompt_prefix_len` must not be negative | yes |
+| TS-123 | A content must set its text or its parts, not both. It may set neither. Every content part must be a text, an image or an audio part | yes |
+| TS-124 | No two results of one turn may carry the same non-empty `source_call_id`. `prompt_prefix_len` must not be negative. The `timestamp` of a step must be a time that a protobuf timestamp can hold: from the year 1 to the year 9999, with nanoseconds from 0 to 999,999,999 | yes |
 | TS-125 | No number in a request may be NaN or infinite, since JSON cannot hold either. This applies to every call that writes | yes |
 | TS-126 | The top-level key `rl_blocks` is reserved for the ATIF mapping in two objects: the `extra` of a step and the `extra` of a trajectory. A request must not set it there. The requests that reach those objects are `AppendTurn`, `RegisterTrajectory`, `OpenTrajectory` and `FinishTrajectory`. Every other `extra` object, and the metrics of a trajectory, may hold the key | yes |
 | TS-127 | A turn with results needs an agent step stored before it, which for a turn that replaces the last turn means before that turn. Each result that sets `source_call_id` must name a tool call of the last such step, and one that no turn stored since that step has answered. Otherwise the call must fail with `OUT_OF_RANGE` | yes |
@@ -254,7 +254,7 @@ Closes a trajectory.
 |---|---|---|
 | TS-80 | A status that is not a finished status must give `INVALID_ARGUMENT`. An unknown trajectory must give `NOT_FOUND` | yes |
 | TS-81 | On a trajectory that is not finished, the status, the total reward and the outcome must be stored and `finish_time` set. Each top-level key of the request's `extra` must be set in the trajectory's `extra`, as in TS-21. A request whose `extra` would take the details past the implementation's limit (TS-19) must give `RESOURCE_EXHAUSTED`, and by TS-5 that comes before the write token is looked at. The write token is optional. When one is given and it is not the current token the call must fail with `ABORTED` | yes |
-| TS-82 | On a trajectory already finished with the same status, nothing must change, the response must carry the stored summary with `already_finished` set, and the write token must not be checked | yes |
+| TS-82 | On a trajectory already finished with the same status, nothing must change, the response must carry the stored summary with `already_finished` set, and neither the write token nor the size of the details after a merge must be checked | yes |
 | TS-83 | On a trajectory already finished with another status the call must fail with `FAILED_PRECONDITION`. Nothing would be merged into such a trajectory, so this comes before the size of its details after a merge is looked at | yes |
 
 Callers must finish a trajectory only after its writer has stored the last turn. A turn that arrives after the finish is rejected by TS-42.
@@ -285,7 +285,9 @@ Streams one trajectory.
 
 ## ATIF mapping
 
-The mapping turns one stored trajectory into one ATIF v1.8 document. Its input is what `GetTrajectory` returns with `include_details`: the summary and every turn. It is a pure function of that input, so it runs in the reader. The store has no call for it. The clients of this repository carry it for Go and for Python.
+The mapping turns one stored trajectory into one ATIF v1.8 document. Its input is what `GetTrajectory` returns with `include_details`: the summary, and the turns that the summary counts. It is a pure function of that input, so it runs in the reader. The store has no call for it. The clients of this repository carry it for Go and for Python.
+
+A read may carry turns that were appended after the store read the summary (TS-92). A reader leaves out the turns past the summary's `num_turns`, so that the summary and the turns are one state of the trajectory. The mapping refuses any other number of turns.
 
 | # | Requirement | Checked |
 |---|---|---|
@@ -311,7 +313,7 @@ The mapping leaves out a field that is not set. It never writes `null`.
 | Number or boolean that the interface marks `optional`, the score of a reasoning effort, and a message | Absent |
 | Any other number or boolean | 0 or false |
 | List, map or JSON object | Empty |
-| An object the mapping builds, such as `metrics` or `observation` | It would hold no field |
+| An object the mapping builds, such as `metrics` or `observation` | It would hold no field. A result is the exception: every stored result is written, as an empty object when it holds no field, since a result that is left out is lost |
 
 These fields are always written, whatever their value:
 
@@ -439,5 +441,6 @@ An implementation may return other standard codes for failures of its own, such 
 - How and where data is stored, and in what form.
 - The content of write tokens and page tokens.
 - Limits above the minimums.
+- Whether a message that is present and holds no field, such as an agent or the `metrics` of a step, counts as set (TS-21, TS-122).
 - The order of `ListTrajectories`.
 - Everything listed as not covered.
