@@ -51,7 +51,7 @@ The interface is `Backend` and `Tx` in [`server/backend.go`](server/backend.go).
 | `Tx.SetDetails` | Replaces the details, or clears them |
 | `Tx.PutTurn`, `Tx.DeleteTurnsFrom` | Stores one turn. Drops the turns from an index on |
 | `Tx.PutCheckpoint`, `Tx.DeleteCheckpointsFrom` | Stores one checkpoint. Drops the checkpoints from a number of turns on |
-| `Get(key, withExtra)` | One record, or `ErrNotFound` |
+| `Get(key, withDetails)` | One record, or `ErrNotFound` |
 | `Find(run, query)` | The records with given ids or sample keys, filtered by status, in the order the spec gives `GetSummaries`. Refuses with `ErrTooLarge`, before loading, records over the byte budget in the query |
 | `List(run, filter, cursor, limit, maxBytes)` | One page of the records that match, and a cursor for the next. The page ends early, before loading, when it reaches the byte budget |
 | `Turns(key, from, maxTurns, maxBytes)` | The next batch of turns in index order |
