@@ -87,6 +87,8 @@ make ci
 
 - One concern per pull request. Follow the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 - Describe what the change does and how it was verified. Leave out the history of how you got there.
+- Fill the Requirements section of the template: one line per requirement number with what happened to it, such as `TS-12 changed`, `TS-59 added`, `TS-7 retired` or `TS-14 check added`.
+- When the change touches no requirement, write `None:` and the reason.
 - Disclose in the pull request description whether AI tools were used and how. Do not add AI co-author or similar trailers to commit messages.
 - The person who submits a change is its author of record and is responsible for all of it.
 
