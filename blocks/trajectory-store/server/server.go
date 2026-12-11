@@ -297,6 +297,13 @@ func (c *checker) turn(turn *pb.Turn) {
 		default:
 			c.invalidf("step %d of the turn has the source %d: it must be SYSTEM, USER or AGENT", i, int32(step.GetSource()))
 		}
+		// A step that made no model call has nothing a model call leaves
+		// behind. ATIF forbids the first two, and the mapping would build
+		// metrics out of the token ids.
+		if step.LlmCallCount != nil && step.GetLlmCallCount() == 0 && (step.GetMetrics() != nil || step.GetReasoningContent() != "" ||
+			step.GetPromptPrefixLen() > 0 || len(step.GetPromptSuffixTokenIds()) > 0) {
+			c.invalidf("step %d of the turn has llm_call_count 0 and sets metrics, reasoning_content, prompt_prefix_len or prompt_suffix_token_ids, which only a model call leaves", i)
+		}
 		if step.GetPromptPrefixLen() < 0 {
 			c.invalidf("prompt_prefix_len must not be negative")
 		}
@@ -505,21 +512,34 @@ func describe(tx Tx, rec *Record, st *state, d *pb.TrajectoryDescription) error 
 	return setDetails(tx, d.GetAgent(), d.GetNotes(), d.GetExtra())
 }
 
-// setDetails merges an agent, notes and extra data into the stored details:
-// an agent and notes replace what is stored, and each top-level key of the
-// extra data is set. It reads the stored details only when the request
-// changes them.
+// setDetails merges an agent, notes and extra data into the stored details
+// and stores the result.
 func setDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) error {
+	payload, err := mergeDetails(tx, agent, notes, extra)
+	if err != nil || payload == nil {
+		return err
+	}
+	tx.SetDetails(payload)
+	return nil
+}
+
+// mergeDetails merges an agent, notes and extra data into the stored
+// details: an agent and notes replace what is stored, and each top-level key
+// of the extra data is set. It returns the details to store, or nil when the
+// request changes none, and it stores nothing itself. It reads the stored
+// details only when the request changes them. Details that would be over
+// the limit give RESOURCE_EXHAUSTED.
+func mergeDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) ([]byte, error) {
 	if agent == nil && notes == "" && len(extra.GetFields()) == 0 {
-		return nil
+		return nil, nil
 	}
 	payload, err := tx.Details()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	details, err := decodeDetails(payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if agent != nil {
 		details.Agent = agent
@@ -539,13 +559,12 @@ func setDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) er
 		}
 	}
 	if size := proto.Size(details); size > maxDetailsBytes {
-		return status.Errorf(codes.ResourceExhausted, "the agent, the notes and the extra data of the trajectory would be %d bytes: the limit is %d", size, maxDetailsBytes)
+		return nil, status.Errorf(codes.ResourceExhausted, "the agent, the notes and the extra data of the trajectory would be %d bytes: the limit is %d", size, maxDetailsBytes)
 	}
 	if payload, err = proto.Marshal(details); err != nil {
-		return status.Errorf(codes.Internal, "encode details: %v", err)
+		return nil, status.Errorf(codes.Internal, "encode details: %v", err)
 	}
-	tx.SetDetails(payload)
-	return nil
+	return payload, nil
 }
 
 // readTurn reads and decodes one stored turn inside an update.
@@ -885,6 +904,12 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 			return status.Errorf(codes.FailedPrecondition, "trajectory %q is already finished as %s",
 				key.TrajectoryID, pb.TrajectoryStatus(rec.Status))
 		default:
+			// The limit comes before the write token (TS-5), so the details
+			// are merged first and stored only when the token holds.
+			details, err := mergeDetails(tx, nil, "", req.GetExtra())
+			if err != nil {
+				return err
+			}
 			if err := writable(rec, st, key, req.GetWriteToken()); err != nil {
 				return err
 			}
@@ -896,8 +921,8 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 			st.Outcome = req.GetOutcome()
 			st.touch(now)
 			st.FinishTime = st.UpdateTime
-			if err := setDetails(tx, nil, "", req.GetExtra()); err != nil {
-				return err
+			if details != nil {
+				tx.SetDetails(details)
 			}
 			if err := save(tx, rec, st, now); err != nil {
 				return err
