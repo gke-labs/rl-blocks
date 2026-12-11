@@ -143,3 +143,40 @@ def test_a_restarted_process_reads_the_session_and_takes_the_trajectory_over(sto
 
     store.finish(store.run, "t", ts.COMPLETED)
     assert second.load("t", "sid") == "finished"
+
+
+def test_a_session_of_another_job_attempt_is_not_taken_over(store):
+    dead = _persistence(store)  # the session process of the attempt "a1"
+    session = FakeSession()
+    state = dead.open("t", "sid", SETTINGS)
+    _commit_and_write(dead, state, session)
+
+    restarted = SessionPersistence(store, run_id=store.run, metrics=Metrics(keep_events=True), job_attempt="a2")
+    assert restarted.load("t", "sid") == "other_attempt"
+    summary = store.summary("t")
+    assert (summary.takeovers, summary.status) == (0, ts.RUNNING)
+    # The attempt that owns the episode still rebuilds it after its own session process died.
+    assert not isinstance(_persistence(store).load("t", "sid"), str)
+
+
+def test_the_background_writer_catches_up_after_an_outage(store):
+    import time
+
+    p = _persistence(store, "async")
+    sessions = []
+    for k in range(60):
+        sessions.append((f"t{k}", FakeSession(), p.open(f"t{k}", f"sid{k}", SETTINGS)))
+    store.down = True
+    for _ in range(8):
+        for name, session, state in sessions:
+            commit_turn(session)
+            assert p.write(name, state, _built(session, len(session.records) - 1)) == "queued"
+    assert len(p._waiting) <= len(sessions)  # one entry per session, not one per turn
+    time.sleep(1.0)  # several failed passes
+    store.down = False
+    t0 = time.monotonic()
+    for name, session, state in sessions:
+        p.flush(name, state, 8, timeout=10.0)
+    assert time.monotonic() - t0 < 10.0
+    assert [store.summary(name).num_turns for name, _, _ in sessions] == [8] * len(sessions)
+    assert not p.metrics.named("flush_timeout")

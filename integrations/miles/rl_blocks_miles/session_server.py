@@ -125,7 +125,15 @@ class SessionHooks:
                     return None
                 settings, plan, state = loaded
                 t0 = time.perf_counter()
-                miles_session_id = miles_seam.rebuild_session(self._registry, settings, plan, self._record_factory)
+                try:
+                    miles_session_id = miles_seam.rebuild_session(self._registry, settings, plan, self._record_factory)
+                except Exception as e:
+                    # The trajectory is taken over and its turns do not replay. Another try would read it all
+                    # again and fail the same way, so the session is given up.
+                    self._gone.add(key)
+                    self.metrics.emit("rebuild_failed", trajectory=trajectory_id, session=session_id, error=repr(e))
+                    logger.exception("could not replay the stored turns of trajectory %s", trajectory_id)
+                    return None
                 session = miles_seam.find_session(self._registry, miles_session_id)
                 episode = self._episode(
                     trajectory_id, session_id, miles_session_id, state=state, saved=miles_seam.session_records(session)

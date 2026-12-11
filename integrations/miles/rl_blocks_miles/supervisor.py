@@ -109,8 +109,10 @@ class SessionPool:
         self._next = 0
         self._lock = threading.Lock()
 
-    def start(self, timeout: float = 600.0) -> bool:
-        """Starts every process and waits until each answers. False when one did not within ``timeout``."""
+    def start(self, timeout: float | None = None) -> bool:
+        """Starts every process and waits until each answers. False when one did not within ``timeout``,
+        which is by default the time a process has to come up before it is replaced."""
+        timeout = self._start_timeout if timeout is None else timeout
         self._thread = threading.Thread(target=self._run, name="rl-blocks-session-pool", daemon=True)
         self._thread.start()
         atexit.register(self.stop)

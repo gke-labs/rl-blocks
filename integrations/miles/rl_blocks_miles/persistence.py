@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import queue
 import threading
 import time
 from array import array
@@ -89,7 +88,7 @@ class Remembered:
 
 
 #: Why ``load`` gave no session, when the answer will not change: the caller need not ask the store again.
-FINAL_OUTCOMES = ("not_found", "other_session", "finished")
+FINAL_OUTCOMES = ("not_found", "other_session", "finished", "other_attempt")
 
 
 class WriterState:
@@ -131,9 +130,11 @@ class SessionPersistence:
         self._cooldown_s = 2.0
         self._down_until = 0.0
         self._refused: set[str] = set()  # trajectories the store will never open
-        self._queue: queue.Queue | None = None
+        # async mode: the sessions that have turns to write, one entry per session however many turns wait.
+        self._waiting: dict[int, tuple[str, WriterState]] | None = None
+        self._wake = threading.Condition()
         if self._mode == "async":
-            self._queue = queue.Queue()
+            self._waiting = {}
             threading.Thread(target=self._drain_forever, name="rl-blocks-turn-writer", daemon=True).start()
         self.metrics.emit("store_open", run_id=run_id, mode=mode)
 
@@ -188,8 +189,10 @@ class SessionPersistence:
             prompt_tokens=step.metrics.prompt_tokens, completion_tokens=step.metrics.completion_tokens,
             version=step.policy_version, **fields,
         )
-        if self._queue is not None:
-            self._queue.put((trajectory_id, state, fields))
+        if self._waiting is not None:
+            with self._wake:
+                self._waiting[id(state)] = (trajectory_id, state)
+                self._wake.notify()
             self.metrics.emit("turn_enqueue", **fields)
             return "queued"
         ok, rpc_s, sent = self._send_pending(trajectory_id, state)
@@ -281,19 +284,32 @@ class SessionPersistence:
             state.idle.set()
 
     def _drain_forever(self) -> None:
+        """The background writer of async mode. One pass sends what every waiting session has queued. A
+        session with turns left over waits for the next pass, and a pass with a failure is followed by one
+        short sleep, however many sessions wait."""
         while True:
-            trajectory_id, state, fields = self._queue.get()
-            try:
-                ok, rpc_s, sent = self._send_pending(trajectory_id, state)
-                self.metrics.emit("turn_write", **fields, ok=ok, rpc_s=rpc_s, sent=sent)
-            except Exception:  # keep the writer thread alive
-                logger.exception("turn writer failed for %s", trajectory_id)
-                ok = False
-            with state.lock:
-                left = bool(state.pending)
-            if not ok and left and state.usable:
+            with self._wake:
+                while not self._waiting:
+                    self._wake.wait()
+                batch = list(self._waiting.values())
+                self._waiting.clear()
+            failed = False
+            for trajectory_id, state in batch:
+                try:
+                    ok, rpc_s, sent = self._send_pending(trajectory_id, state)
+                    if sent:
+                        self.metrics.emit("turn_write", trajectory=trajectory_id, mode=self._mode, ok=ok,
+                                          rpc_s=rpc_s, sent=sent)
+                except Exception:  # keep the writer thread alive
+                    logger.exception("turn writer failed for %s", trajectory_id)
+                with state.lock:
+                    left = bool(state.pending)
+                if left and state.usable:
+                    failed = True
+                    with self._wake:
+                        self._waiting.setdefault(id(state), (trajectory_id, state))
+            if failed:
                 time.sleep(0.5)
-                self._queue.put((trajectory_id, state, fields))
 
     def flush(self, trajectory_id: str, state: WriterState, committed_turns: int, timeout: float = 10.0) -> None:
         """Called before a session's samples are collected. The episode owner finishes the trajectory next.
@@ -304,7 +320,7 @@ class SessionPersistence:
         """
         if not state.usable:
             return
-        if self._queue is not None:
+        if self._waiting is not None:
             if not state.idle.wait(timeout):
                 self.metrics.emit("flush_timeout", trajectory=trajectory_id, queued=len(state.pending))
         elif state.pending:
@@ -344,6 +360,12 @@ class SessionPersistence:
             if summary.status not in self._open_statuses:
                 self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="finished")
                 return "finished"
+            owner = summary.description.labels.get(LABEL_JOB_ATTEMPT)
+            if self._job_attempt and owner and owner != self._job_attempt:
+                # An episode of another attempt of the job, whose agent is still calling. It is not taken
+                # over: this attempt runs its own episode of the sample.
+                self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="other_attempt")
+                return "other_attempt"
             # Read and plan first. Only a session that can be rebuilt is taken over.
             stored = self._read_turns(trajectory_id)
             plan, versions = turns.replay_plan(stored)
@@ -400,6 +422,8 @@ class SessionSync:
         self.state = state
         self.saved: list = list(saved or [])  # the session records handed to the turn writer, by index
         self._digest = digest
+        self._released: int | None = None  # how many records the session had when they were let go
+        self._mismatch_reported = False
         self._records: list = []
         self._first = 0
         self._settings: dict = {}
@@ -418,6 +442,13 @@ class SessionSync:
         """The turns that ``write`` must send, or None when the store has everything."""
         records = miles_seam.session_records(session)
         n = len(records)
+        if self._released is not None:
+            if n == self._released:
+                return None  # collected before, and nothing happened since
+            # A turn after the collect: the records were let go, so the stored record is rewritten whole.
+            self._released = None
+            if self.state is not None and self.state.usable:
+                self.state.resync = True
         first = 0
         while first < n and first < len(self.saved) and records[first] is self.saved[first]:
             first += 1
@@ -438,7 +469,15 @@ class SessionSync:
         t0 = time.perf_counter()
         try:
             start = self._persistence.first_needed(state, first)
-            built = [turns.to_turn(miles_seam.turn_view(session, k)) for k in range(start, n)]
+            views = [miles_seam.turn_view(session, k) for k in range(start, n)]
+            if not self._mismatch_reported and not all(v["previous_tokens_match"] for v in views):
+                # Miles' own checkpoint differs from the prompt and reply of the call before. The turn is
+                # stored against the call before, as the store defines it. The contract with Miles changed.
+                self._mismatch_reported = True
+                self._persistence.metrics.emit("sequence_mismatch", trajectory=self.trajectory_id, turn=n - 1)
+                logger.error("%s: Miles' token checkpoint is not the prompt and reply of the call before. %s",
+                             self.trajectory_id, miles_seam.DEPENDENCIES["session-state"])
+            built = [turns.to_turn(view) for view in views]
         except Exception as e:
             self._persistence.metrics.emit("turn_build_error", trajectory=self.trajectory_id, turn=n - 1, error=repr(e))
             logger.exception("could not build turn %d of trajectory %s", n - 1, self.trajectory_id)
@@ -474,10 +513,11 @@ class SessionSync:
         """Before the session's samples are collected: sends what is queued and drops a rolled back turn.
 
         The records of the session are let go after it: the session's work is done, and they hold every
-        token of the episode. A turn that still comes later rewrites the stored record from the session.
+        token of the episode. A second collect with nothing new writes nothing. A turn that still comes
+        later rewrites the stored record from the session.
         """
-        if self.state is not None:
+        if self.state is not None and self._released is None:
             self._persistence.flush(self.trajectory_id, self.state, len(self.saved))
-            if not self.state.pending:
+            if not self.state.pending and not self.state.resync:
+                self._released = len(self.saved)
                 self.saved = []
-                self.state.resync = self.state.usable and self.state.stored > 0

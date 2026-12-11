@@ -155,6 +155,47 @@ def test_the_process_keeps_nothing_of_an_episode_that_is_over(store):
     asyncio.run(scenario())
 
 
+def test_a_second_collect_writes_nothing(store):
+    async def scenario():
+        app, inner = _process(store)
+        session_id = await _episode(app, "t1", turns=3)
+        status, body = await call(app, "POST", f"/ep/t1/sessions/{session_id}/samples")
+        before = store.summary("t1")
+        writes = len(app.metrics.named("turn_write"))
+        for _ in range(2):  # Miles or the agent collects again, for example after a client timeout
+            status, body = await call(app, "POST", f"/ep/t1/sessions/{session_id}/samples")
+            assert (status, body) == (200, {"turns": 3})
+        after = store.summary("t1")
+        assert (after.num_turns, after.update_time) == (3, before.update_time)
+        assert len(app.metrics.named("turn_write")) == writes and not app.metrics.named("out_of_range")
+
+        # A turn after the collect still reaches the store: the record is rewritten from the session.
+        await call(app, "POST", f"/ep/t1/sessions/{session_id}/v1/chat/completions")
+        assert store.summary("t1").num_turns == 4
+
+    asyncio.run(scenario())
+
+
+def test_a_rebuild_that_fails_is_not_tried_again(store):
+    async def scenario():
+        app, _ = _process(store)
+        session_id = await _episode(app, "t1", turns=2)
+
+        def broken(**fields):
+            raise RuntimeError("the stored turn does not replay")
+
+        inner = FakeSessionApp()
+        persistence = SessionPersistence(store, run_id=store.run, metrics=Metrics(keep_events=True), job_attempt="a1")
+        restarted = DurableApp(inner, SessionHooks(inner.registry, persistence, record_factory=broken))
+        for _ in range(4):
+            status, _ = await call(restarted, "POST", f"/ep/t1/sessions/{session_id}/v1/chat/completions")
+            assert status == 404
+        assert len(restarted.metrics.named("rebuild_failed")) == 1
+        assert len(restarted.metrics.named("rehydrate")) == 1 and store.summary("t1").takeovers == 1
+
+    asyncio.run(scenario())
+
+
 def test_a_finished_trajectory_is_neither_rebuilt_nor_served(store):
     async def scenario():
         app, inner = _process(store)
