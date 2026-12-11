@@ -89,6 +89,12 @@ def main() -> None:
         )
         assert registered.description.task_id == "task" and registered.description.group_index == 0
         assert not registered.description.HasField("agent"), "a write returned the details"
+        try:
+            store.register(run_id, "a", ts.describe(task_id="task"), group_id="g1")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("a description and keyword fields together were accepted")
 
         first = store.open(run_id, "a")
         assert not first.finished and first.summary.num_turns == 0

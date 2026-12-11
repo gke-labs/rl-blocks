@@ -370,6 +370,9 @@ func (v *validator) step(path string, value any, wantID int64) {
 		at := path + ".metrics"
 		if m, ok := v.object(at, metrics, "prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd", "prompt_token_ids",
 			"completion_token_ids", "logprobs", "extra"); ok {
+			// The reference models put no lower bound on the token counts
+			// or on the totals of final_metrics, so a negative one is valid
+			// ATIF. They bound llm_call_count and total_steps at 0.
 			for _, key := range []string{"prompt_tokens", "completion_tokens", "cached_tokens"} {
 				v.integer(at, m, key, -1<<62)
 			}

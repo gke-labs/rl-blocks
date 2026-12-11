@@ -81,6 +81,14 @@ def describe(
     return d
 
 
+def _description(description: pb.TrajectoryDescription | None, fields: dict) -> pb.TrajectoryDescription:
+    if description is None:
+        return describe(**fields)
+    if fields:
+        raise TypeError(f"pass a description or its fields as keyword arguments, not both: got {sorted(fields)} with a description")
+    return description
+
+
 class TrajectoryStoreClient:
     """Client for one trajectory store address, for example ``"trajectory-store:9090"``."""
 
@@ -121,9 +129,10 @@ class TrajectoryStoreClient:
         """Sets the description of a trajectory. Needs no write token.
 
         Pass a ``TrajectoryDescription``, or its fields as keyword arguments, which ``describe`` lists.
+        Passing both raises ``TypeError``.
         """
         req = pb.RegisterTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, description=description if description is not None else describe(**fields)
+            run_id=run_id, trajectory_id=trajectory_id, description=_description(description, fields)
         )
         return self._stub.RegisterTrajectory(req, timeout=self._timeout).summary
 
@@ -135,7 +144,7 @@ class TrajectoryStoreClient:
         The description is given as for ``register``.
         """
         req = pb.OpenTrajectoryRequest(
-            run_id=run_id, trajectory_id=trajectory_id, description=description if description is not None else describe(**fields)
+            run_id=run_id, trajectory_id=trajectory_id, description=_description(description, fields)
         )
         resp = self._stub.OpenTrajectory(req, timeout=self._timeout)
         # An empty token means the trajectory is finished and has no writer.
