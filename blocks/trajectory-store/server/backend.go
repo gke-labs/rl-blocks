@@ -137,11 +137,12 @@ type Backend interface {
 	Close()
 }
 
-// Tx is one trajectory during Update. Record, Details and Turn read what is
-// stored.
+// Tx is one trajectory during Update. Record, Details and Turns read what
+// is stored.
 // The other methods only record changes, which is why they return no error.
 // The changes apply in the order of the calls when the callback returns
-// nil. A callback that changes a trajectory that does not exist calls Put.
+// nil. A callback that changes a trajectory that does not exist calls Put
+// before anything else.
 type Tx interface {
 	// Record returns the stored record with its checkpoints and without its
 	// details, or nil when the trajectory does not exist. It returns the
@@ -151,10 +152,12 @@ type Tx interface {
 	// nil when there are none. The core calls it only for a call that
 	// changes them.
 	Details() ([]byte, error)
-	// Turn returns the stored payload of the turn at index, as it was before
-	// the Update, or nil when there is none. The core calls it when a turn
-	// carries results, and when turns are replaced or dropped.
-	Turn(index int32) ([]byte, error)
+	// Turns returns the stored payloads of the turns with an index from
+	// from up to, and not including, to, in order of index, as they were
+	// before the Update. It returns fewer when not all of them are stored.
+	// The core calls it when a turn carries results, and when turns are
+	// replaced or dropped.
+	Turns(from, to int32) ([][]byte, error)
 	// Put creates the record or replaces its indexed fields and blob.
 	// Details and Checkpoints of the record are ignored.
 	Put(rec *Record)

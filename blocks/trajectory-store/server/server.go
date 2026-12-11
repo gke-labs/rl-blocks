@@ -307,6 +307,10 @@ func (c *checker) turn(turn *pb.Turn) {
 		if step.GetPromptPrefixLen() < 0 {
 			c.invalidf("prompt_prefix_len must not be negative")
 		}
+		// A time outside what a protobuf timestamp can hold has no JSON form.
+		if ts := step.GetTimestamp(); ts != nil && ts.CheckValid() != nil {
+			c.invalidf("the timestamp of step %d of the turn is not a valid time: %v", i, ts.CheckValid())
+		}
 		c.content("the message of a step", step.GetMessage())
 		c.reserved("the extra data of a step", step.GetExtra())
 		c.name("a step's policy_version", step.GetPolicyVersion())
@@ -476,8 +480,10 @@ func newRecord(key Key, now time.Time) *Record {
 
 // describe applies the description of a request (TS-21): a field that is set
 // replaces the stored one, and each label and each key of the extra data is
-// set.
-func describe(tx Tx, rec *Record, st *state, d *pb.TrajectoryDescription) error {
+// set. It changes the record and the state, and returns the details to
+// store, or nil when the request changes none. The caller stores them after
+// the record, which may not exist yet.
+func describe(tx Tx, rec *Record, st *state, d *pb.TrajectoryDescription) ([]byte, error) {
 	if v := d.GetSessionId(); v != "" {
 		st.SessionID = v
 	}
@@ -507,20 +513,9 @@ func describe(tx Tx, rec *Record, st *state, d *pb.TrajectoryDescription) error 
 		rec.Labels[k] = v
 	}
 	if len(rec.Labels) > maxLabels {
-		return status.Errorf(codes.ResourceExhausted, "the trajectory would carry %d labels: the limit is %d", len(rec.Labels), maxLabels)
+		return nil, status.Errorf(codes.ResourceExhausted, "the trajectory would carry %d labels: the limit is %d", len(rec.Labels), maxLabels)
 	}
-	return setDetails(tx, d.GetAgent(), d.GetNotes(), d.GetExtra())
-}
-
-// setDetails merges an agent, notes and extra data into the stored details
-// and stores the result.
-func setDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) error {
-	payload, err := mergeDetails(tx, agent, notes, extra)
-	if err != nil || payload == nil {
-		return err
-	}
-	tx.SetDetails(payload)
-	return nil
+	return mergeDetails(tx, d.GetAgent(), d.GetNotes(), d.GetExtra())
 }
 
 // mergeDetails merges an agent, notes and extra data into the stored
@@ -567,17 +562,34 @@ func mergeDetails(tx Tx, agent *pb.Agent, notes string, extra *structpb.Struct) 
 	return payload, nil
 }
 
-// readTurn reads and decodes one stored turn inside an update.
-func readTurn(tx Tx, key Key, index int32) (*pb.Turn, error) {
-	payload, err := tx.Turn(index)
+// readTurns reads and decodes the stored turns from from up to, and not
+// including, to, inside an update. Every one of them must be stored.
+func readTurns(tx Tx, key Key, from, to int32) ([]*pb.Turn, error) {
+	payloads, err := tx.Turns(from, to)
 	if err != nil {
 		return nil, err
 	}
-	turn := &pb.Turn{}
-	if payload == nil || proto.Unmarshal(payload, turn) != nil {
-		return nil, status.Errorf(codes.DataLoss, "stored turn %d of trajectory %q is missing or cannot be decoded", index, key.TrajectoryID)
+	if len(payloads) != int(to-from) {
+		return nil, status.Errorf(codes.DataLoss, "trajectory %q has %d of its turns %d to %d stored", key.TrajectoryID, len(payloads), from, to-1)
 	}
-	return turn, nil
+	turns := make([]*pb.Turn, 0, len(payloads))
+	for i, payload := range payloads {
+		turn := &pb.Turn{}
+		if err := proto.Unmarshal(payload, turn); err != nil {
+			return nil, status.Errorf(codes.DataLoss, "stored turn %d of trajectory %q cannot be decoded", from+int32(i), key.TrajectoryID)
+		}
+		turns = append(turns, turn)
+	}
+	return turns, nil
+}
+
+// readTurn reads and decodes one stored turn inside an update.
+func readTurn(tx Tx, key Key, index int32) (*pb.Turn, error) {
+	turns, err := readTurns(tx, key, index, index+1)
+	if err != nil {
+		return nil, err
+	}
+	return turns[0], nil
 }
 
 // fits checks a turn against what is stored before it (TS-127, TS-128). The
@@ -601,22 +613,18 @@ func fits(tx Tx, key Key, st *state, turn *pb.Turn) error {
 		return nil
 	}
 	// The tool calls of the last agent step, and those that turns since
-	// then have answered. The turns are read back so that the state stays
-	// small whatever the ids are.
-	agentTurn, err := readTurn(tx, key, *st.AgentTurn)
+	// then have answered. The turns are read back, in one read, so that the
+	// state stays small whatever the ids are.
+	since, err := readTurns(tx, key, *st.AgentTurn, turn.GetIndex())
 	if err != nil {
 		return err
 	}
 	open := map[string]bool{}
-	for _, call := range agentStep(agentTurn).GetToolCalls() {
+	for _, call := range agentStep(since[0]).GetToolCalls() {
 		open[call.GetToolCallId()] = true
 	}
 	answered := map[string]bool{}
-	for i := *st.AgentTurn + 1; i < turn.GetIndex(); i++ {
-		later, err := readTurn(tx, key, i)
-		if err != nil {
-			return err
-		}
+	for _, later := range since[1:] {
 		for _, result := range later.GetResults() {
 			answered[result.GetSourceCallId()] = true
 		}
@@ -673,11 +681,16 @@ func (c *core) RegisterTrajectory(ctx context.Context, req *pb.RegisterTrajector
 			rec = newRecord(key, now)
 		}
 		if !finished(rec.Status) {
-			if err := describe(tx, rec, st, req.GetDescription()); err != nil {
+			details, err := describe(tx, rec, st, req.GetDescription())
+			if err != nil {
 				return err
 			}
 			if err := save(tx, rec, st, now); err != nil {
 				return err
+			}
+			// After the record, which this call may have created.
+			if details != nil {
+				tx.SetDetails(details)
 			}
 		}
 		var err error
@@ -704,7 +717,8 @@ func (c *core) OpenTrajectory(ctx context.Context, req *pb.OpenTrajectoryRequest
 			rec = newRecord(key, now)
 		}
 		if !finished(rec.Status) {
-			if err := describe(tx, rec, st, req.GetDescription()); err != nil {
+			details, err := describe(tx, rec, st, req.GetDescription())
+			if err != nil {
 				return err
 			}
 			// Replacing the token is what stops every earlier one (TS-31).
@@ -716,6 +730,10 @@ func (c *core) OpenTrajectory(ctx context.Context, req *pb.OpenTrajectoryRequest
 			rec.Status = int32(pb.TrajectoryStatus_TRAJECTORY_STATUS_RUNNING)
 			if err := save(tx, rec, st, now); err != nil {
 				return err
+			}
+			// After the record, which this call may have created.
+			if details != nil {
+				tx.SetDetails(details)
 			}
 		}
 		sum, err := summary(rec, st)
@@ -921,11 +939,11 @@ func (c *core) FinishTrajectory(ctx context.Context, req *pb.FinishTrajectoryReq
 			st.Outcome = req.GetOutcome()
 			st.touch(now)
 			st.FinishTime = st.UpdateTime
-			if details != nil {
-				tx.SetDetails(details)
-			}
 			if err := save(tx, rec, st, now); err != nil {
 				return err
+			}
+			if details != nil {
+				tx.SetDetails(details)
 			}
 		}
 		sum, err := summary(rec, st)
