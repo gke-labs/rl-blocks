@@ -82,6 +82,8 @@ def describe(
 
 
 def _description(description: pb.TrajectoryDescription | None, fields: dict) -> pb.TrajectoryDescription:
+    # None means "not given" for every field of describe.
+    fields = {k: v for k, v in fields.items() if v is not None}
     if description is None:
         return describe(**fields)
     if fields:
@@ -230,6 +232,15 @@ class TrajectoryStoreClient:
             else:
                 turns.append(item.turn)
         return summary, turns
+
+    def get_for_atif(self, run_id: str, trajectory_id: str) -> tuple[pb.TrajectorySummary, list[pb.Turn]]:
+        """Reads one trajectory for ``atif.to_atif``: the summary with its details, and the turns it counts.
+
+        A read may carry turns that were appended after the store read the summary. They are
+        left out, so that the summary and the turns describe one state of the trajectory.
+        """
+        summary, turns = self.get(run_id, trajectory_id, include_details=True)
+        return summary, turns[: summary.num_turns]
 
     def get_summaries(
         self,

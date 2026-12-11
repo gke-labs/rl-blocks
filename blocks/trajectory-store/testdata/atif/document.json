@@ -46,9 +46,10 @@
   "steps": [
     {
       "step_id": 1,
-      "timestamp": "2026-01-02T03:04:06Z",
+      "timestamp": "2026-01-02T03:04:05.000250Z",
       "source": "system",
       "message": "You fix tests.",
+      "is_copied_context": false,
       "extra": {"rl_blocks": {"turn_index": 0}}
     },
     {
@@ -57,7 +58,9 @@
       "source": "user",
       "message": [
         {"type": "text", "text": "Fix the failing test."},
-        {"type": "image", "source": {"media_type": "image/png", "path": "images/screen.png"}}
+        {"type": "image", "source": {"media_type": "image/png", "path": "images/screen.png"}},
+        {"type": "audio", "source": {"media_type": "audio/wav", "path": "audio/q.wav", "duration_sec": 3.5}},
+        {"type": "audio", "source": {"media_type": "audio/mpeg", "path": "audio/b.mp3"}}
       ],
       "extra": {"rl_blocks": {"turn_index": 0}}
     },
@@ -94,9 +97,10 @@
     },
     {
       "step_id": 4,
-      "timestamp": "2026-01-02T03:04:07Z",
+      "timestamp": "2026-01-02T03:04:06.000000001Z",
       "source": "agent",
       "message": "Fixed.",
+      "reasoning_effort": 0,
       "observation": {"results": [{"content": "environment closed"}]},
       "metrics": {
         "prompt_tokens": 9,

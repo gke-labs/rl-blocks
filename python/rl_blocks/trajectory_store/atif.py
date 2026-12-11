@@ -174,11 +174,19 @@ def to_atif(summary: pb.TrajectorySummary, turns: Sequence[pb.Turn]) -> dict:
     trajectory with ``include_details=True``. Without the details the document lacks the
     agent, the notes and the extra data of the trajectory.
 
-    Raises ``NoStepsError`` for a trajectory without a step, and ``ValueError`` for turns
-    that no store returns: turns that do not start at index 0 or leave one out, results
-    with no agent step before them, or a ``prompt_prefix_len`` above the length of the
-    sequence it refers to.
+    ``TrajectoryStoreClient.get_for_atif`` reads exactly that input.
+
+    Raises ``NoStepsError`` for a trajectory without a step, and ``ValueError`` for input
+    that is not one state of a trajectory: a number of turns that is not the summary's
+    ``num_turns``, turns that do not start at index 0 or leave one out, results with no
+    agent step before them, or a ``prompt_prefix_len`` above the length of the sequence
+    it refers to.
     """
+    if len(turns) != summary.num_turns:
+        raise ValueError(
+            f"the summary counts {summary.num_turns} turns and {len(turns)} were given: the mapping needs the summary "
+            "and exactly its turns"
+        )
     steps: list[dict] = []
     # agent is the mapped step of the last agent step so far, which the results of later
     # turns belong to. sequence is its full sequence: the token ids of its input and of

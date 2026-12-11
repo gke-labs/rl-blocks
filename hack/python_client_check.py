@@ -59,6 +59,27 @@ def turn(i: int) -> ts.Turn:
     return ts.Turn(index=i, results=results, steps=steps)
 
 
+def same_json(a, b) -> bool:
+    """Whether two JSON values are equal. A boolean equals only a boolean, and 1 equals 1.0."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
+def refused(what: str, summary, turns, error=ValueError) -> None:
+    try:
+        atif.to_atif(summary, turns)
+    except error:
+        return
+    raise AssertionError(f"{what} was mapped to a document")
+
+
 def check_mapping_fixture() -> None:
     """The mapping of the shared fixture is the document that the Go client builds from it."""
     data = json.loads((FIXTURES / "trajectory.json").read_text())
@@ -66,13 +87,23 @@ def check_mapping_fixture() -> None:
     turns = [json_format.ParseDict(t, ts.Turn()) for t in data["turns"]]
     got = json.loads(json.dumps(atif.to_atif(summary, turns)))
     want = json.loads((FIXTURES / "document.json").read_text())
-    assert got == want, f"the mapping built\n{json.dumps(got, indent=1, sort_keys=True)}\nwant\n{json.dumps(want, indent=1, sort_keys=True)}"
-    try:
-        atif.to_atif(summary, [])
-    except atif.NoStepsError:
-        pass
-    else:
-        raise AssertionError("a trajectory without steps was mapped to a document")
+    assert same_json(got, want), f"the mapping built\n{json.dumps(got, indent=1, sort_keys=True)}\nwant\n{json.dumps(want, indent=1, sort_keys=True)}"
+    assert not same_json({"a": True}, {"a": 1}) and same_json({"a": 1}, {"a": 1.0})
+
+    # A trajectory whose steps carry no metrics has no totals but the number of steps.
+    user = ts.Step(source=ts.USER)
+    plain = atif.to_atif(ts.TrajectorySummary(trajectory_id="a", num_turns=1), [ts.Turn(steps=[user])])
+    assert plain["final_metrics"] == {"total_steps": 1}, plain["final_metrics"]
+
+    # Input that is not one state of a trajectory has no document.
+    one = ts.TrajectorySummary(trajectory_id="a", num_turns=1)
+    refused("a trajectory without steps", ts.TrajectorySummary(trajectory_id="a"), [], atif.NoStepsError)
+    refused("fewer turns than the summary counts", summary, turns[:2])
+    refused("more turns than the summary counts", one, [ts.Turn(steps=[user]), ts.Turn(index=1, steps=[user])])
+    refused("a turn out of place", one, [ts.Turn(index=1, steps=[user])])
+    refused("results before any agent step", one, [ts.Turn(results=[ts.ObservationResult()], steps=[user])])
+    refused("a prefix longer than the sequence", one, [ts.Turn(steps=[ts.Step(source=ts.AGENT, prompt_prefix_len=1)])])
+    refused("a source that ATIF does not have", one, [ts.Turn(steps=[ts.Step()])])
 
 
 def main() -> None:
@@ -89,12 +120,15 @@ def main() -> None:
         )
         assert registered.description.task_id == "task" and registered.description.group_index == 0
         assert not registered.description.HasField("agent"), "a write returned the details"
-        try:
-            store.register(run_id, "a", ts.describe(task_id="task"), group_id="g1")
-        except TypeError:
-            pass
-        else:
-            raise AssertionError("a description and keyword fields together were accepted")
+        for call in (store.register, store.open):
+            try:
+                call(run_id, "a", ts.describe(task_id="task"), group_id="g1")
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("a description and keyword fields together were accepted")
+        # A field that is None is not given.
+        store.register(run_id, "a", ts.describe(task_id="task"), group_index=None)
 
         first = store.open(run_id, "a")
         assert not first.finished and first.summary.num_turns == 0
@@ -158,8 +192,8 @@ def main() -> None:
         measured = store.update_metrics(run_id, "a", {"advantage": 0.5})
         assert measured.metrics["advantage"] == 0.5 and measured.status == ts.COMPLETED
 
-        summary, turns = store.get(run_id, "a", include_details=True)
-        assert summary.status == ts.COMPLETED and summary.total_reward == 1.0
+        summary, turns = store.get_for_atif(run_id, "a")
+        assert summary.status == ts.COMPLETED and summary.total_reward == 1.0 and len(turns) == summary.num_turns
         assert summary.description.extra["sample"] == "opaque" and summary.description.extra["seed"] == 7
         assert summary.description.agent.name == "check-agent"
         assert not store.get(run_id, "a", summary_only=True)[0].description.HasField("extra")

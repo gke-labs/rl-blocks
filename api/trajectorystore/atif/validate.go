@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -46,8 +47,8 @@ func Validate(document []byte) error {
 	if err := decoder.Decode(&root); err != nil {
 		return fmt.Errorf("not JSON: %w", err)
 	}
-	if decoder.More() {
-		return errors.New("more than one JSON value")
+	if _, err := decoder.Token(); err != io.EOF {
+		return errors.New("text follows the JSON value")
 	}
 	v := &validator{}
 	v.trajectory("$", root)
@@ -107,7 +108,7 @@ func (v *validator) str(path string, o map[string]any, key string, required bool
 	return s, isString
 }
 
-func isInt(value any) (int64, bool) {
+func asInt(value any) (int64, bool) {
 	n, ok := value.(json.Number)
 	if !ok {
 		return 0, false
@@ -119,7 +120,7 @@ func isInt(value any) (int64, bool) {
 	return int64(f), err == nil && f == float64(int64(f))
 }
 
-func isNumber(value any) (float64, bool) {
+func asNumber(value any) (float64, bool) {
 	n, ok := value.(json.Number)
 	if !ok {
 		return 0, false
@@ -128,25 +129,26 @@ func isNumber(value any) (float64, bool) {
 	return f, err == nil
 }
 
-// integer checks an optional integer field that must not be below lowest.
-func (v *validator) integer(path string, o map[string]any, key string, lowest int64) (int64, bool) {
+// integer checks an optional integer field. With atLeast it must not be
+// below that value.
+func (v *validator) integer(path string, o map[string]any, key string, atLeast ...int64) (int64, bool) {
 	value, ok := v.field(path, o, key, false)
 	if !ok {
 		return 0, false
 	}
-	i, isInteger := isInt(value)
+	i, isInteger := asInt(value)
 	switch {
 	case !isInteger:
 		v.failf(path+"."+key, "must be an integer")
-	case i < lowest:
-		v.failf(path+"."+key, "must not be below %d", lowest)
+	case len(atLeast) > 0 && i < atLeast[0]:
+		v.failf(path+"."+key, "must not be below %d", atLeast[0])
 	}
 	return i, isInteger
 }
 
 func (v *validator) number(path string, o map[string]any, key string) {
 	if value, ok := v.field(path, o, key, false); ok {
-		if _, isNum := isNumber(value); !isNum {
+		if _, isNum := asNumber(value); !isNum {
 			v.failf(path+"."+key, "must be a number")
 		}
 	}
@@ -181,8 +183,8 @@ func (v *validator) numbers(path string, o map[string]any, key string, integers 
 		return
 	}
 	for i, item := range l {
-		_, isNum := isNumber(item)
-		if _, isInteger := isInt(item); !isNum || (integers && !isInteger) {
+		_, isNum := asNumber(item)
+		if _, isInteger := asInt(item); !isNum || (integers && !isInteger) {
 			v.failf(fmt.Sprintf("%s.%s[%d]", path, key, i), "must be a number of the kind ATIF gives this array")
 			return
 		}
@@ -221,7 +223,7 @@ func (v *validator) trajectory(path string, value any) {
 		at := path + ".final_metrics"
 		if f, ok := v.object(at, final, "total_prompt_tokens", "total_completion_tokens", "total_cached_tokens", "total_cost_usd", "total_steps", "extra"); ok {
 			for _, key := range []string{"total_prompt_tokens", "total_completion_tokens", "total_cached_tokens"} {
-				v.integer(at, f, key, -1<<62)
+				v.integer(at, f, key)
 			}
 			v.integer(at, f, "total_steps", 0)
 			v.number(at, f, "total_cost_usd")
@@ -296,7 +298,7 @@ func (v *validator) content(path string, value any) {
 			}
 			v.str(at+".source", s, "path", true)
 			if duration, ok := v.field(at+".source", s, "duration_sec", false); ok {
-				if d, isNum := isNumber(duration); !isNum || d < 0 {
+				if d, isNum := asNumber(duration); !isNum || d < 0 {
 					v.failf(at+".source.duration_sec", "must be a number that is not negative")
 				}
 			}
@@ -313,7 +315,7 @@ func (v *validator) step(path string, value any, wantID int64) {
 		return
 	}
 	if id, ok := v.field(path, o, "step_id", true); ok {
-		if i, isInteger := isInt(id); !isInteger || i != wantID {
+		if i, isInteger := asInt(id); !isInteger || i != wantID {
 			v.failf(path+".step_id", "must be %d: step ids run from 1 with none missing", wantID)
 		}
 	}
@@ -333,7 +335,7 @@ func (v *validator) step(path string, value any, wantID int64) {
 	v.str(path, o, "reasoning_content", false)
 	if effort, ok := v.field(path, o, "reasoning_effort", false); ok {
 		_, isString := effort.(string)
-		if _, isNum := isNumber(effort); !isString && !isNum {
+		if _, isNum := asNumber(effort); !isString && !isNum {
 			v.failf(path+".reasoning_effort", "must be a string or a number")
 		}
 	}
@@ -374,7 +376,7 @@ func (v *validator) step(path string, value any, wantID int64) {
 			// or on the totals of final_metrics, so a negative one is valid
 			// ATIF. They bound llm_call_count and total_steps at 0.
 			for _, key := range []string{"prompt_tokens", "completion_tokens", "cached_tokens"} {
-				v.integer(at, m, key, -1<<62)
+				v.integer(at, m, key)
 			}
 			v.number(at, m, "cost_usd")
 			v.numbers(at, m, "prompt_token_ids", true)
@@ -384,13 +386,13 @@ func (v *validator) step(path string, value any, wantID int64) {
 		}
 	}
 	count, counted := v.integer(path, o, "llm_call_count", 0)
-	if source != "agent" {
+	if source == "system" || source == "user" {
 		for _, key := range []string{"model_name", "reasoning_effort", "reasoning_content", "tool_calls", "metrics"} {
 			if _, set := v.field(path, o, key, false); set {
 				v.failf(path+"."+key, "is set on a %s step, and only an agent step may carry it", source)
 			}
 		}
-	} else if counted && count == 0 {
+	} else if source == "agent" && counted && count == 0 {
 		for _, key := range llmOnly {
 			if _, set := v.field(path, o, key, false); set {
 				v.failf(path+"."+key, "is set on an agent step with llm_call_count 0, which made no model call")

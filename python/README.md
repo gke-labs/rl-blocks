@@ -17,6 +17,7 @@ writer.append(ts.Turn(
             message=ts.Content(text="Running the tests."),
             tool_calls=[ts.ToolCall(tool_call_id="c1", function_name="run_tests")],
             metrics=ts.Metrics(completion_token_ids=[11, 12, 13], logprobs=[-0.1, -0.2, -0.3]),
+            llm_call_count=1,
             policy_version="7",
             prompt_suffix_token_ids=[1, 2, 3, 4],
         ),
@@ -26,12 +27,14 @@ writer.append(ts.Turn(
 writer.append(ts.Turn(
     index=1,
     results=[ts.ObservationResult(source_call_id="c1", content=ts.Content(text="1 failed"))],
-    steps=[ts.Step(source=ts.AGENT, message=ts.Content(text="Fixed."), policy_version="7", prompt_prefix_len=7)],
+    steps=[
+        ts.Step(source=ts.AGENT, message=ts.Content(text="Fixed."), llm_call_count=1, policy_version="7", prompt_prefix_len=7),
+    ],
 ))
 writer.finish(ts.COMPLETED, total_reward=1.0)
 
 # The trajectory as an ATIF document.
-summary, turns = store.get("run-1", "episode-1", include_details=True)
+summary, turns = store.get_for_atif("run-1", "episode-1")
 document = ts.atif.to_atif(summary, turns)
 ```
 

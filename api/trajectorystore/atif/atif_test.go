@@ -87,10 +87,52 @@ func TestDocument(t *testing.T) {
 	}
 }
 
-func TestDocumentNeedsAStep(t *testing.T) {
-	summary, _ := fixture(t)
-	if _, err := atif.Document(summary, nil); !errors.Is(err, atif.ErrNoSteps) {
-		t.Errorf("a trajectory without steps: got %v, want ErrNoSteps", err)
+// A trajectory whose steps carry no metrics has no totals but the number of
+// steps, and a document shares no memory with the turns it was built from.
+func TestDocumentOfPlainSteps(t *testing.T) {
+	turns := []*pb.Turn{{Steps: []*pb.Step{
+		{StepId: 1, Source: pb.StepSource_STEP_SOURCE_USER},
+		{StepId: 2, Source: pb.StepSource_STEP_SOURCE_AGENT, Metrics: &pb.Metrics{CompletionTokenIds: []int32{1, 2}, Logprobs: []float64{-1, -2}}},
+	}}}
+	doc, err := atif.Document(&pb.TrajectorySummary{TrajectoryId: "a", NumTurns: 1}, turns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final := doc["final_metrics"].(map[string]any); len(final) != 1 || final["total_steps"] != 2 {
+		t.Errorf("final_metrics is %v, want only total_steps 2", final)
+	}
+	metrics := step(doc, 1)["metrics"].(map[string]any)
+	metrics["completion_token_ids"].([]int32)[0] = 9
+	metrics["logprobs"].([]float64)[0] = 9
+	if m := turns[0].GetSteps()[1].GetMetrics(); m.GetCompletionTokenIds()[0] != 1 || m.GetLogprobs()[0] != -1 {
+		t.Error("changing the document changed the turn it was built from")
+	}
+}
+
+// Input that is not one state of a trajectory has no document.
+func TestDocumentRefuses(t *testing.T) {
+	agent := func(prefix int32) *pb.Step {
+		return &pb.Step{Source: pb.StepSource_STEP_SOURCE_AGENT, PromptPrefixLen: prefix}
+	}
+	user := &pb.Step{Source: pb.StepSource_STEP_SOURCE_USER}
+	for name, tc := range map[string]struct {
+		numTurns int32
+		turns    []*pb.Turn
+		noSteps  bool
+	}{
+		"no steps":                            {0, nil, true},
+		"turns with results only":             {1, []*pb.Turn{{}}, true},
+		"fewer turns than the summary counts": {2, []*pb.Turn{{Steps: []*pb.Step{user}}}, false},
+		"more turns than the summary counts":  {1, []*pb.Turn{{Steps: []*pb.Step{user}}, {Index: 1, Steps: []*pb.Step{user}}}, false},
+		"a turn out of place":                 {1, []*pb.Turn{{Index: 1, Steps: []*pb.Step{user}}}, false},
+		"results before any agent step":       {1, []*pb.Turn{{Results: []*pb.ObservationResult{{}}, Steps: []*pb.Step{user}}}, false},
+		"a prefix longer than the sequence":   {1, []*pb.Turn{{Steps: []*pb.Step{agent(1)}}}, false},
+		"a source that ATIF does not have":    {1, []*pb.Turn{{Steps: []*pb.Step{{}}}}, false},
+	} {
+		_, err := atif.Document(&pb.TrajectorySummary{TrajectoryId: "a", NumTurns: tc.numTurns}, tc.turns)
+		if err == nil || errors.Is(err, atif.ErrNoSteps) != tc.noSteps {
+			t.Errorf("%s: got the error %v", name, err)
+		}
 	}
 }
 
@@ -146,6 +188,19 @@ func TestValidateRefuses(t *testing.T) {
 	}
 	if err := atif.Validate([]byte("{")); err == nil || !strings.Contains(err.Error(), "JSON") {
 		t.Errorf("text that is not JSON: got %v", err)
+	}
+	// Text after the document, also text that closes nothing.
+	valid, err := atif.Marshal(summary, turns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []string{"}", "]", " {}", "x"} {
+		if atif.Validate(append(valid, tail...)) == nil {
+			t.Errorf("the validator accepted a document followed by %q", tail)
+		}
+	}
+	if err := atif.Validate(append(valid, " \n"...)); err != nil {
+		t.Errorf("the validator refused a document followed by white space: %v", err)
 	}
 }
 

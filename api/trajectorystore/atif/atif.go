@@ -23,11 +23,15 @@
 package atif
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -220,10 +224,10 @@ func step(turn *pb.Turn, s *pb.Step, input []int32) (object, error) {
 			metrics["cost_usd"] = m.GetCostUsd()
 		}
 		if ids := m.GetCompletionTokenIds(); len(ids) > 0 {
-			metrics["completion_token_ids"] = ids
+			metrics["completion_token_ids"] = slices.Clone(ids)
 		}
 		if logprobs := m.GetLogprobs(); len(logprobs) > 0 {
-			metrics["logprobs"] = logprobs
+			metrics["logprobs"] = slices.Clone(logprobs)
 		}
 		setStruct(metrics, "extra", m.GetExtra())
 	}
@@ -258,16 +262,57 @@ func step(turn *pb.Turn, s *pb.Step, input []int32) (object, error) {
 	return o, nil
 }
 
+// Read reads one trajectory for Document: the summary with its details, and
+// the turns that the summary counts. A read may carry turns that were
+// appended after the store read the summary. Read leaves them out, so that
+// the summary and the turns describe one state of the trajectory.
+func Read(ctx context.Context, client pb.TrajectoryStoreClient, runID, trajectoryID string, opts ...grpc.CallOption) (*pb.TrajectorySummary, []*pb.Turn, error) {
+	stream, err := client.GetTrajectory(ctx, &pb.GetTrajectoryRequest{RunId: runID, TrajectoryId: trajectoryID, IncludeDetails: true}, opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var (
+		summary *pb.TrajectorySummary
+		turns   []*pb.Turn
+	)
+	for {
+		item, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if item.GetSummary() != nil {
+			summary = item.GetSummary()
+		} else if item.GetTurn() != nil {
+			turns = append(turns, item.GetTurn())
+		}
+	}
+	if summary == nil {
+		return nil, nil, errors.New("the store returned no summary")
+	}
+	if len(turns) > int(summary.GetNumTurns()) {
+		turns = turns[:summary.GetNumTurns()]
+	}
+	return summary, turns, nil
+}
+
 // Document maps a stored trajectory to an ATIF document, as a JSON object.
 // summary and turns are what GetTrajectory returns for the whole trajectory
-// with include_details. Without the details the document lacks the agent,
-// the notes and the extra data of the trajectory.
+// with include_details, cut to the turns that the summary counts, as Read
+// does. Without the details the document lacks the agent, the notes and the
+// extra data of the trajectory. The document shares nothing with its input.
 //
 // It returns ErrNoSteps for a trajectory without a step, and another error
-// for turns that no store returns: turns that do not start at index 0 or
+// for input that is not one state of a trajectory: a number of turns that
+// is not the summary's num_turns, turns that do not start at index 0 or
 // leave one out, results with no agent step before them, or a
 // prompt_prefix_len above the length of the sequence it refers to.
 func Document(summary *pb.TrajectorySummary, turns []*pb.Turn) (map[string]any, error) {
+	if len(turns) != int(summary.GetNumTurns()) {
+		return nil, fmt.Errorf("the summary counts %d turns and %d were given: the mapping needs the summary and exactly its turns", summary.GetNumTurns(), len(turns))
+	}
 	var (
 		steps []any
 		// agent is the mapped step of the last agent step so far, which the
