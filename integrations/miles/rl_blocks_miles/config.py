@@ -93,12 +93,17 @@ class Settings:
         mode = values["trajectory_store_write_mode"] or "sync"
         if mode not in WRITE_MODES:
             raise ValueError(f"the write mode must be sync or async, got {mode!r}")
+        job_attempt = os.environ.get(ENV_JOB_ATTEMPT) or new_job_attempt()
+        # The store refuses a longer name or label value, and would refuse it on every call.
+        for what, value in (("run id", values["trajectory_store_run_id"]), (ENV_JOB_ATTEMPT, job_attempt)):
+            if value and (len(value.encode()) > 256 or "\x00" in value):
+                raise ValueError(f"the {what} must be at most 256 bytes without a NUL character")
         return Settings(
             run_id=values["trajectory_store_run_id"],
             store=values["trajectory_store_address"] or DEFAULT_STORE,
             write_mode=mode,
             metrics_dir=values["trajectory_store_metrics_dir"],
-            job_attempt=os.environ.get(ENV_JOB_ATTEMPT) or new_job_attempt(),
+            job_attempt=job_attempt,
             session_workers=values["trajectory_store_session_workers"],
             session_port=values["trajectory_store_session_port"],
             rpc_timeout=float(os.environ.get(ENV_RPC_TIMEOUT, "10")),
