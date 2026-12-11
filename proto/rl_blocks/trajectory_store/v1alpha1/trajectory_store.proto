@@ -323,7 +323,9 @@ message Step {
   // The record of the model call. Agent steps only.
   Metrics metrics = 10;
   // How many model calls the step stands for. 1 for a step that a turn
-  // writer stores.
+  // writer stores. An agent step with 0 made no model call: it carries no
+  // metrics, no reasoning_content, no prompt_prefix_len above 0 and no
+  // prompt_suffix_token_ids.
   optional int32 llm_call_count = 11;
   // True for a step copied from an earlier trajectory to give context.
   optional bool is_copied_context = 12;

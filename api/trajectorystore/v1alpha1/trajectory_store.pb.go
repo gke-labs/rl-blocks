@@ -802,7 +802,9 @@ type Step struct {
 	// The record of the model call. Agent steps only.
 	Metrics *Metrics `protobuf:"bytes,10,opt,name=metrics,proto3" json:"metrics,omitempty"`
 	// How many model calls the step stands for. 1 for a step that a turn
-	// writer stores.
+	// writer stores. An agent step with 0 made no model call: it carries no
+	// metrics, no reasoning_content, no prompt_prefix_len above 0 and no
+	// prompt_suffix_token_ids.
 	LlmCallCount *int32 `protobuf:"varint,11,opt,name=llm_call_count,json=llmCallCount,proto3,oneof" json:"llm_call_count,omitempty"`
 	// True for a step copied from an earlier trajectory to give context.
 	IsCopiedContext *bool `protobuf:"varint,12,opt,name=is_copied_context,json=isCopiedContext,proto3,oneof" json:"is_copied_context,omitempty"`
