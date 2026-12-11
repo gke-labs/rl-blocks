@@ -130,7 +130,7 @@ A request carries two kinds of strings.
 | Kind | Strings | Rule |
 |---|---|---|
 | Names | Run id, trajectory id, session id, sample key, task id, group id, label key, label value, continuation reference, checkpoint reference, outcome, and a step's `model_name` and `policy_version` | Must not hold a NUL character (TS-1) |
-| Content | Every other string of a step, the agent, the notes, and the keys and string values of every `extra` object | May hold anything, NUL included, and is returned exactly (TS-4) |
+| Content | Every other string of a step, the agent, the notes, and the keys and string values of every `extra` object and of the metrics of a trajectory | May hold anything, NUL included, and is returned exactly (TS-4) |
 
 Write tokens and page tokens are neither. TS-43 and TS-112 say what a string that is not a token gives. Tokens are not proof of anything: an implementation need not be able to tell a token it issued from a string of the same form.
 
@@ -205,7 +205,7 @@ The rules a turn must meet. They are what the store needs for its own rules and 
 |---|---|---|
 | TS-120 | A turn must hold at least one result or one step. It must hold at most one agent step, and that step must be its last | yes |
 | TS-121 | The source of every step must be `SYSTEM`, `USER` or `AGENT` | yes |
-| TS-122 | `model_name`, the reasoning effort, `reasoning_content`, `tool_calls`, `metrics`, `policy_version`, `prompt_prefix_len` and `prompt_suffix_token_ids` must be set only on an agent step | yes |
+| TS-122 | `model_name`, the reasoning effort, `reasoning_content`, `tool_calls`, `metrics`, `policy_version`, `prompt_prefix_len` and `prompt_suffix_token_ids` must be set only on an agent step. An agent step whose `llm_call_count` is 0 made no model call: it must carry no `metrics`, no `reasoning_content`, no `prompt_prefix_len` above 0 and no `prompt_suffix_token_ids` | yes |
 | TS-123 | A content must set its text or its parts, not both. Every content part must be a text, an image or an audio part | yes |
 | TS-124 | No two results of one turn may carry the same non-empty `source_call_id`. `prompt_prefix_len` must not be negative | yes |
 | TS-125 | No number in a request may be NaN or infinite, since JSON cannot hold either. This applies to every call that writes | yes |
@@ -253,9 +253,9 @@ Closes a trajectory.
 | # | Requirement | Checked |
 |---|---|---|
 | TS-80 | A status that is not a finished status must give `INVALID_ARGUMENT`. An unknown trajectory must give `NOT_FOUND` | yes |
-| TS-81 | On a trajectory that is not finished, the status, the total reward and the outcome must be stored and `finish_time` set. Each top-level key of the request's `extra` must be set in the trajectory's `extra`, as in TS-21. The write token is optional. When one is given and it is not the current token the call must fail with `ABORTED` | yes |
+| TS-81 | On a trajectory that is not finished, the status, the total reward and the outcome must be stored and `finish_time` set. Each top-level key of the request's `extra` must be set in the trajectory's `extra`, as in TS-21. A request whose `extra` would take the details past the implementation's limit (TS-19) must give `RESOURCE_EXHAUSTED`, and by TS-5 that comes before the write token is looked at. The write token is optional. When one is given and it is not the current token the call must fail with `ABORTED` | yes |
 | TS-82 | On a trajectory already finished with the same status, nothing must change, the response must carry the stored summary with `already_finished` set, and the write token must not be checked | yes |
-| TS-83 | On a trajectory already finished with another status the call must fail with `FAILED_PRECONDITION` | yes |
+| TS-83 | On a trajectory already finished with another status the call must fail with `FAILED_PRECONDITION`. Nothing would be merged into such a trajectory, so this comes before the size of its details after a merge is looked at | yes |
 
 Callers must finish a trajectory only after its writer has stored the last turn. A turn that arrives after the finish is rejected by TS-42.
 
@@ -297,7 +297,6 @@ A trajectory with no steps has no ATIF document, since ATIF requires one step.
 
 - The media type of an image is `image/jpeg`, `image/png`, `image/gif` or `image/webp`. ATIF lists the audio types the same way.
 - A subagent reference sets `trajectory_id` or `trajectory_path`.
-- An agent step with `llm_call_count` 0 has no `metrics` and no `reasoning_content`.
 - `llm_call_count` and an audio duration are not negative.
 
 ATIF does not ask that tool call ids are unique or not empty, and the store does not either.
