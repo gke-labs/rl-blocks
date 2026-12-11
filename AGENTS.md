@@ -43,7 +43,7 @@ These instructions apply to every coding agent that works in this repository. `C
 ## Workflow
 
 1. **Understand the change before writing code.** Establish what it is for, which interfaces and stored formats it touches, and how it will be verified. Ask about anything that is missing.
-2. **For a change to an interface or a stored format, write the design down first.** A change to an interface starts with the block's `SPEC.md`: the requirement text, then the proto file, then the conformance suite, then the implementations. Put it in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md).
+2. **For a change to an interface or a stored format, write the design down first.** A change to an interface starts with the block's `SPEC.md`: the requirement text, then the proto file, then the conformance suite, then the implementations. Put it in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md). [change-block](.agents/skills/change-block/SKILL.md) lists every file such a change touches, in order.
 3. **Implement the agreed scope.** Behavior that a caller can observe is tested in the conformance suite, under its requirement number. Other tests cover only what the suite cannot see. Do not add tests only for coverage.
 4. **Before opening or updating a pull request,** follow [verify](.agents/skills/verify/SKILL.md), then [code-review](.agents/skills/code-review/SKILL.md). Fix or answer every finding. Report the commands you ran and their results, including failures and checks that could not run.
 5. **A maintainer merges.** Agents do not merge.
