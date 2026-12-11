@@ -269,6 +269,24 @@ func checkErrorOrder(e *env) {
 	_, err = e.metrics("unknown", nil)
 	e.code(err, "UpdateMetrics without a key on an unknown trajectory", codes.InvalidArgument)
 
+	// Details that a merge would take past the limit, when the
+	// implementation has such a limit: RESOURCE_EXHAUSTED comes before
+	// ABORTED, and after the FAILED_PRECONDITION of a trajectory that is
+	// finished with another status (TS-83).
+	e.mustRegister("large", describe(e.sizedDetails(16*mib)))
+	staleLarge := e.writer("large")
+	e.writer("large")
+	more := object(map[string]any{"more": pattern(mib)})
+	_, err = e.finish("large", &pb.FinishTrajectoryRequest{Status: completed, Extra: more})
+	e.code(err, "FinishTrajectory that takes details of 16 MiB to 17 MiB", codes.OK, codes.ResourceExhausted)
+	if err != nil {
+		_, err = e.finish("large", &pb.FinishTrajectoryRequest{Status: completed, WriteToken: staleLarge, Extra: more})
+		e.code(err, "FinishTrajectory with a stale token that takes details past the limit", codes.ResourceExhausted)
+		e.mustFinish("large", completed)
+	}
+	_, err = e.finish("large", &pb.FinishTrajectoryRequest{Status: cancelled, WriteToken: staleLarge, Extra: more})
+	e.code(err, "FinishTrajectory with another status, a stale token and details past the limit", codes.FailedPrecondition)
+
 	// RESOURCE_EXHAUSTED, when the implementation has such a limit, comes
 	// before NOT_FOUND.
 	_, err = e.c.AppendTurn(e.ctx, &pb.AppendTurnRequest{RunId: e.run, TrajectoryId: strings.Repeat("x", 1<<16), WriteToken: "token", Turn: turn(0, "")}, callOptions...)

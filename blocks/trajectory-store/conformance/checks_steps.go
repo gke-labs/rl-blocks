@@ -179,7 +179,27 @@ func checkAgentOnlyFields(e *env) {
 			bad[fmt.Sprintf("%s on a step with source %s", what, source)] = &pb.Turn{Index: 0, Steps: []*pb.Step{step, said(agent)}}
 		}
 	}
+	// An agent step that made no model call carries nothing that a model
+	// call leaves behind.
+	none := int32(0)
+	for what, set := range map[string]func(step *pb.Step){
+		"metrics":                     func(step *pb.Step) { step.Metrics = &pb.Metrics{} },
+		"reasoning_content":           func(step *pb.Step) { step.ReasoningContent = "thinking" },
+		"a prompt_prefix_len above 0": func(step *pb.Step) { step.PromptPrefixLen = 1 },
+		"prompt_suffix_token_ids":     func(step *pb.Step) { step.PromptSuffixTokenIds = []int32{1} },
+	} {
+		step := calling("c")
+		step.LlmCallCount = &none
+		set(step)
+		bad[what+" on an agent step with llm_call_count 0"] = &pb.Turn{Index: 0, Steps: []*pb.Step{step}}
+	}
 	e.refused("a", token, codes.InvalidArgument, bad)
+	// It may still call tools and name a model and a policy version.
+	dispatch := calling("c")
+	dispatch.LlmCallCount, dispatch.ModelName, dispatch.PolicyVersion = &none, "model", "v1"
+	e.mustAppend("a", token, &pb.Turn{Index: 0, Steps: []*pb.Step{dispatch}})
+	_, err := e.truncate("a", token, 0)
+	e.ok(err, "TruncateTrajectory")
 	// An agent step may carry each of them, and any step the other fields.
 	reward, done, calls, copied := 0.5, false, int32(0), true
 	other := said(user)
@@ -595,7 +615,7 @@ func checkATIF(e *env) {
 		Labels: map[string]string{"k": "v"}, ContinuedTrajectoryRef: "next", Notes: "notes", Extra: object(map[string]any{"seed": 7.0}),
 		Agent: &pb.Agent{Name: "agent", Version: "1", ModelName: "model", Extra: object(map[string]any{"k": "v"}),
 			ToolDefinitions: []*structpb.Struct{object(map[string]any{"type": "function", "function": map[string]any{"name": "bash"}})}}}))
-	stale := e.writer("calls")
+	e.writer("calls") // Opened twice, so that the trajectory has a takeover to map.
 	token := e.writer("calls")
 	for i := 0; i < restartTurns; i++ {
 		t := restartTurn(i)
@@ -640,7 +660,6 @@ func checkATIF(e *env) {
 	e.that(root["seed"] == 7.0 && root["final"] == true && extension["run_id"] == e.run && extension["status"] == "COMPLETED" && extension["total_reward"] == 1.0 &&
 		extension["takeovers"] == 1.0 && extension["num_turns"] == float64(restartTurns) && extension["mixed_policy_versions"] == true, "extra of the root is %v", root)
 	e.that(doc["trajectory_id"] == "calls" && doc["session_id"] == "session" && doc["schema_version"] == atif.SchemaVersion, "the root is %v", doc)
-	_ = stale
 
 	// Content of every shape, and steps with every field.
 	e.writer("rich")
@@ -685,9 +704,13 @@ func checkATIF(e *env) {
 	e.that(named["name"] == "" && named["version"] == "", "the agent of a trajectory that names none is %v, want an empty name and version", named)
 
 	token = e.writer("single")
+	dispatch, none := calling("x"), int32(0)
+	dispatch.LlmCallCount = &none
 	for i, t := range []*pb.Turn{
 		{Steps: []*pb.Step{said(system)}}, {Steps: []*pb.Step{said(user)}}, {Steps: []*pb.Step{calling("c1", "c2")}}, {Results: results("c1")},
 		{Results: results("c2")}, {Results: results("")}, {Steps: []*pb.Step{said(user)}}, {Steps: []*pb.Step{tokens(0, 3, 2)}}, {Steps: []*pb.Step{tokens(4, 1, 0)}},
+		// An agent step that made no model call: it only dispatches tools.
+		{Steps: []*pb.Step{dispatch}}, {Results: results("x")},
 	} {
 		t.Index = int32(i)
 		e.mustAppend("single", token, t)
@@ -696,7 +719,9 @@ func checkATIF(e *env) {
 	steps, _ = doc["steps"].([]any)
 	third, _ = steps[2].(map[string]any)
 	folded, _ = third["observation"].(map[string]any)["results"].([]any)
-	e.that(len(steps) == 6 && len(folded) == 3, "the document of a trajectory written one step per turn has %d steps and %d results on its first agent step, want 6 and 3", len(steps), len(folded))
+	e.that(len(steps) == 7 && len(folded) == 3, "the document of a trajectory written one step per turn has %d steps and %d results on its first agent step, want 7 and 3", len(steps), len(folded))
+	last, _ := steps[6].(map[string]any)
+	e.that(last["llm_call_count"] == 0.0 && last["metrics"] == nil && last["observation"] != nil, "the agent step that made no model call is mapped to %v", last)
 
 	token = e.writer("changed")
 	e.mustAppend("changed", token, &pb.Turn{Steps: []*pb.Step{said(user), calling("c1")}})
