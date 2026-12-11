@@ -24,13 +24,15 @@ from fakes import FakeSample, FakeSession, Status, commit_turn
 from rl_blocks import trajectory_store as ts
 from rl_blocks_miles import miles_seam, turns
 from rl_blocks_miles.config import Metrics
-from rl_blocks_miles.episodes import EngineVersion, EpisodeStore
+from rl_blocks_miles.episodes import EpisodeStore
+from rl_blocks_miles.miles_seam import EngineVersion
 
 
 def _attempt(store, name: str, version: str | None = "7") -> EpisodeStore:
     episodes = EpisodeStore(store, run_id=store.run, job_attempt=name, metrics=Metrics(keep_events=True),
-                            engine_version=lambda: version)
+                            engine_version=lambda: version, orphan_retry_s=0.2)
     episodes.start()
+    assert episodes.orphans_done.wait(30)  # the cancelling of an earlier attempt's episodes runs in the background
     return episodes
 
 
@@ -74,6 +76,8 @@ def test_a_finished_episode_is_reused_by_a_later_attempt_only(store):
     stored = second.reuse(FakeSample(group_index=0, index=0, metadata={"instance_id": "task-1"}))
     assert FakeSample.from_dict(stored) == sample
     assert second.metrics.named("reuse")
+    # Miles asks again for a sample when it rejected the result: the same stored episode is not offered twice.
+    assert second.reuse(FakeSample(group_index=0, index=0, metadata={"instance_id": "task-1"})) is None
     assert second.reuse(FakeSample(group_index=0, index=1)) is None  # another sample
     # The same indexes with another task or another prompt are another sample.
     assert second.reuse(FakeSample(metadata={"instance_id": "task-2"})) is None
@@ -88,7 +92,13 @@ def test_nothing_is_reused_under_other_weights(store):
     _run_episode(store, first, FakeSample(index=2), status="aborted")
 
     assert _attempt(store, "a2", version="8").reuse(FakeSample(index=0)) is None
-    assert _attempt(store, "a3", version=None).reuse(FakeSample(index=0)) is None
+    # An attempt that cannot read the version at its start reuses nothing, also when it can read it later:
+    # by then the weights may have been updated.
+    version = {"now": None}
+    late = EpisodeStore(store, run_id=store.run, job_attempt="a3", engine_version=lambda: version["now"])
+    late.start()
+    version["now"] = "7"
+    assert late.reuse(FakeSample(index=0)) is None
     same = _attempt(store, "a4", version="7")
     assert same.reuse(FakeSample(index=1)) is None  # its turns span two versions
     assert same.reuse(FakeSample(index=2)) is None  # it did not finish
@@ -99,6 +109,8 @@ def test_nothing_is_reused_under_other_weights(store):
     moving = EpisodeStore(store, run_id=store.run, job_attempt="a5", metrics=Metrics(keep_events=True),
                           engine_version=lambda: current["version"])
     moving.start()
+    current["version"] = None
+    assert moving.reuse(FakeSample(index=0)) is None  # not readable right now: asked again next time
     current["version"] = "8"
     assert moving.reuse(FakeSample(index=0)) is None
     current["version"] = "7"
@@ -109,9 +121,11 @@ def test_nothing_is_reused_under_other_weights(store):
 def test_a_new_attempt_cancels_what_earlier_attempts_left_unfinished(store):
     first = _attempt(store, "a1")
     identity = first.identity(FakeSample(index=0))
+    assert identity["attempt"] == 1
     first.register("left-running", identity)
     store.open(store.run, "left-running")
     done = _run_episode(store, first, FakeSample(index=1))
+    store.open(store.run, "not-registered-yet")  # a session whose episode has no job attempt label yet
 
     second = _attempt(store, "a2")
     mine = second.identity(FakeSample(index=2))
@@ -120,8 +134,29 @@ def test_a_new_attempt_cancels_what_earlier_attempts_left_unfinished(store):
     assert store.summary("left-running").status == ts.CANCELLED
     assert store.summary(done).status == ts.COMPLETED
     assert store.summary("mine").status == ts.PENDING
+    assert store.summary("not-registered-yet").status == ts.RUNNING
     # The first finish wins: a late result from the dead attempt does not replace it.
     first.finish("left-running", FakeSample(index=0), "completed")
+    assert store.summary("left-running").status == ts.CANCELLED
+
+    # The attempt number counts every earlier episode of the sample, whatever became of it.
+    again = second.identity(FakeSample(index=0))
+    assert again["attempt"] == 2
+    second.register("second-try", again)
+    assert second.identity(FakeSample(index=0))["attempt"] == 3
+    assert second.identity(FakeSample(index=1))["attempt"] == 2
+
+
+def test_orphans_are_cancelled_once_the_store_is_back(store):
+    first = _attempt(store, "a1")
+    first.register("left-running", first.identity(FakeSample(index=0)))
+    store.down = True
+    second = EpisodeStore(store, run_id=store.run, job_attempt="a2", metrics=Metrics(keep_events=True),
+                          engine_version=lambda: "7", orphan_retry_s=0.2)
+    second.start()  # returns at once: the store is not asked on this path
+    assert not second.orphans_done.wait(1) and second.metrics.named("cancel_orphans_error")
+    store.down = False
+    assert second.orphans_done.wait(30)
     assert store.summary("left-running").status == ts.CANCELLED
 
 
@@ -144,7 +179,8 @@ def test_store_failures_do_not_raise(store):
     assert episodes.register("t", episodes.identity(sample)) is False
     episodes.finish("t", sample, "aborted")
     assert episodes.reuse(sample) is None
-    assert episodes.cancel_orphans() == 0
+    assert episodes.cancel_orphans() is None
+    assert episodes.identity(sample)["attempt"] == 2  # counted here while the store cannot be asked
     assert episodes.metrics.named("register_error") and episodes.metrics.named("finish_error")
 
 

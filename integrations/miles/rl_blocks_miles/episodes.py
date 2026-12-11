@@ -17,14 +17,17 @@
 A sample has a key that is the same when a restarted job draws it again: ``g<group index>_s<sample index>``.
 Miles' data source counts both indexes over the whole run and saves them with its checkpoints.
 
-* At the start of a job attempt: the finished episodes of earlier attempts are listed once, and the
-  trajectories that earlier attempts left unfinished are finished as CANCELLED.
-* Before an episode is generated: a finished episode of an earlier attempt that ``reusable`` allows is
-  returned from the store, with the sample that was stored at its finish.
-* When an episode is dispatched: ``RegisterTrajectory`` with its key, task, group and attempt.
+* At the start of a job attempt: the weight version the engines serve is noted, and a background thread
+  finishes as CANCELLED the trajectories that earlier attempts left unfinished.
+* When a sample is drawn: one ``GetSummaries`` by its key. A finished episode of an earlier attempt that
+  ``reusable`` allows is returned from the store, with the sample that was stored at its finish. Each stored
+  episode is returned at most once per attempt.
+* When an episode is dispatched: ``RegisterTrajectory`` with its key, task, group and attempt. The attempt is
+  one more than the number of trajectories the store holds for the key, in any status.
 * At the end: ``FinishTrajectory`` with the status, the reward and the Miles sample.
 
-No method raises for a store failure. Errors are counted in the metrics and the episode goes on.
+No method raises for a store failure. Errors are counted in the metrics and the episode goes on. The methods
+are called from several threads at once.
 """
 
 from __future__ import annotations
@@ -38,7 +41,6 @@ import logging
 import math
 import threading
 import time
-import urllib.request
 from collections import Counter
 from typing import Any, Callable
 
@@ -50,9 +52,6 @@ logger = logging.getLogger(__name__)
 EXTRA_SAMPLE = "miles.sample"
 LABEL_PROMPT = "miles.prompt_sha"
 DONE = ("completed", "truncated")
-
-_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
 
 def _jsonable(o):
     if isinstance(o, enum.Enum):
@@ -99,58 +98,10 @@ def prompt_digest(prompt: Any) -> str:
     return hashlib.sha256(json.dumps(prompt, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
 
-class EngineVersion:
-    """Reads the weight version that the inference engines serve, through the router.
-
-    ``read`` returns it as a string, or None when it cannot be read or the engines do not agree.
-    """
-
-    def __init__(self, router_url: str, *, timeout: float = 3.0, ttl: float = 1.0):
-        self._router_url = router_url.rstrip("/")
-        self._timeout = timeout
-        self._ttl = ttl
-        self._lock = threading.Lock()
-        self._at = 0.0
-        self._value: str | None = None
-
-    def _get(self, url: str) -> Any:
-        with _direct.open(url, timeout=self._timeout) as response:
-            return json.loads(response.read())
-
-    def _worker_urls(self) -> list[str]:
-        urls = []
-        for worker in self._get(f"{self._router_url}/workers")["workers"]:
-            base, sep, rank = worker["url"].rpartition("@")
-            url = base if sep and rank.isdigit() else worker["url"]  # one engine may be listed once per rank
-            if url not in urls:
-                urls.append(url)
-        return urls
-
-    def _one(self, url: str) -> Any:
-        for endpoint in ("/model_info", "/get_weight_version"):
-            try:
-                return self._get(url.rstrip("/") + endpoint)["weight_version"]
-            except Exception:
-                continue
-        return None
-
-    def read(self) -> str | None:
-        with self._lock:
-            if time.monotonic() - self._at < self._ttl:
-                return self._value
-            try:
-                versions = {self._one(url) for url in self._worker_urls()}
-            except Exception:
-                versions = set()
-            value = versions.pop() if len(versions) == 1 else None
-            self._value = None if value is None else str(value)
-            self._at = time.monotonic()
-            return self._value
-
-
 class EpisodeStore:
     def __init__(self, client, *, run_id: str, job_attempt: str, metrics: Metrics | None = None,
-                 engine_version: Callable[[], str | None] = lambda: None, agent: dict | None = None):
+                 engine_version: Callable[[], str | None] = lambda: None, agent: dict | None = None,
+                 orphan_retry_s: float = 30.0):
         from rl_blocks import trajectory_store as ts
 
         self._ts = ts
@@ -161,12 +112,15 @@ class EpisodeStore:
         self.job_attempt = job_attempt
         self.metrics = metrics or Metrics()
         self._engine_version = engine_version
+        self._orphan_retry_s = orphan_retry_s
         #: The policy version the engines served when this job attempt started.
         self.base_version: str | None = None
-        self._candidates: dict[str, list] = {}
         self._reuse_open = False
+        self._lock = threading.Lock()
+        self._found: dict[str, list] = {}  # what reuse read for a key, for the identity of the same sample
+        self._returned: set[str] = set()  # stored episodes this attempt already returned
         self._dispatched: Counter = Counter()
-        self._lock = threading.Lock()  # the methods are called from several threads at once
+        self.orphans_done = threading.Event()
 
     # ------------------------------------------------------------------ identity
 
@@ -174,18 +128,31 @@ class EpisodeStore:
     def key(sample) -> str:
         return f"g{sample.group_index}_s{sample.index}"
 
+    def _lookup(self, key: str) -> list | None:
+        """Every trajectory the store holds for a sample key, oldest first. None when it cannot be read."""
+        try:
+            found = list(self._client.get_summaries(self.run_id, sample_keys=[key]).summaries)
+        except Exception as e:
+            self.metrics.emit("lookup_error", key=key, error=repr(e))
+            return None
+        return sorted(found, key=lambda s: (s.create_time.seconds, s.create_time.nanos, s.trajectory_id))
+
     def identity(self, sample) -> dict:
         """What the store keeps to tell which sample an episode belongs to."""
         metadata = sample.metadata or {}
         key = self.key(sample)
         with self._lock:
+            found = self._found.pop(key, None)
             self._dispatched[key] += 1
             dispatched = self._dispatched[key]
+        if found is None:
+            found = self._lookup(key)
         return {
             "sample_key": key,
             "task_id": clip_name(metadata.get("instance_id") or metadata.get("task_id") or ""),
             "group_id": f"g{sample.group_index}",
-            "attempt": len(self._candidates.get(key, ())) + dispatched,
+            # One more than the trajectories of the key, in any status. Without the store, this attempt's count.
+            "attempt": len(found) + 1 if found is not None else dispatched,
             "labels": {LABEL_JOB_ATTEMPT: self.job_attempt, LABEL_PROMPT: prompt_digest(sample.prompt)},
             # A sample of a mixed dataset may name an agent function of its own.
             "agent": {**self._agent, **({"name": str(own)} if (own := getattr(sample, "agent_function_path", None)) else {})},
@@ -194,33 +161,39 @@ class EpisodeStore:
     # ------------------------------------------------------------------ start of a job attempt
 
     def start(self) -> None:
-        """Lists what earlier attempts of the run finished, and cancels what they left unfinished."""
-        ts = self._ts
+        """Notes the weight version the engines serve, and cancels in the background what earlier attempts
+        of the run left unfinished. Makes no store call itself."""
         self.base_version = self._engine_version()
-        try:
-            for summary in self._client.list(self.run_id, statuses=[ts.COMPLETED, ts.TRUNCATED], page_size=1000):
-                if summary.description.labels.get(LABEL_JOB_ATTEMPT) != self.job_attempt:
-                    self._candidates.setdefault(summary.description.sample_key, []).append(summary)
-            self._reuse_open = bool(self._candidates)
-        except Exception as e:
-            self._candidates = {}
-            self.metrics.emit("lookup_error", error=repr(e))
-            logger.warning("could not list finished episodes, none is reused: %r", e)
-        self.metrics.emit("attempt_start", job_attempt=self.job_attempt, base_version=self.base_version,
-                          finished_before=sum(len(v) for v in self._candidates.values()))
-        self.cancel_orphans()
+        self._reuse_open = self.base_version is not None
+        if not self._reuse_open:
+            # A version read later may come after this attempt's first weight update.
+            logger.warning("the weight version of the engines is not known at the start: no stored episode is reused")
+        self.metrics.emit("attempt_start", job_attempt=self.job_attempt, base_version=self.base_version)
+        threading.Thread(target=self._cancel_orphans_until_done, name="rl-blocks-orphans", daemon=True).start()
 
-    def cancel_orphans(self) -> int:
-        """Finishes as CANCELLED what other attempts of this run left unfinished. Returns the count."""
+    def _cancel_orphans_until_done(self) -> None:
+        for _ in range(120):  # the store may be down at the start: try again for an hour
+            if self.cancel_orphans() is not None:
+                break
+            time.sleep(self._orphan_retry_s)
+        self.orphans_done.set()
+
+    def cancel_orphans(self) -> int | None:
+        """Finishes as CANCELLED what other attempts of this run left unfinished. Returns the count, or None
+        when the store could not be read.
+
+        Only a trajectory that names another job attempt is cancelled. One without the label is left alone:
+        it may be an episode of this attempt that is not registered yet.
+        """
         ts = self._ts
         n = 0
         try:
             unfinished = list(self._client.list(self.run_id, statuses=[ts.PENDING, ts.RUNNING], page_size=1000))
         except Exception as e:
             self.metrics.emit("cancel_orphans_error", error=repr(e))
-            return n
+            return None
         for summary in unfinished:
-            if summary.description.labels.get(LABEL_JOB_ATTEMPT) == self.job_attempt:
+            if summary.description.labels.get(LABEL_JOB_ATTEMPT, self.job_attempt) == self.job_attempt:
                 continue
             try:
                 self._client.finish(
@@ -265,30 +238,34 @@ class EpisodeStore:
         if not self._reuse_open:
             return None
         key = self.key(sample)
-        found = self._candidates.get(key)
-        if not found:
-            return None
         version = self._engine_version()
-        with self._lock:
-            if self.base_version is None:
-                self.base_version = version
-            if version is not None and version != self.base_version:
-                # Weights trained again after a restart carry the same version number but are not guaranteed
-                # to be identical. Once the engines left the version this attempt started with, nothing is
-                # reused.
-                self._reuse_open = False
-        if version is None:
-            self.metrics.emit("redispatch", key=key, reasons=["unknown_version"])
-            return None
-        if not self._reuse_open:
+        if version != self.base_version:
+            if version is None:
+                self.metrics.emit("redispatch", key=key, reasons=["unknown_version"])
+                return None
+            # Weights trained again after a restart carry the same version number but are not guaranteed to
+            # be identical. Once the engines left the version this attempt started with, nothing is reused.
+            self._reuse_open = False
             self.metrics.emit("reuse_closed", version=version, base_version=self.base_version)
             return None
+        found = self._lookup(key)
+        if found is None:
+            return None
+        with self._lock:
+            self._found[key] = found
         metadata = sample.metadata or {}
         task_id = clip_name(metadata.get("instance_id") or metadata.get("task_id") or "")
         prompt = prompt_digest(sample.prompt)
         reasons = []
-        for summary in reversed(found):
+        for summary in reversed(found):  # the newest first
             reason = self.reusable(summary, version, task_id, prompt)
+            if reason is None:
+                with self._lock:
+                    # Miles asks again for a sample when it rejected the result: the same one is not offered twice.
+                    if summary.trajectory_id in self._returned:
+                        reason = "returned_before"
+                    else:
+                        self._returned.add(summary.trajectory_id)
             if reason is None:
                 t0 = time.perf_counter()
                 try:
@@ -300,9 +277,12 @@ class EpisodeStore:
                 else:
                     self.metrics.emit("reuse", key=key, trajectory=summary.trajectory_id, version=version,
                                       turns=summary.num_turns, read_s=time.perf_counter() - t0)
+                    with self._lock:
+                        self._found.pop(key, None)  # no episode follows, so no identity is asked for
                     return data
             reasons.append(reason)
-        self.metrics.emit("redispatch", key=key, reasons=reasons, version=version)
+        if reasons:
+            self.metrics.emit("redispatch", key=key, reasons=reasons, version=version)
         return None
 
     # ------------------------------------------------------------------ one episode
