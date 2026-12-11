@@ -95,6 +95,15 @@ DEPENDENCIES = {
         "and from_dict(data). A generate input has sample, evaluation and args, and a generate output has "
         "samples."
     ),
+    "session-constructor": (
+        "Hook mode only. LinearTrajectory(evaluation=..., sampling_defaults=..., sampling_support_replay=..., "
+        "priority=...) builds an empty v1 session, which the hook's restore call returns to Miles."
+    ),
+    "persistence-hook": (
+        "Hook mode only. A Miles with miles/rollout/session/persistence.py calls a backend with on_create, "
+        "on_commit, before_collect, on_delete and restore in a session server, and with on_rollout_start, "
+        "find_result, on_episode_start and on_episode_end in the rollout process."
+    ),
 }
 __doc__ += "".join(f"\n* ``{key}``: {text}" for key, text in DEPENDENCIES.items())
 
@@ -597,6 +606,33 @@ def _creation_arguments(settings: dict) -> dict:
     }
 
 
+def new_session(settings: dict):
+    """An empty v1 session with the settings a stored session was created with. For the hook's restore call."""
+    from miles.rollout.session.linear_trajectory import LinearTrajectory
+
+    return LinearTrajectory(**_accepted(LinearTrajectory, _creation_arguments(settings)))
+
+
+def rollout_weight_version(input) -> str | None:
+    """The weight version the engines serve, from the rollout input that the hook's on_rollout_start gets."""
+    version = input.weight_version
+    return None if version is None else str(version)
+
+
+def config_uses_output_store(config) -> bool:
+    """Whether a session server config, or None in the rollout process, keeps replay arrays in the output store."""
+    return config is not None and config.output_store_backend_config is not None
+
+
+def has_persistence_hook() -> bool:
+    """Whether the installed Miles carries the session persistence hook. Upstream Miles does not."""
+    try:
+        import miles.rollout.session.persistence  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def rebuild_session(registry, settings: dict, plan: list[dict], record_factory: Callable | None = None) -> str:
     """Creates a session in ``registry`` and commits the stored turns to it. Returns its session id.
 
@@ -768,6 +804,33 @@ def contract_problems() -> list[str]:
     check("engine-reply", "the fields of an engine reply in a session record changed", engine_reply)
     check("router-endpoints", "the router or engine routes that give the weight version changed", router_endpoints)
     check("wrapper-mark", "Miles no longer reads the attributes of a wrapping generate function", wrapper_mark)
+    def session_constructor() -> bool:
+        from miles.rollout.session.linear_trajectory import LinearTrajectory
+
+        fields = {f.name: f for f in dataclasses.fields(LinearTrajectory)}
+        ours = {"evaluation", "sampling_defaults", "sampling_support_replay"}
+        return ours <= set(fields) and all(
+            f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
+            for f in fields.values()
+        )
+
+    def hook_protocol() -> bool:
+        from miles.rollout.session.persistence import SessionPersistence
+
+        expected = {
+            "on_create": ["session_id", "session"], "on_commit": ["session_id", "session"],
+            "before_collect": ["session_id", "session"], "on_delete": ["session_id", "session"],
+            "restore": ["session_id"], "on_rollout_start": ["input"], "find_result": ["input"],
+            "on_episode_start": ["session_id", "input"], "on_episode_end": ["session_id", "input", "output"],
+        }
+        return all(
+            list(inspect.signature(getattr(SessionPersistence, name)).parameters)[1:] == parameters
+            for name, parameters in expected.items()
+        )
+
+    if has_persistence_hook():
+        check("session-constructor", "an empty session can no longer be built from its settings", session_constructor)
+        check("persistence-hook", "the calls of the session persistence hook changed", hook_protocol)
     check("generate-input", "the agentic generate function no longer reads the instances through input.args",
           generate_reads_args)
     check("instance-url", "an instance address with a path no longer gives the expected session URLs", instance_urls)
