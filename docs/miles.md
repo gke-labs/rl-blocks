@@ -2,7 +2,7 @@
 
 The Miles adapter connects [Miles](https://github.com/radixark/miles) to the [Trajectory Store](trajectory-store.md). Every model call of every agentic episode is saved as it completes. When a part of the rollout path fails, the saved turns let the run continue or restart without repeating finished work.
 
-The adapter is a Python package, `rl_blocks_miles`, in [`integrations/miles`](../integrations/miles). It changes no Miles source and patches nothing in Miles at run time. It plugs in through one flag that Miles supports: `--custom-generate-function-path`.
+The adapter is a Python package, `rl_blocks_miles`, in [`integrations/miles`](../integrations/miles). It changes no Miles source and patches nothing in Miles at run time. It plugs in through one flag that Miles supports: `--custom-generate-function-path`. For a Miles that carries the session persistence hook there is a second way, [hook mode](#hook-mode).
 
 ## What it does
 
@@ -183,6 +183,54 @@ What is lost or different:
 
 Do not run two jobs with the same run id at the same time.
 
+## Hook mode
+
+Hook mode is a second way to attach the same store logic. It needs a Miles that carries the session persistence hook: the setting `--session-persistence-path` and the module `miles/rollout/session/persistence.py`. **The hook is not in upstream Miles.** On a Miles without it the flag does not exist, and the mode above is the one to use.
+
+With the hook, Miles' own session servers and Miles' own agentic generate function call a backend that the flag names. The adapter's generate function and its session processes are not used.
+
+```bash
+export RL_BLOCKS_RUN_ID=my-run
+export RL_BLOCKS_TRAJECTORY_STORE=trajectory-store.rl-blocks.svc:9090
+
+python3 train.py ... \
+  --custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate \
+  --custom-agent-function-path    my_agent.run \
+  --use-session-server \
+  --session-persistence-path      rl_blocks_miles.hook.make_persistence
+```
+
+- **On:** add `--session-persistence-path` and set the run id and the store address in the environment of every Miles process. Every other flag stays as in a vanilla run.
+- **Off:** drop the flag.
+- **Settings:** the environment variables of the tables above. The `--trajectory-store-*` flags belong to the adapter's generate function and do not exist in this mode.
+
+| Hook call | Process | What the backend does |
+|---|---|---|
+| `on_create` | Session server | Opens the trajectory. The trajectory id is the Miles session id |
+| `on_commit` | Session server | Saves the turn. Tells Miles to stop serving the session when the trajectory has another writer or is finished |
+| `before_collect` | Session server | Sends what is queued and drops a turn that was rolled back |
+| `on_delete` | Session server | Forgets the session. It is not restored again |
+| `restore` | Session server | Rebuilds a session that the process does not hold from its stored turns |
+| `on_rollout_start` | Rollout process | Takes the weight version the engines serve |
+| `find_result` | Rollout process | Returns the stored sample of an episode that an earlier attempt finished, by the reuse rule above. Never for evaluation |
+| `on_episode_start` | Rollout process | Registers the trajectory with the sample's key, task, group and attempt |
+| `on_episode_end` | Rollout process | Finishes the trajectory with the status, the reward and the sample |
+
+What differs from the mode above:
+
+| Area | Hook mode |
+|---|---|
+| Miles | Needs the hook. Tested on Miles `c6facb7` with the hook's source files laid over it |
+| Dependencies on Miles internals | `generate-input`, `instance-url`, `session-config`, `session-app` and `session-routes` are not used. `session-state` and `session-replay` are, plus `session-constructor` and `persistence-hook`, which `miles_seam.py` lists |
+| A session server that dies | **Nothing starts it again on Miles' Ray backend.** Miles starts its session servers itself and does not relaunch one, and the adapter cannot do it without wrapping Miles' launch, which this mode does not do. The sessions of a dead server are restored only if something brings a session server back on the same address: on Miles' Kubernetes backend the cluster restarts the pod. Without that, the episodes of a dead server fail as in stock Miles, and the restart reuse below still works |
+| Restart reuse | As above. The weight version comes from Miles through `on_rollout_start`, not from the router, so `router-endpoints` is not used either. Under Miles' legacy rollout interface that call is not made, and nothing is reused |
+| Where a turn is written | On the session server's event loop, as the hook calls the backend there. In `sync` mode one store call per model call runs on that loop. `async` mode moves it to a background thread |
+| Session id after a restore | Unchanged, so the routing key and the engine affinity are kept |
+| An episode that is cancelled | Miles reports no end for it. Its trajectory stays unfinished until the next job attempt cancels it. A trajectory of a session whose episode never got registered carries no job attempt and is never cancelled |
+| An agent left over from a dead attempt | A session server does not know the job attempt. It restores such a session until the new attempt has cancelled its trajectory |
+| Evaluation | Not saved and never reused |
+| Session processes, idle Miles session servers, the `/ep/` URL prefix | None of these exist in this mode |
+
 ## Supported Miles versions
 
 | Miles commit | Image | How it is tested |
@@ -268,5 +316,7 @@ Both need only `make` and Docker. They start the store image and run the tests i
 |---|---|---|
 | `make miles-unit` | A plain Python image, the in-memory backend. Part of `make ci` | The turn mapping, the turn writer, the episode owner, the wrapper and the supervisor, on stand-ins for Miles' classes. The tests that need Miles are skipped |
 | `make miles-test` | The Miles image pinned by digest in `hack/versions.env`, PostgreSQL. Not part of `make ci`: the image is tens of gigabytes | Every test. With a fake engine, no GPU and no inference engine, the tests run whole episodes through Miles' real argument parser, generate state, agentic generate function and session server code, kill a session process in the middle of an episode, resubmit a job, and check the contract with Miles' internals |
+
+The tests of hook mode run in `make miles-test` too. They are skipped on a Miles without the hook. `MILES_OVERLAY=<directory> make miles-test` copies the source files of a Miles with the hook over the Miles of the test container and runs them.
 
 `make miles-test` downloads the tokenizer files of a small public model, at the revision pinned in `hack/versions.env`. Run it for every change under `integrations/miles`.
