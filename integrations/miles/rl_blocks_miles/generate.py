@@ -35,6 +35,7 @@ in a store call never fails an episode.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import os
 import sys
@@ -42,7 +43,7 @@ import threading
 import uuid
 
 from rl_blocks_miles import config, miles_seam
-from rl_blocks_miles.episodes import EpisodeStore, restore_sample
+from rl_blocks_miles.episodes import EpisodeStore
 from rl_blocks_miles.supervisor import SessionPool, SessionProcess, free_port
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,12 @@ class _Runtime:
         # integrations which act on those ids, for example to stop their sandboxes, still match.
         self._instance_ids: dict[str, str | None] = {}
         processes = []
-        for i in range(settings.session_workers or len(instance_ids)):
+        workers = len(instance_ids) if settings.session_workers is None else settings.session_workers
+        if workers < 1:
+            raise ValueError(f"the number of session processes must be at least 1, got {workers}")
+        if settings.session_port and not (0 < settings.session_port and settings.session_port + workers - 1 <= 65535):
+            raise ValueError(f"the session ports {settings.session_port} to {settings.session_port + workers - 1} are not ports")
+        for i in range(workers):
             port = settings.session_port + i if settings.session_port else free_port(bind)
             instance_id = instance_ids[i % len(instance_ids)]
             argv = miles_seam.session_server_argv(args, host=bind, port=port, instance_id=instance_id)
@@ -83,14 +89,18 @@ class _Runtime:
             processes.append(process)
         env = {**os.environ, **settings.to_env(), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
         self.pool = SessionPool(processes, env=env, metrics=self.metrics)
-        if not self.pool.start():
-            self.pool.stop()
-            raise RuntimeError("the adapter's session processes did not start")
-        self.episodes = EpisodeStore(
-            settings.client(), run_id=settings.run_id, job_attempt=settings.job_attempt, metrics=self.metrics,
-            engine_version=miles_seam.EngineVersion(miles_seam.router_url(args)).read, agent=miles_seam.agent_description(args),
-        )
-        self.episodes.start()
+        try:
+            if not self.pool.start():
+                raise RuntimeError("the adapter's session processes did not start")
+            self.episodes = EpisodeStore(
+                settings.client(), run_id=settings.run_id, job_attempt=settings.job_attempt, metrics=self.metrics,
+                engine_version=miles_seam.EngineVersion(miles_seam.router_url(args)).read,
+                agent=miles_seam.agent_description(args),
+            )
+            self.episodes.start()
+        except BaseException:
+            self.pool.stop()  # the run goes on without the adapter: its processes must not stay behind
+            raise
 
     def instance_for(self, trajectory_id: str):
         process = self.pool.pick()
@@ -132,58 +142,67 @@ def shutdown() -> None:
         _runtime, _runtime_failed = None, False
 
 
-def _in_background(function, *args) -> None:
-    threading.Thread(target=function, args=args, daemon=True).start()
+# The adapter's blocking work, the store calls and the start of the runtime, runs on threads of its own, so
+# that a slow store cannot use up the default executor that Miles and the agents share.
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="rl-blocks-store")
+
+
+def _in_thread(function, *args):
+    return asyncio.get_running_loop().run_in_executor(_executor, function, *args)
 
 
 async def generate(input):
     miles = miles_seam.miles_generate()
-    sample = input.sample
-    if input.evaluation or sample.index is None or sample.group_index is None:
+    sample, evaluation, args = miles_seam.generate_input(input)
+    try:
+        info = miles_seam.sample_info(sample)
+        usable = not evaluation and info.number is not None and info.group is not None
+    except Exception:
+        logger.exception("the sample is not what the adapter expects, running the episode unsaved")
+        usable = False
+    if not usable:
         return await miles(input)
-    runtime = _runtime if _runtime is not None or _runtime_failed else await asyncio.to_thread(_get_runtime, input.args)
+    runtime = _runtime if _runtime is not None or _runtime_failed else await _in_thread(_get_runtime, args)
     if runtime is None:
         return await miles(input)
     episodes = runtime.episodes
 
     try:
-        stored = await asyncio.to_thread(episodes.reuse, sample)
+        stored = await _in_thread(episodes.reuse, sample)
         if stored is not None:
             # The sample as it left generation. Miles' reward step then treats it like a fresh one.
-            return miles_seam.generate_output(restore_sample(type(sample), stored))
+            return miles_seam.generate_output(miles_seam.sample_from_dict(sample, stored))
     except Exception as e:
-        episodes.metrics.emit("reuse_error", key=episodes.key(sample), error=repr(e))
+        episodes.metrics.emit("reuse_error", error=repr(e))
         logger.exception("could not reuse a stored episode, generating it")
 
     try:
-        identity = episodes.identity(sample)
+        identity = await _in_thread(episodes.identity, sample)
         trajectory_id = f"{identity['sample_key']}-a{identity['attempt']}-{uuid.uuid4().hex[:12]}"
         instance = runtime.instance_for(trajectory_id)
         redirected = miles_seam.input_for_instance(input, instance) if instance is not None else None
     except Exception as e:
-        episodes.metrics.emit("dispatch_error", key=episodes.key(sample), error=repr(e))
+        episodes.metrics.emit("dispatch_error", error=repr(e))
         logger.exception("could not prepare an episode for the trajectory store, running it unsaved")
         redirected = None
     if redirected is None:
         return await miles(input)
-    await asyncio.to_thread(episodes.register, trajectory_id, identity)
+    await _in_thread(episodes.register, trajectory_id, identity)
 
     try:
         output = await miles(redirected)
     except asyncio.CancelledError:
         # Without waiting: the rollout is being torn down.
-        _in_background(episodes.finish, trajectory_id, None, "cancelled")
+        _executor.submit(episodes.finish, trajectory_id, None, "cancelled")
         raise
-    except BaseException:
-        _in_background(episodes.finish, trajectory_id, None, "failed")
+    except BaseException as e:
+        _executor.submit(episodes.finish, trajectory_id, None, f"raised: {type(e).__name__}")
         raise
 
     try:
-        samples = output.samples if isinstance(output.samples, list) else [output.samples]
-        result = samples[0] if samples else None
-        status = getattr(getattr(result, "status", None), "value", "aborted")
+        samples = miles_seam.output_samples(output)
         # Only an episode that is one sample is stored for reuse.
-        await asyncio.to_thread(episodes.finish, trajectory_id, result, status, len(samples) == 1)
+        await _in_thread(episodes.finish, trajectory_id, samples[0] if samples else None, None, len(samples) == 1)
     except Exception as e:
         episodes.metrics.emit("finish_error", trajectory=trajectory_id, error=repr(e))
         logger.exception("could not finish trajectory %s", trajectory_id)

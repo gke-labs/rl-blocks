@@ -26,8 +26,24 @@ Miles' data source counts both indexes over the whole run and saves them with it
   one more than the number of trajectories the store holds for the key, in any status.
 * At the end: ``FinishTrajectory`` with the status, the reward and the Miles sample.
 
-No method raises for a store failure. Errors are counted in the metrics and the episode goes on. The methods
-are called from several threads at once.
+No method raises for a store failure. Errors are counted in the metrics and the episode goes on. After a
+failed call the store is left alone for a moment, longer after a call that timed out, so that an outage costs
+an episode one wait and not one per call. The methods are called from several threads at once.
+
+How an episode ends in the store:
+
+| What happened | Status | Outcome |
+|---|---|---|
+| Miles returned a completed sample | COMPLETED | The agent's ``exit_status``, or ``completed`` |
+| Miles returned a truncated sample | TRUNCATED | The agent's ``exit_status``, or ``truncated`` |
+| Miles returned a failed sample, its status for an agent or tool failure | INFRA_FAILED | ``agent_failed`` |
+| Miles aborted the sample and the store holds no turn: the agent made no model call | INFRA_FAILED | ``agent_made_no_model_call`` |
+| Miles aborted the sample after model calls: the samples could not be collected | INFRA_FAILED | ``samples_not_collected`` |
+| The generate function raised | INFRA_FAILED | ``generate_raised: <error type>`` |
+| The episode was cancelled | CANCELLED | ``cancelled`` |
+| An earlier job attempt left it unfinished | CANCELLED | ``left unfinished by an earlier job attempt`` |
+
+The store has no status for an agent failure, so the outcome tells an agent failure from a lost episode.
 """
 
 from __future__ import annotations
@@ -44,6 +60,7 @@ import time
 from collections import Counter
 from typing import Any, Callable
 
+from rl_blocks_miles import miles_seam
 from rl_blocks_miles.config import Metrics, clip_name, code_name
 from rl_blocks_miles.persistence import LABEL_JOB_ATTEMPT
 
@@ -73,7 +90,7 @@ def _same(a, b) -> bool:
 
 def encode_sample(sample) -> str:
     """A Miles sample as base64 of gzip-compressed JSON. Raises TypeError when it would not come back the same."""
-    original = sample.to_dict()
+    original = miles_seam.sample_to_dict(sample)
     text = json.dumps(original, default=_jsonable)
     if not _same(original, json.loads(text)):
         raise TypeError("the sample does not survive the JSON round trip")
@@ -82,16 +99,6 @@ def encode_sample(sample) -> str:
 
 def decode_sample(data: str) -> dict:
     return json.loads(gzip.decompress(base64.b64decode(data)))
-
-
-def restore_sample(sample_type, data: dict):
-    """A stored sample as an object of ``sample_type``, ready to be returned in place of a new episode."""
-    sample = sample_type.from_dict(data)
-    if getattr(sample, "non_generation_time", 0):
-        # The time the agent spent outside generation was spent in the episode that produced the sample, not
-        # in the step that reuses it.
-        sample.non_generation_time = 0.0
-    return sample
 
 
 def prompt_digest(prompt: Any) -> str:
@@ -121,26 +128,45 @@ class EpisodeStore:
         self._returned: set[str] = set()  # stored episodes this attempt already returned
         self._dispatched: Counter = Counter()
         self.orphans_done = threading.Event()
+        # After a failed call the store is left alone for a moment. A call that timed out held an episode for
+        # the whole timeout, so the pause after one is longer.
+        self._cooldown_s = 2.0
+        self._down_until = 0.0
+
+    def _call(self, function, *args, **kwargs):
+        """One store call, unless the store just failed: then ``ConnectionError`` at once."""
+        if time.monotonic() < self._down_until:
+            raise ConnectionError("the trajectory store did not answer a moment ago")
+        try:
+            return function(*args, **kwargs)
+        except Exception as e:
+            code = code_name(e)
+            if code in ("DEADLINE_EXCEEDED", "UNAVAILABLE") or isinstance(e, (ConnectionError, OSError)):
+                slow = code == "DEADLINE_EXCEEDED"
+                self._down_until = time.monotonic() + (self._cooldown_s * 15 if slow else self._cooldown_s)
+            raise
 
     # ------------------------------------------------------------------ identity
 
     @staticmethod
     def key(sample) -> str:
-        return f"g{sample.group_index}_s{sample.index}"
+        info = miles_seam.sample_info(sample)
+        return f"g{info.group}_s{info.number}"
 
     def _lookup(self, key: str) -> list | None:
         """Every trajectory the store holds for a sample key, oldest first. None when it cannot be read."""
         try:
-            found = list(self._client.get_summaries(self.run_id, sample_keys=[key]).summaries)
+            found = list(self._call(self._client.get_summaries, self.run_id, sample_keys=[key]).summaries)
         except Exception as e:
             self.metrics.emit("lookup_error", key=key, error=repr(e))
             return None
         return sorted(found, key=lambda s: (s.create_time.seconds, s.create_time.nanos, s.trajectory_id))
 
-    def identity(self, sample) -> dict:
-        """What the store keeps to tell which sample an episode belongs to."""
-        metadata = sample.metadata or {}
-        key = self.key(sample)
+    def identity(self, sample, agent: dict | None = None) -> dict:
+        """What the store keeps to tell which sample an episode belongs to. ``agent`` describes the agent
+        system when the store was built without it."""
+        info = miles_seam.sample_info(sample)
+        key = f"g{info.group}_s{info.number}"
         with self._lock:
             found = self._found.pop(key, None)
             self._dispatched[key] += 1
@@ -149,13 +175,13 @@ class EpisodeStore:
             found = self._lookup(key)
         return {
             "sample_key": key,
-            "task_id": clip_name(metadata.get("instance_id") or metadata.get("task_id") or ""),
-            "group_id": f"g{sample.group_index}",
+            "task_id": clip_name(info.metadata.get("instance_id") or info.metadata.get("task_id") or ""),
+            "group_id": f"g{info.group}",
             # One more than the trajectories of the key, in any status. Without the store, this attempt's count.
             "attempt": len(found) + 1 if found is not None else dispatched,
-            "labels": {LABEL_JOB_ATTEMPT: self.job_attempt, LABEL_PROMPT: prompt_digest(sample.prompt)},
+            "labels": {LABEL_JOB_ATTEMPT: self.job_attempt, LABEL_PROMPT: prompt_digest(info.prompt)},
             # A sample of a mixed dataset may name an agent function of its own.
-            "agent": {**self._agent, **({"name": str(own)} if (own := getattr(sample, "agent_function_path", None)) else {})},
+            "agent": {**(agent or self._agent), **({"name": str(info.agent_function)} if info.agent_function else {})},
         }
 
     # ------------------------------------------------------------------ start of a job attempt
@@ -188,7 +214,9 @@ class EpisodeStore:
         ts = self._ts
         n = 0
         try:
-            unfinished = list(self._client.list(self.run_id, statuses=[ts.PENDING, ts.RUNNING], page_size=1000))
+            unfinished = self._call(
+                lambda: list(self._client.list(self.run_id, statuses=[ts.PENDING, ts.RUNNING], page_size=1000))
+            )
         except Exception as e:
             self.metrics.emit("cancel_orphans_error", error=repr(e))
             return None
@@ -196,8 +224,9 @@ class EpisodeStore:
             if summary.description.labels.get(LABEL_JOB_ATTEMPT, self.job_attempt) == self.job_attempt:
                 continue
             try:
-                self._client.finish(
-                    self.run_id, summary.trajectory_id, ts.CANCELLED, outcome="left unfinished by an earlier job attempt"
+                self._call(
+                    self._client.finish, self.run_id, summary.trajectory_id, ts.CANCELLED,
+                    outcome="left unfinished by an earlier job attempt",
                 )
                 n += 1
             except Exception as e:  # for example finished meanwhile with another status
@@ -253,9 +282,9 @@ class EpisodeStore:
             return None
         with self._lock:
             self._found[key] = found
-        metadata = sample.metadata or {}
-        task_id = clip_name(metadata.get("instance_id") or metadata.get("task_id") or "")
-        prompt = prompt_digest(sample.prompt)
+        info = miles_seam.sample_info(sample)
+        task_id = clip_name(info.metadata.get("instance_id") or info.metadata.get("task_id") or "")
+        prompt = prompt_digest(info.prompt)
         reasons = []
         for summary in reversed(found):  # the newest first
             reason = self.reusable(summary, version, task_id, prompt)
@@ -269,10 +298,14 @@ class EpisodeStore:
             if reason is None:
                 t0 = time.perf_counter()
                 try:
-                    full, _ = self._client.get(self.run_id, summary.trajectory_id, summary_only=True, include_details=True)
+                    full, _ = self._call(
+                        self._client.get, self.run_id, summary.trajectory_id, summary_only=True, include_details=True
+                    )
                     data = decode_sample(full.description.extra.fields[EXTRA_SAMPLE].string_value)
                 except Exception as e:
                     reason = "no_sample"
+                    with self._lock:
+                        self._returned.discard(summary.trajectory_id)  # not returned after all: it may be read later
                     self.metrics.emit("reuse_error", key=key, trajectory=summary.trajectory_id, error=repr(e))
                 else:
                     self.metrics.emit("reuse", key=key, trajectory=summary.trajectory_id, version=version,
@@ -291,7 +324,8 @@ class EpisodeStore:
         t0 = time.perf_counter()
         try:
             agent = identity.get("agent") or {}
-            self._client.register(
+            self._call(
+                self._client.register,
                 self.run_id, trajectory_id, sample_key=identity["sample_key"], task_id=identity["task_id"],
                 group_id=identity["group_id"], attempt=identity["attempt"], labels=identity["labels"],
                 agent=self._ts.Agent(**agent) if agent.get("name") else None,
@@ -304,41 +338,63 @@ class EpisodeStore:
                           attempt=identity["attempt"], write_s=time.perf_counter() - t0)
         return True
 
-    def finish(self, trajectory_id: str, sample, status_name: str, store_sample: bool = True) -> None:
-        """Closes the trajectory. ``sample`` is the Miles sample, or None when there is none."""
+    def _aborted_outcome(self, trajectory_id: str) -> str:
+        """Why Miles gave a sample up, as far as the store shows it."""
+        try:
+            summary = self._call(self._client.get, self.run_id, trajectory_id, summary_only=True)[0]
+        except Exception:
+            return "samples_not_collected"
+        return "agent_made_no_model_call" if summary.num_turns == 0 else "samples_not_collected"
+
+    def finish(self, trajectory_id: str, sample, ended: str | None = None, store_sample: bool = True) -> None:
+        """Closes the trajectory, as the table at the top of this module says.
+
+        ``sample`` is the Miles sample that the episode returned, or None. ``ended`` says how the episode
+        ended when no sample tells: ``cancelled``, or ``raised: <error type>``.
+        """
         ts = self._ts
-        status = {"completed": ts.COMPLETED, "truncated": ts.TRUNCATED, "cancelled": ts.CANCELLED}.get(
-            status_name, ts.INFRA_FAILED
-        )
-        metadata = (sample.metadata or {}) if sample is not None else {}
+        info = miles_seam.sample_info(sample) if sample is not None else None
+        metadata = info.metadata if info is not None else {}
+        state = ended or (info.status if info is not None else "aborted")
         extra = None
-        # A sample whose replay arrays live in the output store names objects that are deleted after training.
-        if (status_name in DONE and store_sample and sample is not None
-                and getattr(sample, "rollout_store_plan", None) is None):
-            try:
-                extra = {EXTRA_SAMPLE: encode_sample(sample)}
-            except Exception as e:
-                self.metrics.emit("sample_not_stored", trajectory=trajectory_id, error=repr(e))
+        reported = metadata.get("exit_status")
+        if state in DONE:
+            status, outcome = (ts.COMPLETED if state == "completed" else ts.TRUNCATED), reported or state
+            # A sample whose replay arrays live in the output store names objects that are deleted after training.
+            if store_sample and not info.in_output_store:
+                try:
+                    extra = {EXTRA_SAMPLE: encode_sample(sample)}
+                except Exception as e:
+                    self.metrics.emit("sample_not_stored", trajectory=trajectory_id, error=repr(e))
+        elif state == "cancelled":
+            status, outcome = ts.CANCELLED, "cancelled"
+        elif state.startswith("raised"):
+            status, outcome = ts.INFRA_FAILED, f"generate_{state}"
+        elif state == "failed":
+            status, outcome = ts.INFRA_FAILED, "agent_failed"
+        else:
+            status, outcome = ts.INFRA_FAILED, self._aborted_outcome(trajectory_id)
         reward = None
-        for value in (getattr(sample, "reward", None), metadata.get("reward")):
+        for value in ((info.reward if info is not None else None), metadata.get("reward")):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
                 reward = float(value)
                 break
-        outcome = clip_name(metadata.get("exit_status") or status_name, 4096)
+        outcome = clip_name(outcome, 4096)
         t0 = time.perf_counter()
         try:
             try:
-                self._client.finish(self.run_id, trajectory_id, status, total_reward=reward, outcome=outcome, extra=extra)
+                self._call(self._client.finish, self.run_id, trajectory_id, status, total_reward=reward,
+                           outcome=outcome, extra=extra)
             except Exception as e:
                 if extra is None or code_name(e) != "RESOURCE_EXHAUSTED":
                     raise
                 # The sample is larger than the store takes. Record the result without it.
                 self.metrics.emit("sample_not_stored", trajectory=trajectory_id, error=repr(e))
                 extra = None
-                self._client.finish(self.run_id, trajectory_id, status, total_reward=reward, outcome=outcome)
+                self._call(self._client.finish, self.run_id, trajectory_id, status, total_reward=reward, outcome=outcome)
         except Exception as e:
             self.metrics.emit("finish_error", trajectory=trajectory_id, error=repr(e))
             logger.warning("trajectory store finish failed for %s: %r", trajectory_id, e)
             return
-        self.metrics.emit("finish", trajectory=trajectory_id, status=status_name, write_s=time.perf_counter() - t0,
-                          payload_bytes=len(extra[EXTRA_SAMPLE]) if extra else 0)
+        self.metrics.emit("finish", trajectory=trajectory_id, status=state, outcome=outcome,
+                          write_s=time.perf_counter() - t0, payload_bytes=len(extra[EXTRA_SAMPLE]) if extra else 0)

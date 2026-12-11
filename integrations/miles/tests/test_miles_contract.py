@@ -59,10 +59,40 @@ def test_only_the_seam_module_names_what_miles_and_the_engines_do_not_promise():
     assert offenders == []
 
 
+def test_only_the_seam_module_reads_attributes_of_miles_objects():
+    """No other module reads or calls an attribute that belongs to a Miles sample, session, args or input.
+
+    The check goes by attribute name, so it cannot see an attribute reached through ``getattr`` with a name
+    that is built at run time, nor the names that Miles shares with the store's own messages and with plain
+    Python (``index``, ``status``, ``metadata``, ``prompt``, ``reward``, ``state``, ``args``, ``sample``, ``samples``).
+    For those the rule is that a Miles object is handed to ``miles_seam`` and never read elsewhere.
+    """
+    miles_only = {
+        # a sample
+        "to_dict", "from_dict", "non_generation_time", "agent_function_path", "rollout_store_plan", "group_index",
+        # a session, its registry and its records
+        "sampling_defaults", "sampling_support_replay", "trajectory_token_ids", "generated_checkpoint_message_ends",
+        "update_pretokenized_state", "append_record", "create_session", "get_session", "records", "messages",
+        "request_timestamp", "status_code",
+        # args, a generate input and a rollout input
+        "session_server_instances", "use_session_server", "custom_agent_function_path", "hf_checkpoint",
+        "sglang_router_ip", "sglang_router_port", "session_server_ip", "session_server_external_host",
+        "evaluation", "weight_version", "sampling_params",
+    }
+    offenders = []
+    for path in sorted(PACKAGE.glob("*.py")):
+        if path.name == "miles_seam.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Attribute) and node.attr in miles_only:
+                offenders.append(f"{path.name}:{node.lineno}: .{node.attr}")
+    assert offenders == []
+
+
 def test_nothing_assigns_to_miles():
     """The seam reads Miles and calls it. It never assigns to an attribute or an item of a Miles object."""
     seam = ast.parse((PACKAGE / "miles_seam.py").read_text())
-    ours = {"self", "problems", "values", "create", "commit", "record", "function"}
+    ours = {"self", "problems", "values", "create", "commit", "record", "function", "sample"}
     written = []
     for node in ast.walk(seam):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AugAssign) else []

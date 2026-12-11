@@ -80,6 +80,7 @@ def _attempt(store, name: str):
     """Puts the runtime of a job attempt in place, without session processes."""
     episodes = EpisodeStore(store, run_id=store.run, job_attempt=name, metrics=Metrics(keep_events=True),
                             engine_version=lambda: "7")
+    episodes._cooldown_s = 0.0
     episodes.start()
     adapter._runtime = SimpleNamespace(episodes=episodes, instance_for=lambda trajectory_id: trajectory_id)
     adapter._runtime_failed = False
@@ -160,3 +161,18 @@ def test_the_run_goes_on_when_the_store_is_down(store, miles):
     output = asyncio.run(adapter.generate(Input(FakeSample())))
     assert output.samples.response == "done"
     assert episodes.metrics.named("register_error") and episodes.metrics.named("finish_error")
+
+
+@pytest.mark.parametrize("flags, message", [
+    ({"trajectory_store_session_workers": 0}, "at least 1"),
+    ({"trajectory_store_session_workers": -2}, "at least 1"),
+    ({"trajectory_store_session_port": 65530, "trajectory_store_session_workers": 8}, "are not ports"),
+])
+def test_bad_worker_counts_and_ports_turn_the_adapter_off_before_anything_starts(monkeypatch, flags, message):
+    monkeypatch.setattr(miles_seam, "session_server_version", lambda args: "v1")
+    monkeypatch.setattr(miles_seam, "miles_instance_ids", lambda args: ["i-0"])
+    monkeypatch.setattr(miles_seam, "contract_problems", lambda: [])
+    monkeypatch.setattr(miles_seam, "bind_and_advertise_hosts", lambda args: ("127.0.0.1", "127.0.0.1", "127.0.0.1"))
+    args = SimpleNamespace(trajectory_store_run_id="r", **flags)
+    with pytest.raises(ValueError, match=message):
+        adapter._Runtime(args)

@@ -31,6 +31,7 @@ from rl_blocks_miles.miles_seam import EngineVersion
 def _attempt(store, name: str, version: str | None = "7") -> EpisodeStore:
     episodes = EpisodeStore(store, run_id=store.run, job_attempt=name, metrics=Metrics(keep_events=True),
                             engine_version=lambda: version, orphan_retry_s=0.2)
+    episodes._cooldown_s = 0.0
     episodes.start()
     assert episodes.orphans_done.wait(30)  # the cancelling of an earlier attempt's episodes runs in the background
     return episodes
@@ -62,6 +63,32 @@ def test_an_episode_is_registered_and_finished_with_its_identity(store):
     assert d.labels["miles.job_attempt"] == "a1"
     assert (summary.status, summary.total_reward, summary.outcome) == (ts.COMPLETED, 0.5, "Submitted")
     assert "miles.sample" in d.extra.fields
+
+
+def test_the_outcome_tells_an_agent_failure_from_a_lost_episode(store):
+    episodes = _attempt(store, "a1")
+
+    def end(name: str, sample, ended=None, turns=0) -> tuple:
+        episodes.register(name, episodes.identity(sample or FakeSample(index=9)))
+        writer = store.open(store.run, name)
+        session = FakeSession()
+        for _ in range(turns):
+            commit_turn(session)
+            writer.append(turns_of(session))
+        episodes.finish(name, sample, ended)
+        summary = store.summary(name)
+        return summary.status, summary.outcome
+
+    def turns_of(session):
+        return turns.to_turn(miles_seam.turn_view(session, len(session.records) - 1))
+
+    assert end("done", FakeSample(index=0), turns=1) == (ts.COMPLETED, "completed")
+    assert end("agent-failed", FakeSample(index=1, status=Status.FAILED), turns=1) == (ts.INFRA_FAILED, "agent_failed")
+    aborted = FakeSample(index=2, status=Status.ABORTED)
+    assert end("no-call", aborted) == (ts.INFRA_FAILED, "agent_made_no_model_call")
+    assert end("lost", aborted, turns=2) == (ts.INFRA_FAILED, "samples_not_collected")
+    assert end("raised", None, "raised: RuntimeError") == (ts.INFRA_FAILED, "generate_raised: RuntimeError")
+    assert end("cancelled", None, "cancelled") == (ts.CANCELLED, "cancelled")
 
 
 def test_a_finished_episode_is_reused_by_a_later_attempt_only(store):
@@ -218,3 +245,46 @@ def test_the_engine_version_is_read_through_the_router():
         assert EngineVersion("http://127.0.0.1:1", ttl=0, timeout=0.5).read() is None
     finally:
         server.shutdown()
+
+
+def test_a_stored_episode_that_could_not_be_read_is_offered_again(store):
+    first = _attempt(store, "a1")
+    _run_episode(store, first, FakeSample(index=0))
+    second = _attempt(store, "a2")
+    real_get = store._client.get
+    store._client.get = lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("read failed"))
+    try:
+        assert second.reuse(FakeSample(index=0)) is None
+    finally:
+        store._client.get = real_get
+    assert second.reuse(FakeSample(index=0)) is not None
+
+
+def test_a_store_that_never_answers_costs_an_episode_one_wait(store):
+    import socket
+    import time
+
+    from rl_blocks import trajectory_store
+
+    # Accepts connections and never answers, so every call runs into its time limit.
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(16)
+    client = trajectory_store.TrajectoryStoreClient(f"127.0.0.1:{silent.getsockname()[1]}", timeout=1.0)
+    try:
+        episodes = EpisodeStore(client, run_id="r", job_attempt="a1", metrics=Metrics(keep_events=True),
+                                engine_version=lambda: "7")
+        episodes.start()
+        sample = FakeSample(index=0)
+        t0 = time.monotonic()
+        assert episodes.reuse(sample) is None  # the one call that waits for the time limit
+        identity = episodes.identity(sample)
+        assert episodes.register("t", identity) is False
+        episodes.finish("t", sample)
+        waited = time.monotonic() - t0
+        assert identity["attempt"] == 1 and waited < 2.5, waited
+        errors = [e["error"] for e in episodes.metrics.named("lookup_error")]
+        assert len(errors) == 2 and "did not answer a moment ago" in errors[1]
+    finally:
+        client.close()
+        silent.close()

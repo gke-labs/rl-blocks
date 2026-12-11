@@ -64,7 +64,8 @@ DEPENDENCIES = {
     "session-state": (
         "A v1 session has the fields records, messages, trajectory_token_ids, generated_checkpoint_message_ends, "
         "evaluation, sampling_defaults and sampling_support_replay. A record has timestamp, request_timestamp, "
-        "method, path, status_code, request and response. registry.get_session(id) returns a session or raises."
+        "method, path, status_code, request and response. registry.get_session(id) returns a session or raises. "
+        "trajectory_token_ids[i] is the prompt token ids of call i followed by the token ids it generated."
     ),
     "session-replay": (
         "registry.create_session(...) returns the id of a new empty session, and a turn is committed to a "
@@ -87,6 +88,12 @@ DEPENDENCIES = {
         "Miles reads the attributes add_arguments and reads_sample_agent_fields of a generate function: the "
         "first registers its flags, the second lets datasets name an agent function and a length limit of "
         "their own."
+    ),
+    "sample-fields": (
+        "A Miles Sample has the fields group_index, index, prompt, metadata, reward, status (an enum with "
+        ".value), agent_function_path, rollout_store_plan and non_generation_time, and the methods to_dict() "
+        "and from_dict(data). A generate input has sample, evaluation and args, and a generate output has "
+        "samples."
     ),
 }
 __doc__ += "".join(f"\n* ``{key}``: {text}" for key, text in DEPENDENCIES.items())
@@ -128,6 +135,58 @@ def generate_output(samples):
     from miles.rollout.base_types import GenerateFnOutput
 
     return GenerateFnOutput(samples=samples)
+
+
+class SampleInfo(NamedTuple):
+    """What the adapter reads of a Miles sample (sample-fields)."""
+
+    group: Any  # the sample's group index
+    number: Any  # the sample's index
+    prompt: Any
+    metadata: dict
+    agent_function: Any  # the sample's own agent function path, if it names one
+    reward: Any
+    status: str  # the value of Miles' status enum: completed, truncated, aborted, failed, pending
+    in_output_store: bool  # its replay arrays live in the output store, in objects that are deleted after training
+
+
+def sample_info(sample) -> SampleInfo:
+    # Plain attribute access, with no default: a field that Miles renames must fail here and in the contract
+    # check, not pass as "not set".
+    return SampleInfo(
+        group=sample.group_index,
+        number=sample.index,
+        prompt=sample.prompt,
+        metadata=sample.metadata or {},
+        agent_function=sample.agent_function_path,
+        reward=sample.reward,
+        status=sample.status.value,
+        in_output_store=sample.rollout_store_plan is not None,
+    )
+
+
+def sample_to_dict(sample) -> dict:
+    return sample.to_dict()
+
+
+def sample_from_dict(like, data: dict):
+    """A stored sample as an object of the class of ``like``, ready to be returned in place of a new episode."""
+    sample = type(like).from_dict(data)
+    # The time the agent spent outside generation was spent in the episode that produced the sample, not in
+    # the step that reuses it.
+    sample.non_generation_time = 0.0
+    return sample
+
+
+def generate_input(input) -> tuple[Any, bool, Any]:
+    """The sample, whether this is evaluation, and Miles' args, of the input of a generate function."""
+    return input.sample, bool(input.evaluation), input.args
+
+
+def output_samples(output) -> list:
+    """The samples of the output of a generate function, as a list."""
+    samples = output.samples
+    return samples if isinstance(samples, list) else [samples]
 
 
 def session_server_version(args) -> str | None:
@@ -322,7 +381,7 @@ def build_session_app(argv: list[str]) -> SessionApp:
         registry=core.registry,
         host=config.host,
         port=config.port,
-        output_store=getattr(config, "output_store_backend_config", None) is not None,
+        output_store=config.output_store_backend_config is not None,
     )
 
 
@@ -363,12 +422,16 @@ def turn_view(session, i: int) -> dict:
     ends = session.generated_checkpoint_message_ends
     end = ends[i]
     start = ends[i - 1] if i > 0 else 0
+    previous = record_sequence({name: getattr(session.records[i - 1], name) for name in _RECORD_FIELDS}) if i > 0 else []
     return {
         "index": i,
         "record": {name: getattr(record, name) for name in _RECORD_FIELDS},
         "messages": session.messages[start:end],
         "message_end": end,
-        "previous_tokens": session.trajectory_token_ids[i - 1] if i > 0 else [],
+        "previous_tokens": previous,
+        # Miles keeps the same sequence itself. The caller reports a difference: it would mean that Miles
+        # changed what a checkpoint holds.
+        "previous_tokens_match": i == 0 or session.trajectory_token_ids[i - 1] == previous,
         "previous_request_messages": session.records[i - 1].request.get("messages") if i > 0 else None,
         "previous_reply": session.messages[start - 1] if i > 0 else None,
     }
@@ -380,6 +443,16 @@ def turn_view(session, i: int) -> dict:
 def record_tokens(record: dict) -> tuple[list[int], list]:
     """The prompt token ids of a session record, and one [log-prob, token id, ...] entry per generated token."""
     return record["request"]["input_ids"], record["response"]["choices"][0]["meta_info"]["output_token_logprobs"]
+
+
+def record_sequence(record: dict) -> list[int]:
+    """Every token id of a model call: its prompt followed by what the model generated.
+
+    The store, the turn writer and the rebuild all count a prompt prefix against this sequence of the call
+    before.
+    """
+    prompt_ids, generated = record_tokens(record)
+    return list(prompt_ids) + [int(t[1]) for t in generated]
 
 
 def record_reply(record: dict) -> tuple[str, str]:
@@ -594,7 +667,7 @@ def contract_problems() -> list[str]:
         fields = SessionServerConfig.model_fields
         return (
             has_parameters(compute_session_server_config, "args", "host", "port", "instance_id", "backend_url")
-            and {"host", "port", "backend_url", "hf_checkpoint"} <= set(fields)
+            and {"host", "port", "backend_url", "hf_checkpoint", "output_store_backend_config"} <= set(fields)
             and callable(config_to_argv)
             and len(inspect.signature(parse_config_argv).parameters) == 2
         )
@@ -673,6 +746,25 @@ def contract_problems() -> list[str]:
             and 'getattr(fn, "add_arguments", None)' in source_text("miles.utils.args.custom_function")
         )
 
+    def sample_fields() -> bool:
+        from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+        from miles.utils.types import Sample
+
+        fields = {f.name for f in dataclasses.fields(Sample)}
+        needed = {"group_index", "index", "prompt", "metadata", "reward", "status", "agent_function_path",
+                  "rollout_store_plan", "non_generation_time"}
+        sample = Sample()
+        return (
+            needed <= fields
+            and callable(Sample.to_dict) and callable(Sample.from_dict)
+            and {"completed", "truncated", "aborted", "failed"} <= {s.value for s in Sample.Status}
+            and sample_info(sample).status == sample.status.value
+            and sample_info(sample_from_dict(sample, sample_to_dict(sample))).number == sample.index
+            and {"sample", "evaluation", "state"} <= {f.name for f in dataclasses.fields(GenerateFnInput)}
+            and {"samples"} <= {f.name for f in dataclasses.fields(GenerateFnOutput)}
+        )
+
+    check("sample-fields", "the fields of a Miles sample or of a generate input changed", sample_fields)
     check("engine-reply", "the fields of an engine reply in a session record changed", engine_reply)
     check("router-endpoints", "the router or engine routes that give the weight version changed", router_endpoints)
     check("wrapper-mark", "Miles no longer reads the attributes of a wrapping generate function", wrapper_mark)

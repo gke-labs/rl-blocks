@@ -200,6 +200,7 @@ async def call(app, method: str, path: str) -> tuple[int, dict | None]:
 class Status(enum.Enum):
     COMPLETED = "completed"
     ABORTED = "aborted"
+    FAILED = "failed"
 
 
 @dataclass
@@ -216,6 +217,7 @@ class FakeSample:
     metadata: dict = field(default_factory=dict)
     non_generation_time: float = 0.0
     rollout_store_plan: object = None
+    agent_function_path: str | None = None
 
     def to_dict(self) -> dict:
         value = dict(self.__dict__)
