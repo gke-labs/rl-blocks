@@ -302,7 +302,8 @@ message Step {
   // Position in the trajectory, starting at 1. Set by the store. A value
   // sent by a caller is ignored.
   int32 step_id = 1;
-  // When the step happened. Optional. The ATIF mapping uses the create_time
+  // When the step happened. Optional. It must be a valid timestamp: the
+  // years 1 to 9999. The ATIF mapping uses the create_time
   // of the turn when it is not set.
   google.protobuf.Timestamp timestamp = 2;
   // Required.

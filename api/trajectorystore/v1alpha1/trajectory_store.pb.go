@@ -779,7 +779,8 @@ type Step struct {
 	// Position in the trajectory, starting at 1. Set by the store. A value
 	// sent by a caller is ignored.
 	StepId int32 `protobuf:"varint,1,opt,name=step_id,json=stepId,proto3" json:"step_id,omitempty"`
-	// When the step happened. Optional. The ATIF mapping uses the create_time
+	// When the step happened. Optional. It must be a valid timestamp: the
+	// years 1 to 9999. The ATIF mapping uses the create_time
 	// of the turn when it is not set.
 	Timestamp *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	// Required.
