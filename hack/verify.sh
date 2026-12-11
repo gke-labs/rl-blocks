@@ -40,9 +40,9 @@ go_run -- go mod tidy -diff
 
 # A suite works on any implementation, so it imports none of its block's.
 for suite in blocks/*/conformance; do
-  deps=$(go_run -- go list -deps "./$suite/...")
-  if echo "$deps" | grep -E "/${suite%/conformance}/(server|backends)(/|\$)" >&2; then
-    echo "$suite imports the packages above: a suite may import only clients" >&2
+  deps=$(go_run -- go list -deps -test "./$suite/...")
+  if echo "$deps" | grep -E "/${suite%/conformance}/(server|backends)(/| |\$)" >&2; then
+    echo "$suite imports the packages above: a suite may not import its block's server or backends" >&2
     exit 1
   fi
 done

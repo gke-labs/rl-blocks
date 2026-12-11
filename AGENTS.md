@@ -34,7 +34,7 @@ These instructions apply to every coding agent that works in this repository. `C
 | Generated files are read-only | `make verify` |
 | The rules of a block live in one place | Not enforced |
 | Every requirement that can be checked has a check | `make test`: `TestSuiteMatchesSpec` in the suite compares the spec's tables with the suite's table |
-| What a suite may use | `make verify`, which fails when a suite imports its block's `server` or `backends` packages |
+| What a suite may use | In part. `make verify` fails when a suite, test files included, imports its block's `server` or `backends` packages. Its other imports are not checked |
 | Blocks hold no references to each other | Not enforced |
 | A block does not interpret what it stores or forwards | Not enforced |
 | No vendor, product or storage engine is named | Not enforced |
