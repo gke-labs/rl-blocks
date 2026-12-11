@@ -26,7 +26,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from unittest.mock import patch
 
-MODEL = "Qwen/Qwen3-0.6B"
+# The tokenizer of a small public model, at a pinned revision. hack/versions.env names both.
+MODEL = os.environ.get("MILES_TEST_TOKENIZER", "Qwen/Qwen3-0.6B")
+REVISION = os.environ.get("MILES_TEST_TOKENIZER_REVISION")
+_TOKENIZER_FILES = ["config.json", "generation_config.json", "tokenizer*", "vocab.json", "merges.txt",
+                    "special_tokens_map.json", "added_tokens.json", "*.jinja"]
 TOOL_RESULT = '{"year": 2026}'  # what Miles' mock tool get_year returns
 TOOL_CALL = '<tool_call>\n{"name": "get_year", "arguments": {}}\n</tool_call>'
 SAMPLING = {"max_new_tokens": 64, "temperature": 0.7}
@@ -41,6 +45,7 @@ class MilesEnv:
     engine: Any  # Miles' mock engine
     router_url: str
     metrics_dir: str
+    checkpoint: str = ""  # the local directory with the tokenizer files
     version: str = "7"  # the weight version the fake engine reports
     tool_turns: int = 2  # model calls that end in a tool call, before the final answer
     before_reply: Callable[[int], None] | None = None  # called with the number of tool results in the prompt
@@ -88,7 +93,11 @@ def build(store_target: str, metrics_dir: str) -> MilesEnv:
     from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, ProcessResultMetaInfo
     from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 
+    from huggingface_hub import snapshot_download
+
     env = MilesEnv(args=None, state=None, engine=None, router_url="", metrics_dir=metrics_dir)
+    # No weights: the files of the tokenizer and the model config only, at the pinned revision.
+    env.checkpoint = snapshot_download(MODEL, revision=REVISION, allow_patterns=_TOKENIZER_FILES)
 
     def process(prompt: str) -> ProcessResult:
         answered = prompt.count(TOOL_RESULT)
@@ -97,7 +106,7 @@ def build(store_target: str, metrics_dir: str) -> MilesEnv:
         text = TOOL_CALL if answered < env.tool_turns else "It is 2026."
         return ProcessResult(text=text, finish_reason="stop", meta_info=ProcessResultMetaInfo(weight_version=env.version))
 
-    engine = MockSGLangServer(model_name=MODEL, process_fn=process, host="127.0.0.1", port=find_available_port(30000))
+    engine = MockSGLangServer(model_name=env.checkpoint, process_fn=process, host="127.0.0.1", port=find_available_port(30000))
     engine.start()
     env.engine = engine
     env.stops.append(engine.stop)
@@ -129,7 +138,7 @@ def build(store_target: str, metrics_dir: str) -> MilesEnv:
     argv = [
         "pytest", "--train-backend", "fsdp", "--ci-test", "--no-enable-sample-ownership-checker",
         "--rollout-batch-size", "1", "--num-rollout", "1", "--rollout-num-gpus", "1",
-        "--rollout-num-gpus-per-engine", "1", "--hf-checkpoint", MODEL, "--prompt-data", "/dev/null",
+        "--rollout-num-gpus-per-engine", "1", "--hf-checkpoint", env.checkpoint, "--prompt-data", "/dev/null",
         "--rm-type", "math", "--sglang-router-ip", "127.0.0.1", "--sglang-router-port", str(router_port),
         "--rollout-max-response-len", "16",
         # A vanilla agentic run, with the user's own agent function.

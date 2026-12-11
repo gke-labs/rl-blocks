@@ -108,7 +108,7 @@ def test_an_episode_is_saved_and_its_sample_is_the_one_miles_builds(run, store):
     assert [s["source"] for s in document["steps"]] == ["user", "agent", "agent", "agent"]
     assert [s["step_id"] for s in document["steps"]] == [1, 2, 3, 4]
     assert document["agent"]["name"] == "miles_test_agent.run" and document["agent"]["version"].startswith("miles-")
-    assert document["agent"]["model_name"] == environment.MODEL and document["session_id"] == d.session_id
+    assert document["agent"]["model_name"] == run.checkpoint and document["session_id"] == d.session_id
     last = agents[-1]["metrics"]
     assert last["prompt_token_ids"] + last["completion_token_ids"] == sample.metadata["accumulated_token_ids"]
     for step, request in zip(agents, run.engine.request_log[start + requests_per_episode:]):
@@ -182,6 +182,7 @@ def test_a_new_attempt_cancels_the_episodes_a_dead_attempt_left_running(run, sto
     store.register(store.run, "left-by-a-dead-attempt", sample_key="g0_s7", labels={"miles.job_attempt": "dead"})
     store.open(store.run, "left-by-a-dead-attempt")
     run.generate(environment.ADAPTER, run.sample(index=0))
+    assert adapter._runtime.episodes.orphans_done.wait(60)  # cancelled in the background
     assert store.summary("left-by-a-dead-attempt").status == ts.CANCELLED
 
 

@@ -13,19 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Runs the tests of the Miles adapter (integrations/miles) against the store
-# image, twice:
+# Runs every test of the Miles adapter (integrations/miles) in a Miles image,
+# against the store image on PostgreSQL. It is not part of "make ci": the
+# Miles image is tens of gigabytes.
 #
-#   1. In a plain Python image, without Miles, on the in-memory backend. The
-#      tests that need Miles are skipped there.
-#   2. In the Miles image, on PostgreSQL. Every test runs. The tests on Miles
-#      itself start Miles' session server code, a fake engine and the
-#      adapter's session processes inside the container. They need no GPU and
-#      no inference engine. They fetch the tokenizer of a small public model.
+# The tests on Miles itself start Miles' session server code, a fake engine
+# and the adapter's session processes inside the container. They need no GPU
+# and no inference engine. They download the tokenizer files of a small public
+# model, at the revision pinned in hack/versions.env. Miles, its dependencies
+# and pytest come from the image, which is pinned by digest.
 #
-# MILES_IMAGE names the Miles image, by default the one in hack/versions.env.
-# Set MILES_TEST_OUT to a directory to keep the ATIF documents of the episodes
-# that the tests on Miles record.
+# MILES_IMAGE_OVERRIDE names another Miles image to test. Set MILES_TEST_OUT to
+# a directory to keep the ATIF documents of the episodes that the tests record.
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -33,18 +32,6 @@ trap network_down EXIT
 network_down
 network_up
 stores_up
-
-# The packages are copied before they are installed, so that nothing is
-# written into the repository, which is mounted read-only.
-echo "-- without Miles, in $PYTHON_IMAGE"
-docker run --rm --network "$NETWORK" -v "$PWD:/src:ro" -e TRAJECTORY_STORE_TARGET=store-memory:9090 \
-  -e PYTEST_VERSION="$PYTEST_VERSION" "$PYTHON_IMAGE" bash -ceu '
-  cp -r /src/python /tmp/python
-  cp -r /src/integrations/miles /tmp/miles
-  pip install -q /tmp/python /tmp/miles "pytest==$PYTEST_VERSION"
-  cd /tmp/miles
-  python -m pytest -q -rs -p no:cacheprovider tests
-'
 
 MILES_IMAGE=${MILES_IMAGE_OVERRIDE:-$MILES_IMAGE}
 out=()
@@ -57,6 +44,7 @@ echo "-- on Miles, in $MILES_IMAGE"
 # client and the adapter are imported from the repository.
 docker run --rm --network "$NETWORK" -v "$PWD:/src:ro" ${out[@]+"${out[@]}"} \
   -e TRAJECTORY_STORE_TARGET=store:9090 -e MILES_REQUIRED=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e MILES_TEST_TOKENIZER="$MILES_TEST_TOKENIZER" -e MILES_TEST_TOKENIZER_REVISION="$MILES_TEST_TOKENIZER_REVISION" \
   --entrypoint bash "$MILES_IMAGE" -ceu '
   export PYTHONPATH=/src/python:/src/integrations/miles${PYTHONPATH:+:$PYTHONPATH}
   cd /src/integrations/miles

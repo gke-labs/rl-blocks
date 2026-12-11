@@ -19,7 +19,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 trap network_down EXIT
-for step in generate verify test image conformance python-check miles-test; do
+for step in generate verify test image conformance python-check miles-unit; do
   echo "== $step"
   "hack/$step.sh"
 done

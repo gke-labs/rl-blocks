@@ -78,7 +78,9 @@ make ci
 | `make image` | Builds the image, tagged `trajectory-store:dev` unless `IMAGE` says otherwise |
 | `make conformance` | Runs the conformance suite against the image: the durable profile on PostgreSQL, with both containers killed between the two phases, and the core profile on the in-memory backend |
 | `make python-check` | Runs the Python client check on the oldest supported and the latest runtimes, against both stores |
-| `make miles-test` | Runs the tests of the Miles adapter against the image: without Miles on the in-memory backend, and in the Miles image on PostgreSQL. The Miles image is large and comes from a public registry |
+| `make miles-unit` | Runs the tests of the Miles adapter that need no Miles, against the image on the in-memory backend |
+
+`make miles-test` is not part of `make ci`. It runs every test of the Miles adapter in a Miles image, which is tens of gigabytes, pinned by digest in `hack/versions.env`. Run it for a change under `integrations/miles`.
 
 `make clean` removes the containers, the network and the caches that the targets leave. The versions of every tool are pinned in `hack/versions.env`.
 
