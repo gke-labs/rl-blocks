@@ -151,6 +151,9 @@ def test_a_killed_session_process_is_rebuilt_from_the_store_and_the_agent_contin
     assert read["outcome"] == "read" and read["turns"] == 1
     assert [e["pid"] for e in _events(run, "session_process_exit")][-1] == pid
     _dump("episode-after-kill", atif.to_atif(*store.get_for_atif(store.run, summary.trajectory_id)))
+    # Every turn was stored against the prompt and reply of the call before, and Miles' own token checkpoint
+    # of that call was the same sequence. This is the contract check of session-state on this Miles.
+    assert len(_events(run, "turn_write")) >= 3 and _events(run, "sequence_mismatch") == []
 
 
 def test_a_resubmitted_job_reuses_the_finished_episode(run, store):

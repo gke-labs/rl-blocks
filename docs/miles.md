@@ -35,7 +35,7 @@ One model call is one turn. The trajectory maps to an [ATIF](trajectory-store.md
 | `policy_version` | The weight version the engine reported in its reply |
 | `extra["miles.turn"]` | What else Miles needs to rebuild the session: its stored messages and the request and response record |
 
-The sample key is `g<group index>_s<sample index>`. Miles' data source counts both over the whole run and saves them with its checkpoints, so a restarted job draws the same samples under the same key.
+The sample key is `g<group index>_s<sample index>`. Miles' data source counts both over the whole run and saves them with its checkpoints, so a restarted job draws the same samples under the same key. This holds with over-sampling and dynamic filtering, which only change how many samples a step draws. Where a resumed job resets its data source, the same key can name another row: the task id and a digest of the prompt are compared before an episode is reused, so such a sample is generated. Partial rollout cannot be combined with the session server in Miles.
 
 ## Which failures it recovers
 
@@ -57,9 +57,26 @@ The adapter reads the engines' weight version through the router: the worker lis
 
 Each sample is looked up in the store when it is drawn, by its key. A stored episode is returned at most once per attempt.
 
+### How an episode ends in the store
+
+The store has no status for an agent failure. The outcome tells an agent failure from a lost episode. Miles itself trains a failed episode like any other, with the reward its reward step gives it.
+
+| What happened | Status | Outcome |
+|---|---|---|
+| Miles returned a completed sample | `COMPLETED` | The agent's `exit_status` from its metadata, or `completed` |
+| Miles returned a truncated sample | `TRUNCATED` | The agent's `exit_status`, or `truncated` |
+| Miles returned a failed sample, its status for an agent or tool failure | `INFRA_FAILED` | `agent_failed` |
+| Miles aborted the sample and the store holds no turn: the agent made no model call | `INFRA_FAILED` | `agent_made_no_model_call` |
+| Miles aborted the sample after model calls: its samples could not be collected | `INFRA_FAILED` | `samples_not_collected` |
+| The generate function raised | `INFRA_FAILED` | `generate_raised: <error type>` |
+| The episode was cancelled | `CANCELLED` | `cancelled` |
+| An earlier job attempt left it unfinished | `CANCELLED` | `left unfinished by an earlier job attempt` |
+
+Miles' agentic generate function catches an exception of the agent function and still returns the collected sample, so such an episode ends as `COMPLETED` or `TRUNCATED`, without an `exit_status` from the agent.
+
 ### What a restarted job does with unfinished episodes
 
-On its first episode, a job attempt starts to finish every trajectory of the run that another attempt left unfinished as `CANCELLED`. This runs in the background, and is tried again for an hour while the store cannot be reached. The first finish of a trajectory wins, so a late result from the dead attempt does not replace it. A session process stops serving a session whose trajectory is finished, so an agent left over from the dead attempt gets "session not found" at its next model call.
+On its first episode, a job attempt starts to finish every trajectory of the run that another attempt left unfinished as `CANCELLED`. This runs in the background, and is tried again for an hour while the store cannot be reached. The first finish of a trajectory wins, so a late result from the dead attempt does not replace it. A session process does not rebuild a session whose trajectory names another job attempt, and stops serving one whose trajectory is finished. An agent left over from the dead attempt therefore gets "session not found" at its next model call, also before its trajectory is cancelled.
 
 ## Turning it on and off
 
@@ -160,6 +177,7 @@ What is lost or different:
 | Sample collection during an outage | An episode whose samples are collected in the seconds while its session process is down is aborted by Miles. Its turns are stored |
 | Fully async rollout | Supported with the v1 session server. Episodes that span a weight update are saved and rebuilt but are not reused after a restart |
 | Reward | A reward that Miles computes after generation is not known when the trajectory is finished. The store then holds the reward the agent returned in its metadata, if any. A reused sample goes through Miles' reward step again |
+| A turn that Miles' checkpoint and the call before disagree on | Each turn stores its prompt against the prompt and reply of the call before. If Miles' own token checkpoint ever differs from that, the session process logs it and counts `sequence_mismatch` |
 | Agents with a short retry budget | A session process is back after it has loaded Miles and the tokenizer, which takes seconds to tens of seconds. An agent harness that does not retry a failed model call for that long fails its episode |
 | Sandboxes | Not snapshotted or restored. An episode whose sandbox or agent process is lost is not recovered |
 
@@ -192,9 +210,10 @@ Miles does not promise the parts of its code that the adapter uses, nor do the e
 | `engine-reply` | Where a session record keeps the prompt token ids, the generated tokens with their log-probs, and the weight version |
 | `router-endpoints` | The router's `/workers` and an engine's `/model_info` or `/get_weight_version` |
 | `wrapper-mark` | The attributes Miles reads on a generate function that wraps its agentic one |
+| `sample-fields` | The fields and methods of a Miles sample that are read, and the fields of a generate input and output |
 | `session-replay` | A turn is committed to a session with `update_pretokenized_state` and `append_record`, and a large `max_trim_tokens` switches the prefix check of the first off |
 
-With another Miles version, run `make miles-test` on it first, as above. The contract test names the dependency that changed. A test also checks that no other module of the adapter imports Miles or names these fields and routes.
+With another Miles version, run `make miles-test` on it first, as above. The contract test names the dependency that changed. Tests also check that no other module of the adapter imports Miles, names these fields and routes, or reads an attribute that only a Miles object has. They cannot see a name that Miles shares with plain Python or with the store's messages, such as `index` or `status`.
 
 A session process also logs every dependency it finds broken when it starts.
 
@@ -209,7 +228,7 @@ The adapter never fails a model call, an episode or the run because of the store
 | The store rejects a turn for good, for example because it is larger than the store's limit for one turn | The session stops writing and keeps serving. Its episode is trained as usual. After a session process restart it cannot be rebuilt past that turn |
 | A write is rejected with `ABORTED` or `FAILED_PRECONDITION` | Another writer opened the trajectory, or its owner finished it. The session stops writing and the process stops serving it |
 | A write is rejected with `OUT_OF_RANGE` | The stored record is not where the session is. The adapter truncates it and writes every turn again from the session in memory, once |
-| The list of finished episodes cannot be read at the start | Nothing is reused. Every episode is generated |
+| A sample's lookup in the store fails | That sample is generated. After a failed call the store is left alone for 2 seconds, and for 30 seconds after a call that timed out, so an outage costs an episode one wait and not one per call |
 | Register or finish fails | The episode is trained as usual. It cannot be reused after a restart |
 | A session must be rebuilt while the store is down | It is not rebuilt. The agent gets "session not found" and the episode fails as in stock Miles |
 | A sample holds a value that JSON cannot carry back unchanged, or is larger than the store's limit for extra data | The trajectory is finished without the sample. The episode is trained as usual and is generated again after a restart |
@@ -229,7 +248,7 @@ The store's specification sets limits, and a request beyond one fails with `RESO
 
 | Limit | What the adapter does |
 |---|---|
-| Names of at most 256 bytes without NUL characters | The model name, the policy version and the task id are cut to 256 bytes and NUL characters are removed. The exact values stay in `extra["miles.turn"]` |
+| Names of at most 256 bytes without NUL characters | The model name, the policy version and the task id are cut to 256 bytes and NUL characters are removed. The exact model name and policy version stay in `extra["miles.turn"]`. The exact task id stays in the metadata of the stored sample, when the episode has one |
 | Outcome of at most 4096 bytes | The agent's exit status is cut to 4096 bytes |
 | Size of one turn | A larger turn is rejected. The session stops writing, see above. A stored turn holds its new messages about three times: as steps, and inside the request and response record that Miles needs back |
 | Size of a trajectory's details | A larger sample is not stored. The trajectory is finished without it |

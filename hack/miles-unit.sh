@@ -29,10 +29,10 @@ stores_up
 # The packages are copied before they are installed, so that nothing is
 # written into the repository, which is mounted read-only.
 docker run --rm --network "$NETWORK" -v "$PWD:/src:ro" -e TRAJECTORY_STORE_TARGET=store-memory:9090 \
-  -e PYTEST_VERSION="$PYTEST_VERSION" "$PYTHON_IMAGE" bash -ceu '
+  -e PYTEST_VERSION="$PYTEST_VERSION" -e ORJSON_VERSION="$ORJSON_VERSION" "$PYTHON_IMAGE" bash -ceu '
   cp -r /src/python /tmp/python
   cp -r /src/integrations/miles /tmp/miles
-  pip install -q /tmp/python /tmp/miles "pytest==$PYTEST_VERSION"
+  pip install -q /tmp/python /tmp/miles "pytest==$PYTEST_VERSION" "orjson==$ORJSON_VERSION"
   cd /tmp/miles
   python -m pytest -q -rs -p no:cacheprovider tests
 '
