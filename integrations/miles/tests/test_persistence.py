@@ -129,8 +129,8 @@ def test_a_restarted_process_reads_the_session_and_takes_the_trajectory_over(sto
         _commit_and_write(first, state, session)
 
     second = _persistence(store)
-    assert second.load("t", "another-session") is None
-    assert second.load("unknown", "sid") is None
+    assert second.load("t", "another-session") == "other_session"
+    assert second.load("unknown", "sid") == "not_found"
     settings, plan, new_state = second.load("t", "sid")
     assert settings == SETTINGS and len(plan) == 2 and new_state.stored == 2 and new_state.rebuilt
     assert plan[1]["prompt_token_ids"] == session.records[1].request["input_ids"]
@@ -142,4 +142,4 @@ def test_a_restarted_process_reads_the_session_and_takes_the_trajectory_over(sto
     assert state.fenced and store.summary("t").num_turns == 2
 
     store.finish(store.run, "t", ts.COMPLETED)
-    assert second.load("t", "sid") is None
+    assert second.load("t", "sid") == "finished"

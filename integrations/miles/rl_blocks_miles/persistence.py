@@ -49,7 +49,7 @@ import queue
 import threading
 import time
 from array import array
-from collections import deque
+from collections import OrderedDict, deque
 
 from rl_blocks_miles import miles_seam, turns
 from rl_blocks_miles.config import Metrics, code_name
@@ -66,6 +66,30 @@ LABEL_JOB_ATTEMPT = "miles.job_attempt"
 def token_digest(token_ids: list[int]) -> str:
     """Digest of a session's full token sequence, to compare a session before a restart with its rebuilt copy."""
     return hashlib.sha256(array("q", token_ids).tobytes()).hexdigest()[:24]
+
+
+class Remembered:
+    """The newest keys of a set, up to a limit. For what a long-lived process must not keep forever."""
+
+    def __init__(self, limit: int = 100_000):
+        self._limit = limit
+        self._keys: OrderedDict = OrderedDict()
+
+    def add(self, key) -> None:
+        self._keys[key] = None
+        self._keys.move_to_end(key)
+        while len(self._keys) > self._limit:
+            self._keys.popitem(last=False)
+
+    def __contains__(self, key) -> bool:
+        return key in self._keys
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+
+#: Why ``load`` gave no session, when the answer will not change: the caller need not ask the store again.
+FINAL_OUTCOMES = ("not_found", "other_session", "finished")
 
 
 class WriterState:
@@ -298,10 +322,11 @@ class SessionPersistence:
 
     # ------------------------------------------------------------------ rebuild
 
-    def load(self, trajectory_id: str, session_id: str) -> tuple[dict, list[dict], WriterState] | None:
-        """Reads a session this process does not know from the store, or returns None.
+    def load(self, trajectory_id: str, session_id: str) -> tuple[dict, list[dict], WriterState] | str:
+        """Reads a session this process does not know from the store.
 
-        Returns the session's creation settings, the replay plan of its turns and the writer state. Opening
+        Returns the session's creation settings, the replay plan of its turns and the writer state. Or the
+        reason why there is no such session to serve: one of ``FINAL_OUTCOMES``, or "error". Opening
         the trajectory makes this process its writer, so the process that held the session before can no
         longer add turns.
         """
@@ -310,22 +335,22 @@ class SessionPersistence:
             found = self._client.get_summaries(self._run_id, trajectory_ids=[trajectory_id], include_details=True)
             if not found.summaries:
                 self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="not_found")
-                return None
+                return "not_found"
             summary = found.summaries[0]
             settings = turns.session_settings(summary.description.extra)
             if settings is None or summary.description.session_id != session_id:
                 self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="other_session")
-                return None
+                return "other_session"
             if summary.status not in self._open_statuses:
                 self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="finished")
-                return None
+                return "finished"
             # Read and plan first. Only a session that can be rebuilt is taken over.
             stored = self._read_turns(trajectory_id)
             plan, versions = turns.replay_plan(stored)
             writer = self._client.open(self._run_id, trajectory_id)
             if writer.finished:
                 self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="finished")
-                return None
+                return "finished"
             if writer.summary.num_turns != len(stored):
                 # The earlier writer added or dropped turns before it lost the token. It cannot any more.
                 stored = self._read_turns(trajectory_id)
@@ -333,7 +358,7 @@ class SessionPersistence:
         except Exception as e:
             self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="error", error=repr(e))
             logger.exception("could not read session %s of trajectory %s from the store", session_id, trajectory_id)
-            return None
+            return "error"
         state = WriterState(writer, rebuilt=True)
         state.stored = len(stored)
         # Stored turns that the plan does not cover cannot be kept: the next commit rewrites them.
@@ -446,6 +471,13 @@ class SessionSync:
         self.saved = self._records
 
     def flush(self) -> None:
-        """Before the session's samples are collected: sends what is queued and drops a rolled back turn."""
+        """Before the session's samples are collected: sends what is queued and drops a rolled back turn.
+
+        The records of the session are let go after it: the session's work is done, and they hold every
+        token of the episode. A turn that still comes later rewrites the stored record from the session.
+        """
         if self.state is not None:
             self._persistence.flush(self.trajectory_id, self.state, len(self.saved))
+            if not self.state.pending:
+                self.saved = []
+                self.state.resync = self.state.usable and self.state.stored > 0

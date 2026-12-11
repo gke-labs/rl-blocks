@@ -108,6 +108,53 @@ def test_a_new_process_rebuilds_a_session_it_does_not_know(store):
     asyncio.run(scenario())
 
 
+def test_a_live_session_cannot_be_reached_under_another_trajectory(store):
+    async def scenario():
+        app, inner = _process(store)
+        session_id = await _episode(app, "t1", turns=1)
+        other = await _episode(app, "t2", turns=1)
+        before = len(inner.registry.sessions[session_id].records)
+        for path in (f"/ep/t2/sessions/{session_id}/v1/chat/completions", f"/ep/new/sessions/{session_id}/samples",
+                     f"/ep/t1/sessions/{other}/v1/chat/completions"):
+            status, body = await call(app, "POST", path)
+            assert status == 404 and "session not found" in body["error"]
+        status, _ = await call(app, "DELETE", f"/ep/t2/sessions/{session_id}")
+        assert status == 404
+        # Miles did not see these requests, and nothing was written under the other ids.
+        assert len(inner.registry.sessions[session_id].records) == before
+        assert sorted(s.trajectory_id for s in store.all()) == ["t1", "t2"]
+        assert (store.summary("t1").num_turns, store.summary("t2").num_turns) == (1, 1)
+        assert len(app.metrics.named("foreign_session")) == 4
+
+    asyncio.run(scenario())
+
+
+def test_the_process_keeps_nothing_of_an_episode_that_is_over(store):
+    async def scenario():
+        app, inner = _process(store)
+        hooks = app._hooks
+        hooks._gone = type(hooks._gone)(limit=8)
+        for i in range(40):
+            session_id = await _episode(app, f"t{i}", turns=2)
+            await call(app, "POST", f"/ep/t{i}/sessions/{session_id}/samples")
+            assert hooks._episodes[(f"t{i}", session_id)].sync.saved == []  # the records go once they are collected
+            await call(app, "DELETE", f"/ep/t{i}/sessions/{session_id}")
+            store.finish(store.run, f"t{i}", ts.COMPLETED)
+        assert hooks.sizes() == {"episodes": 0, "rebuilding": 0, "owners": 0, "gone": 8}
+
+        # An agent that keeps asking for a finished episode makes one store read, not one per request.
+        for _ in range(5):
+            status, _ = await call(app, "POST", f"/ep/t0/sessions/{session_id}x/v1/chat/completions")
+            assert status == 404
+        for _ in range(5):
+            status, _ = await call(app, "POST", f"/ep/t0/sessions/first-session/v1/chat/completions")
+            assert status == 404
+        reads = [e for e in app.metrics.named("rehydrate") if e["trajectory"] == "t0"]
+        assert len(reads) == 2 and hooks.sizes()["rebuilding"] == 0
+
+    asyncio.run(scenario())
+
+
 def test_a_finished_trajectory_is_neither_rebuilt_nor_served(store):
     async def scenario():
         app, inner = _process(store)

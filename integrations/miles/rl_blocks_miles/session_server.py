@@ -21,7 +21,8 @@ arguments>``. The process builds the app that Miles' own session server runs and
 * takes ``/ep/<trajectory id>`` off the front of each request path, so that Miles sees its usual paths,
 * after Miles handled a request, and before the reply leaves, saves the turns the request committed,
 * for a session id it does not know, rebuilds the session from the store before Miles handles the request,
-* before a session's samples are collected, sends what is still queued.
+* before a session's samples are collected, sends what is still queued,
+* answers "session not found" itself for a session that was created under another trajectory id.
 
 Miles' handlers are not changed and not replaced. A rebuilt session gets a new id inside Miles, and the
 wrapper maps the id that the agent uses to it in the request path.
@@ -41,7 +42,8 @@ import time
 
 from rl_blocks_miles import config, miles_seam
 from rl_blocks_miles.config import Metrics, Settings
-from rl_blocks_miles.persistence import SessionPersistence, SessionSync
+from rl_blocks_miles.supervisor import die_with_parent
+from rl_blocks_miles.persistence import FINAL_OUTCOMES, Remembered, SessionPersistence, SessionSync
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +67,29 @@ class SessionHooks:
         self._output_store = output_store
         self._digest = digest
         self._record_factory = record_factory  # None: Miles' session record class
+        # All of these are dropped when a session is deleted, so they hold the live sessions only.
         self._episodes: dict[tuple[str, str], _Episode] = {}
-        self._rebuilding: dict[tuple[str, str], asyncio.Lock] = {}
-        self._deleted: set[tuple[str, str]] = set()
+        self._rebuilding: dict[tuple[str, str], list] = {}
+        self._owners: dict[str, str] = {}  # session id, as the agent and as Miles know it, to its trajectory id
+        # Sessions that are gone for good: deleted here, or with nothing in the store to rebuild. The newest
+        # ones only: the store is asked again about an older one, and answers the same.
+        self._gone = Remembered()
         self.metrics = persistence.metrics
 
     def _episode(self, trajectory_id: str, session_id: str, miles_session_id: str, **kwargs) -> _Episode:
         sync = SessionSync(self._persistence, trajectory_id, session_id, digest=self._digest, **kwargs)
         episode = self._episodes[(trajectory_id, session_id)] = _Episode(sync, miles_session_id)
+        self._owners[session_id] = self._owners[miles_session_id] = trajectory_id
         return episode
+
+    def foreign(self, trajectory_id: str, session_id: str) -> bool:
+        """True when a request names a live session under a trajectory it was not created under."""
+        return self._owners.get(session_id, trajectory_id) != trajectory_id
+
+    def sizes(self) -> dict[str, int]:
+        """How much the process keeps, for tests and for the metrics."""
+        return {"episodes": len(self._episodes), "rebuilding": len(self._rebuilding), "owners": len(self._owners),
+                "gone": len(self._gone)}
 
     async def created(self, trajectory_id: str, session_id: str) -> None:
         """A session was created through the wrapper."""
@@ -87,34 +103,42 @@ class SessionHooks:
         """The episode behind a session id in a request, rebuilt from the store when this process lacks it."""
         key = (trajectory_id, session_id)
         episode = self._episodes.get(key)
-        if episode is not None or key in self._deleted:
+        if episode is not None or key in self._gone or session_id in self._owners:
             return episode
-        lock = self._rebuilding.setdefault(key, asyncio.Lock())
-        async with lock:
-            episode = self._episodes.get(key)
-            if episode is not None:
+        if miles_seam.find_session(self._registry, session_id) is not None:
+            return None  # a live session that the wrapper does not save: Miles serves it as it is
+        waiting = self._rebuilding.setdefault(key, [asyncio.Lock(), 0])  # the lock, and how many requests use it
+        waiting[1] += 1
+        try:
+            async with waiting[0]:
+                episode = self._episodes.get(key)
+                if episode is not None or key in self._gone:
+                    return episode
+                if self._output_store:
+                    self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="output_store")
+                    self._gone.add(key)
+                    return None
+                loaded = await asyncio.to_thread(self._persistence.load, trajectory_id, session_id)
+                if isinstance(loaded, str):
+                    if loaded in FINAL_OUTCOMES:
+                        self._gone.add(key)  # an agent that keeps asking does not make the store answer again
+                    return None
+                settings, plan, state = loaded
+                t0 = time.perf_counter()
+                miles_session_id = miles_seam.rebuild_session(self._registry, settings, plan, self._record_factory)
+                session = miles_seam.find_session(self._registry, miles_session_id)
+                episode = self._episode(
+                    trajectory_id, session_id, miles_session_id, state=state, saved=miles_seam.session_records(session)
+                )
+                self.metrics.emit(
+                    "rebuilt", trajectory=trajectory_id, session=session_id, miles_session=miles_session_id,
+                    turns=len(plan), replay_s=time.perf_counter() - t0,
+                )
                 return episode
-            if miles_seam.find_session(self._registry, session_id) is not None:
-                # Created here, but the wrapper missed it. Its turns are written from the next commit on.
-                return self._episode(trajectory_id, session_id, session_id)
-            if self._output_store:
-                self.metrics.emit("rehydrate", trajectory=trajectory_id, outcome="output_store")
-                return None
-            loaded = await asyncio.to_thread(self._persistence.load, trajectory_id, session_id)
-            if loaded is None:
-                return None
-            settings, plan, state = loaded
-            t0 = time.perf_counter()
-            miles_session_id = miles_seam.rebuild_session(self._registry, settings, plan, self._record_factory)
-            session = miles_seam.find_session(self._registry, miles_session_id)
-            episode = self._episode(
-                trajectory_id, session_id, miles_session_id, state=state, saved=miles_seam.session_records(session)
-            )
-            self.metrics.emit(
-                "rebuilt", trajectory=trajectory_id, session=session_id, miles_session=miles_session_id,
-                turns=len(plan), replay_s=time.perf_counter() - t0,
-            )
-            return episode
+        finally:
+            waiting[1] -= 1
+            if waiting[1] == 0:
+                self._rebuilding.pop(key, None)
 
     async def _save(self, episode: _Episode) -> None:
         session = miles_seam.find_session(self._registry, episode.miles_session_id)
@@ -141,7 +165,9 @@ class SessionHooks:
         key = (episode.sync.trajectory_id, episode.sync.session_id)
         self._episodes.pop(key, None)
         self._rebuilding.pop(key, None)
-        self._deleted.add(key)
+        self._owners.pop(episode.sync.session_id, None)
+        self._owners.pop(episode.miles_session_id, None)
+        self._gone.add(key)
 
     def fenced(self, episode: _Episode) -> bool:
         return episode.sync.fenced
@@ -164,6 +190,10 @@ class DurableApp:
         route = miles_seam.classify_route(scope["method"], path)
         episode = None
         if route is not None and route.session_id is not None:
+            if self._hooks.foreign(trajectory_id, route.session_id):
+                # The session belongs to another trajectory: its turns must not be written under this one.
+                self.metrics.emit("foreign_session", trajectory=trajectory_id, session=route.session_id)
+                return await _reply_not_found(send, route.session_id)
             episode = await self._guard("resolve", self._hooks.resolve(trajectory_id, route.session_id))
             if episode is not None and self._hooks.fenced(episode):
                 # Another writer took the trajectory over, or its owner finished it: stop serving it here.
@@ -279,6 +309,7 @@ class _PrefixOnly:
 def main(argv: list[str] | None = None) -> None:
     import uvicorn
 
+    die_with_parent()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     session_app = miles_seam.build_session_app(sys.argv[1:] if argv is None else argv)
     for problem in miles_seam.contract_problems():
