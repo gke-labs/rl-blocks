@@ -23,6 +23,23 @@ These instructions apply to every coding agent that works in this repository. `C
 - **Nothing in a proto file, a spec or `docs/blocks.md` names a vendor, a product or a storage engine.**
 - **Every source file carries the Apache 2.0 license header.**
 
+### Enforcement
+
+`make ci` catches a broken constraint only where this table names a target. The others need care from the author and the reviewer.
+
+| Constraint | Enforced by |
+|---|---|
+| The spec is normative | `make test` and `make conformance`, for the requirements that the suite checks |
+| The proto files are the source of truth | `make verify`, which fails when generated code differs from the proto files. The limits on changing an interface are not enforced |
+| Generated files are read-only | `make verify` |
+| The rules of a block live in one place | Not enforced |
+| Every requirement that can be checked has a check | `make test`: `TestSuiteMatchesSpec` in the suite compares the spec's tables with the suite's table |
+| What a suite may use | `make verify`, which fails when a suite imports its block's `server` or `backends` packages |
+| Blocks hold no references to each other | Not enforced |
+| A block does not interpret what it stores or forwards | Not enforced |
+| No vendor, product or storage engine is named | Not enforced |
+| Every source file carries the license header | `make verify`. Generated Python is exempt |
+
 ## Workflow
 
 1. **Understand the change before writing code.** Establish what it is for, which interfaces and stored formats it touches, and how it will be verified. Ask about anything that is missing.
