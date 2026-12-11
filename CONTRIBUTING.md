@@ -25,6 +25,23 @@ This project follows
 
 ## Contribution process
 
+### Development process
+
+The process is the same for a person and for a coding agent. Point your agent
+at these files too.
+
+- **Rules:** [AGENTS.md](AGENTS.md) holds the constraints, the workflow and the
+  commands. It also says which constraints `make ci` enforces.
+- **Blocks:** [docs/blocks.md](docs/blocks.md) defines what a block is. A change
+  to a block starts with its `SPEC.md`.
+- **Steps:** the skills under [.agents/skills/](.agents/skills/) are checklists:
+  `change-block`, `verify`, `design-review` and `code-review`.
+- **Checks:** run `make ci` before you open a pull request. It needs only
+  `make`, `bash` and Docker.
+- **Pull requests:** fill every section of the template. A maintainer merges.
+- **Security:** report a vulnerability as [SECURITY.md](SECURITY.md) says, not
+  in a public issue.
+
 ### Code reviews
 
 All submissions, including submissions by project members, require review. We
