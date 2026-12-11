@@ -23,10 +23,27 @@ These instructions apply to every coding agent that works in this repository. `C
 - **Nothing in a proto file, a spec or `docs/blocks.md` names a vendor, a product or a storage engine.**
 - **Every source file carries the Apache 2.0 license header.**
 
+### Enforcement
+
+`make ci` catches a broken constraint only where this table names a target. The others need care from the author and the reviewer.
+
+| Constraint | Enforced by |
+|---|---|
+| The spec is normative | `make test` and `make conformance`, for the requirements that the suite checks |
+| The proto files are the source of truth | `make verify`, which fails when generated code differs from the proto files. The limits on changing an interface are not enforced |
+| Generated files are read-only | `make verify` |
+| The rules of a block live in one place | Not enforced |
+| Every requirement that can be checked has a check | `make test`: `TestSuiteMatchesSpec` in the suite compares the spec's tables with the suite's table |
+| What a suite may use | In part. `make verify` fails when a suite, test files included, imports its block's `server` or `backends` packages. Its other imports are not checked |
+| Blocks hold no references to each other | Not enforced |
+| A block does not interpret what it stores or forwards | Not enforced |
+| No vendor, product or storage engine is named | Not enforced |
+| Every source file carries the license header | `make verify`. Generated Python is exempt |
+
 ## Workflow
 
 1. **Understand the change before writing code.** Establish what it is for, which interfaces and stored formats it touches, and how it will be verified. Ask about anything that is missing.
-2. **For a change to an interface or a stored format, write the design down first.** A change to an interface starts with the block's `SPEC.md`: the requirement text, then the proto file, then the conformance suite, then the implementations. Put it in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md).
+2. **For a change to an interface or a stored format, write the design down first.** A change to an interface starts with the block's `SPEC.md`: the requirement text, then the proto file, then the conformance suite, then the implementations. Put it in the same pull request or an earlier one. Review it with fresh reviewers by following [design-review](.agents/skills/design-review/SKILL.md). [change-block](.agents/skills/change-block/SKILL.md) lists every file such a change touches, in order.
 3. **Implement the agreed scope.** Behavior that a caller can observe is tested in the conformance suite, under its requirement number. Other tests cover only what the suite cannot see. Do not add tests only for coverage.
 4. **Before opening or updating a pull request,** follow [verify](.agents/skills/verify/SKILL.md), then [code-review](.agents/skills/code-review/SKILL.md). Fix or answer every finding. Report the commands you ran and their results, including failures and checks that could not run.
 5. **A maintainer merges.** Agents do not merge.
@@ -56,7 +73,7 @@ make ci
 | Target | What it does |
 |---|---|
 | `make generate` | Writes the Go and Python code generated from the proto files into the tree |
-| `make verify` | Checks formatting, `go vet`, `go.mod`, and that the generated files are what the proto files generate |
+| `make verify` | Checks license headers, formatting, `go vet`, `go.mod`, that no conformance suite imports an implementation, and that the generated files are what the proto files generate |
 | `make test` | Runs the Go tests, with the race detector, against a PostgreSQL started for them |
 | `make image` | Builds the image, tagged `trajectory-store:dev` unless `IMAGE` says otherwise |
 | `make conformance` | Runs the conformance suite against the image: the durable profile on PostgreSQL, with both containers killed between the two phases, and the core profile on the in-memory backend |
@@ -70,6 +87,8 @@ make ci
 
 - One concern per pull request. Follow the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 - Describe what the change does and how it was verified. Leave out the history of how you got there.
+- Fill the Requirements section of the template: one line per requirement number with what happened to it, such as `TS-12 changed`, `TS-59 added`, `TS-7 retired` or `TS-14 check added`.
+- When the change touches no requirement, write `None:` and the reason.
 - Disclose in the pull request description whether AI tools were used and how. Do not add AI co-author or similar trailers to commit messages.
 - The person who submits a change is its author of record and is responsible for all of it.
 

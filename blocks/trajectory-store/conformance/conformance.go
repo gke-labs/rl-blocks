@@ -49,6 +49,10 @@ const (
 	PhaseVerify = "verify"
 )
 
+// restartID is the requirement that Run checks across the two restart
+// phases. It has no check function in the requirements table.
+const restartID = "TS-2"
+
 // Statuses of a result.
 const (
 	StatusPass = "pass"
@@ -107,7 +111,8 @@ type requirement struct {
 	check func(e *env)
 }
 
-// requirements lists every requirement of the specification, in its order.
+// requirements lists every requirement of the specification that is not
+// retired. A test compares it with the tables of the specification.
 var requirements = []requirement{
 	{"TS-1", "Empty ids, empty label keys and NUL characters in names give INVALID_ARGUMENT", checkIDs},
 	{"TS-2", "A write survives a restart", nil}, // Run handles it by phase.
@@ -206,7 +211,7 @@ func Run(ctx context.Context, client pb.TrajectoryStoreClient, opts Options) *Re
 		// Each check writes under a run id of its own, new on every run.
 		e := &env{ctx: ctx, c: client, run: fmt.Sprintf("%s-%d-%s", base, nonce, req.id)}
 		switch {
-		case req.id == "TS-2":
+		case req.id == restartID:
 			e.run = base
 			switch {
 			case opts.RestartPhase == PhaseWrite:

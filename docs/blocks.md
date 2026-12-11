@@ -63,6 +63,7 @@ An implementation that keeps its state in memory conforms to the core profile. I
 - An interface and its spec share a version, such as `v1alpha1`. An alpha version may change without notice.
 - The suite carries the version of the spec it checks.
 - A requirement number is never reused. A requirement that is removed keeps its number, marked as retired.
+- Requirements are rows of tables whose first column is headed `#` and that have a column headed `Checked`. That cell starts with `yes`, `stress`, `restart` or `no`. The row of a retired requirement starts its text with `Retired` and leaves the cell empty. A test in the suite compares these tables with the suite's own table of checks.
 - Each block has a short prefix for its requirement numbers, listed below.
 
 | Block | Prefix | Version |
