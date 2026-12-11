@@ -1,0 +1,511 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The one module of the adapter that touches Miles.
+
+Every import of Miles is here, and every use of something that Miles does not promise to keep. The rest of
+the adapter works on plain values that this module returns. When Miles changes, this file is where the
+adapter breaks. ``contract_problems`` names what broke, and the contract test fails with that text.
+
+Nothing here assigns to a Miles module, class or object. Miles code is called, and Miles objects are read.
+
+The dependencies on Miles internals, by the key that the contract test reports:
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import os
+import re
+import socket
+from typing import Any, Callable, NamedTuple
+
+DEPENDENCIES = {
+    "generate-input": (
+        "Miles' agentic generate function and its tracer read the session server instances from "
+        "input.args.session_server_instances, and input.args is input.state.args. The adapter passes a copy "
+        "of the input whose args is a read-only view that returns one instance of its own."
+    ),
+    "instance-url": (
+        "SessionServerInstance.addr and external_addr are plain strings, and the tracer builds every URL as "
+        "'http://' + addr + '/sessions...'. The adapter puts '/ep/<trajectory id>' after host:port, so each "
+        "request names the trajectory of its episode."
+    ),
+    "session-config": (
+        "compute_session_server_config accepts the args that a generate function receives, and "
+        "config_to_argv and parse_config_argv carry the result to another process."
+    ),
+    "session-app": (
+        "SessionServer(config) builds the FastAPI app in .app and keeps the session core in the protected "
+        "attribute ._core, whose .registry holds the sessions."
+    ),
+    "session-routes": (
+        "The session routes are POST /sessions, DELETE /sessions/{id}, POST /sessions/{id}/v1/chat/completions, "
+        "POST /sessions/{id}/v1/messages and POST /sessions/{id}/samples, and the create reply is JSON with "
+        "'session_id'."
+    ),
+    "session-state": (
+        "A v1 session has the fields records, messages, trajectory_token_ids, generated_checkpoint_message_ends, "
+        "evaluation, sampling_defaults and sampling_support_replay. A record has timestamp, request_timestamp, "
+        "method, path, status_code, request and response. registry.get_session(id) returns a session or raises."
+    ),
+    "session-replay": (
+        "registry.create_session(...) returns the id of a new empty session, and a turn is committed to a "
+        "session by update_pretokenized_state(...) followed by append_record(SessionRecord(...)), as "
+        "SessionCore.chat_completions does. A max_trim_tokens above the length of a session switches the "
+        "prefix check of update_pretokenized_state off."
+    ),
+}
+__doc__ += "".join(f"\n* ``{key}``: {text}" for key, text in DEPENDENCIES.items())
+
+EPISODE_PREFIX = "/ep/"
+_TRAJECTORY_ID = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
+_RECORD_FIELDS = ("timestamp", "request_timestamp", "method", "path", "status_code", "request", "response")
+_SESSION_FIELDS = (
+    "records", "messages", "trajectory_token_ids", "generated_checkpoint_message_ends", "evaluation",
+    "sampling_defaults", "sampling_support_replay",
+)
+
+
+# ---------------------------------------------------------------- the plug-in contract that Miles documents
+
+
+def miles_generate() -> Callable:
+    """Miles' own agentic generate function."""
+    from miles.rollout.generate_hub.agentic_tool_call import generate
+
+    return generate
+
+
+def add_miles_arguments(parser) -> None:
+    """The flags of Miles' agentic generate function, which a wrapper declares too."""
+    miles_generate().add_arguments(parser)
+
+
+def generate_output(samples):
+    from miles.rollout.base_types import GenerateFnOutput
+
+    return GenerateFnOutput(samples=samples)
+
+
+def session_server_version(args) -> str | None:
+    """"v1", "v2" or None, from --use-session-server."""
+    value = getattr(args, "use_session_server", False)
+    if value is True or value == "v1":
+        return "v1"
+    return value if value == "v2" else None
+
+
+def miles_instance_ids(args) -> list[str | None]:
+    """The instance ids of Miles' own session servers. Agent integrations use them, for example to flush."""
+    return [instance.instance_id for instance in (getattr(args, "session_server_instances", None) or [])]
+
+
+def agent_description(args) -> dict:
+    """The run's agent function, the Miles version and the model, as the store records the agent system."""
+    from importlib import metadata
+
+    path = getattr(args, "custom_agent_function_path", None)
+    try:
+        version = metadata.version("miles")
+    except Exception:
+        version = "unknown"
+    return {
+        "name": str(getattr(path, "path", path) or "miles"),
+        "version": f"miles-{version}",
+        "model_name": str(getattr(args, "hf_checkpoint", "") or ""),
+    }
+
+
+def router_url(args) -> str:
+    return f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+
+
+def bind_and_advertise_hosts(args) -> tuple[str, str, str]:
+    """Where a session process binds, and the hosts that peers inside and outside the cluster dial."""
+    bind = getattr(args, "session_server_ip", None) or _node_ip()
+    inside = _node_ip() if bind in ("0.0.0.0", "::") else bind
+    outside = getattr(args, "session_server_external_host", None) or os.environ.get("MILES_NODE_EXTERNAL_IP") or inside
+    return bind, inside, outside
+
+
+def _node_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # no packet is sent: this only picks the outgoing interface
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+# ---------------------------------------------------------------- generate-input
+
+
+class _ArgsView:
+    """Miles' args, read-only, with the session server instances replaced."""
+
+    __slots__ = ("_base", "_instances")
+
+    def __init__(self, base, instances):
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "_instances", list(instances))
+
+    @property
+    def session_server_instances(self):
+        return self._instances
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("the args view is read-only")
+
+
+class _StateView:
+    """Miles' generate state, read-only, with the args replaced."""
+
+    __slots__ = ("_base", "_args")
+
+    def __init__(self, base, args):
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "_args", args)
+
+    @property
+    def args(self):
+        return self._args
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("the state view is read-only")
+
+
+def input_for_instance(input, instance):
+    """A copy of a generate input that sends the episode to ``instance``. The original input is not changed."""
+    return dataclasses.replace(input, state=_StateView(input.state, _ArgsView(input.args, [instance])))
+
+
+# ---------------------------------------------------------------- instance-url
+
+
+def make_instance(addr: str, external_addr: str, trajectory_id: str, instance_id: str | None):
+    """A session server instance whose URLs carry the trajectory id of one episode."""
+    from miles.rollout.session.types import SessionServerInstance
+
+    if not _TRAJECTORY_ID.match(trajectory_id):
+        raise ValueError(f"trajectory id {trajectory_id!r} cannot be part of a URL path")
+    suffix = f"{EPISODE_PREFIX}{trajectory_id}"
+    return SessionServerInstance(addr=addr + suffix, external_addr=external_addr + suffix, instance_id=instance_id)
+
+
+def split_episode_path(path: str) -> tuple[str | None, str]:
+    """``/ep/<trajectory id>/rest`` as (trajectory id, ``/rest``). Any other path as (None, path)."""
+    if not path.startswith(EPISODE_PREFIX):
+        return None, path
+    trajectory_id, sep, rest = path[len(EPISODE_PREFIX):].partition("/")
+    if not _TRAJECTORY_ID.match(trajectory_id):
+        return None, path
+    return trajectory_id, sep + rest
+
+
+class Route(NamedTuple):
+    kind: str  # create, turn, samples, delete, other
+    session_id: str | None
+    before: str  # the path up to the session id
+    after: str  # the path after the session id
+
+
+def classify_route(method: str, path: str) -> Route | None:
+    """Which session route a request is, from the path without the episode prefix."""
+    if path == "/sessions":
+        return Route("create", None, path, "") if method == "POST" else None
+    if not path.startswith("/sessions/"):
+        return None
+    session_id, sep, rest = path[len("/sessions/"):].partition("/")
+    if not session_id:
+        return None
+    after = sep + rest
+    if after == "":
+        kind = "delete" if method == "DELETE" else "other"
+    elif method == "POST" and after in ("/v1/chat/completions", "/v1/messages"):
+        kind = "turn"
+    elif method == "POST" and after == "/samples":
+        kind = "samples"
+    else:
+        kind = "other"
+    return Route(kind, session_id, "/sessions/", after)
+
+
+# ---------------------------------------------------------------- session-config, session-app
+
+
+def session_server_argv(args, *, host: str, port: int, instance_id: str | None) -> list[str]:
+    """The command line arguments of a session server for this run, as Miles builds them for its own."""
+    from miles.rollout.session.config import compute_session_server_config
+    from miles.utils.workers.argv_utils import config_to_argv
+
+    config = compute_session_server_config(
+        args, host=host, port=port, instance_id=instance_id, backend_url=router_url(args)
+    )
+    return config_to_argv(config)
+
+
+class SessionApp(NamedTuple):
+    app: Any  # Miles' ASGI app, unchanged
+    registry: Any  # Miles' session registry
+    host: str
+    port: int
+    output_store: bool  # the run keeps replay arrays in the output store
+
+
+def build_session_app(argv: list[str]) -> SessionApp:
+    """Builds Miles' own session server app from its command line arguments."""
+    from miles.rollout.session.config import SessionServerConfig
+    from miles.rollout.session.server import SessionServer
+    from miles.utils.workers.argv_utils import parse_config_argv
+
+    config = parse_config_argv(SessionServerConfig, argv)
+    server = SessionServer(config)
+    core = server._core
+    if core is None:
+        raise RuntimeError("Miles built no session routes: --hf-checkpoint is not set")
+    return SessionApp(
+        app=server.app,
+        registry=core.registry,
+        host=config.host,
+        port=config.port,
+        output_store=getattr(config, "output_store_backend_config", None) is not None,
+    )
+
+
+# ---------------------------------------------------------------- session-state
+
+
+def find_session(registry, session_id: str):
+    """The live session with this id, or None."""
+    try:
+        return registry.get_session(session_id)
+    except Exception:
+        return None
+
+
+def session_settings(session) -> dict:
+    """What a session was created with, as JSON values."""
+    return {
+        "evaluation": bool(session.evaluation),
+        "sampling_defaults": dict(session.sampling_defaults or {}),
+        "sampling_support_replay": bool(session.sampling_support_replay),
+        "priority": getattr(session, "priority", None),
+    }
+
+
+def session_records(session) -> list:
+    """The committed records of a session, one per model call. A new list of the same objects."""
+    return list(session.records)
+
+
+def session_tokens(session) -> list[int]:
+    """Every token id of a session so far: the prompt and the completion of its last model call."""
+    return session.trajectory_token_ids[-1] if session.trajectory_token_ids else []
+
+
+def turn_view(session, i: int) -> dict:
+    """Checkpoint ``i`` of a session as plain values. ``turns.to_turn`` documents the keys."""
+    record = session.records[i]
+    ends = session.generated_checkpoint_message_ends
+    end = ends[i]
+    start = ends[i - 1] if i > 0 else 0
+    return {
+        "index": i,
+        "record": {name: getattr(record, name) for name in _RECORD_FIELDS},
+        "messages": session.messages[start:end],
+        "message_end": end,
+        "previous_tokens": session.trajectory_token_ids[i - 1] if i > 0 else [],
+        "previous_request_messages": session.records[i - 1].request.get("messages") if i > 0 else None,
+        "previous_reply": session.messages[start - 1] if i > 0 else None,
+    }
+
+
+# ---------------------------------------------------------------- session-replay
+
+
+def _accepted(function: Callable, values: dict) -> dict:
+    """The entries of ``values`` that ``function`` takes. A Miles version without a newer argument still works."""
+    parameters = inspect.signature(function).parameters
+    return {k: v for k, v in values.items() if k in parameters}
+
+
+# Miles checks that the tokens of a turn start with the tokens of the turn before, up to a few trailing
+# tokens that a model family may replace. The stored turns passed that check when they were committed. The
+# replay does not know the family's allowance, so it allows any.
+_ANY_TRIM = 1 << 60
+
+
+def replay_turns(session, plan: list[dict], record_factory: Callable | None = None) -> None:
+    """Commits stored turns to an empty session, as ``SessionCore.chat_completions`` commits a turn.
+
+    ``plan`` comes from ``turns.replay_plan``. ``record_factory`` builds a session record and defaults to
+    Miles' class.
+    """
+    if record_factory is None:
+        from miles.rollout.session.types import SessionRecord as record_factory
+    for turn in plan:
+        commit = {
+            "prompt_token_ids": turn["prompt_token_ids"],
+            "completion_token_ids": turn["completion_token_ids"],
+            "max_trim_tokens": _ANY_TRIM,
+            "turn_args": turn["record"]["request"],
+            "finish_reason": turn["finish_reason"],
+        }
+        session.update_pretokenized_state(
+            turn["request_messages"], turn["reply"], **_accepted(session.update_pretokenized_state, commit)
+        )
+        session.append_record(record_factory(**turn["record"]))
+
+
+def _creation_arguments(settings: dict) -> dict:
+    return {
+        "evaluation": bool(settings.get("evaluation", False)),
+        "sampling_defaults": dict(settings.get("sampling_defaults") or {}),
+        "sampling_support_replay": bool(settings.get("sampling_support_replay", False)),
+        "priority": settings.get("priority"),
+    }
+
+
+def rebuild_session(registry, settings: dict, plan: list[dict], record_factory: Callable | None = None) -> str:
+    """Creates a session in ``registry`` and commits the stored turns to it. Returns its session id.
+
+    The id is a new one that Miles picks. The caller maps the id that the agent uses to it.
+    """
+    session_id = registry.create_session(**_accepted(registry.create_session, _creation_arguments(settings)))
+    replay_turns(registry.get_session(session_id), plan, record_factory)
+    return session_id
+
+
+# ---------------------------------------------------------------- the contract
+
+
+def contract_problems() -> list[str]:
+    """What this module needs from the installed Miles and does not find. Empty when all is as expected.
+
+    Each entry starts with the key of the dependency in ``DEPENDENCIES``. The checks need no engine and no
+    tokenizer. The contract test adds the checks that need a running session app.
+    """
+    problems: list[str] = []
+
+    def check(key: str, what: str, test: Callable[[], bool]) -> None:
+        try:
+            ok = test()
+        except Exception as e:
+            ok, what = False, f"{what} ({e!r})"
+        if not ok:
+            problems.append(f"{key}: {what}. {DEPENDENCIES[key]}")
+
+    def has_parameters(function, *names) -> bool:
+        return set(names) <= set(inspect.signature(function).parameters)
+
+    def source_of(function) -> str:
+        return inspect.getsource(function)
+
+    def generate_reads_args() -> bool:
+        from miles.rollout.base_types import GenerateFnInput
+        from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
+
+        fields = {f.name for f in dataclasses.fields(GenerateFnInput)}
+        return (
+            {"state", "sample", "sampling_params", "evaluation"} <= fields
+            and "self.state.args" in source_of(GenerateFnInput.args.fget)
+            and "args.session_server_instances" in source_of(OpenAIEndpointTracer.create)
+            and "OpenAIEndpointTracer.create" in source_of(miles_generate())
+            and callable(getattr(miles_generate(), "add_arguments", None))
+        )
+
+    def instance_urls() -> bool:
+        from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
+
+        instance = make_instance("10.0.0.1:1234", "example.test:99", "g0_s0-abc", "id-0")
+        tracer = OpenAIEndpointTracer(
+            router_url=instance.url, session_id="sid", session_server_instance_id=instance.instance_id,
+            agent_router_url=instance.external_url,
+        )
+        return (
+            instance.url == "http://10.0.0.1:1234/ep/g0_s0-abc"
+            and tracer.base_url == "http://10.0.0.1:1234/ep/g0_s0-abc/sessions/sid"
+            and tracer.agent_base_url == "http://example.test:99/ep/g0_s0-abc/sessions/sid"
+            and '{session_url}/sessions"' in source_of(OpenAIEndpointTracer.create)
+        )
+
+    def config_functions() -> bool:
+        from miles.rollout.session.config import SessionServerConfig, compute_session_server_config
+        from miles.utils.workers.argv_utils import config_to_argv, parse_config_argv
+
+        fields = SessionServerConfig.model_fields
+        return (
+            has_parameters(compute_session_server_config, "args", "host", "port", "instance_id", "backend_url")
+            and {"host", "port", "backend_url", "hf_checkpoint"} <= set(fields)
+            and callable(config_to_argv)
+            and len(inspect.signature(parse_config_argv).parameters) == 2
+        )
+
+    def server_core() -> bool:
+        from miles.rollout.session.server import SessionServer
+
+        source = source_of(SessionServer.__init__)
+        return "self.app" in source and "self._core = setup_session_routes(" in source
+
+    def core_registry() -> bool:
+        from miles.rollout.session.core import SessionCore
+
+        return "self.registry = registry" in source_of(SessionCore.__init__)
+
+    def session_fields() -> bool:
+        from miles.rollout.session.linear_trajectory import LinearTrajectory, SessionRegistry
+        from miles.rollout.session.types import SessionRecord
+
+        return (
+            set(_SESSION_FIELDS) <= {f.name for f in dataclasses.fields(LinearTrajectory)}
+            and set(_RECORD_FIELDS) <= set(SessionRecord.model_fields)
+            and has_parameters(SessionRegistry.get_session, "session_id")
+        )
+
+    def replay_methods() -> bool:
+        from miles.rollout.session.linear_trajectory import LinearTrajectory, SessionRegistry
+
+        update = inspect.signature(LinearTrajectory.update_pretokenized_state).parameters
+        known = {
+            "self", "request_messages", "assistant_message", "prompt_token_ids", "completion_token_ids",
+            "max_trim_tokens", "turn_args", "finish_reason",
+        }
+        create = inspect.signature(SessionRegistry.create_session).parameters
+        return (
+            list(update)[:3] == ["self", "request_messages", "assistant_message"]
+            and {"prompt_token_ids", "completion_token_ids", "max_trim_tokens", "turn_args"} <= set(update)
+            # an argument the adapter does not pass must have a default
+            and all(p.default is not inspect.Parameter.empty for name, p in update.items() if name not in known)
+            and {"evaluation", "sampling_defaults", "sampling_support_replay"} <= set(create)
+            and all(p.default is not inspect.Parameter.empty for name, p in create.items() if name != "self")
+            and has_parameters(LinearTrajectory.append_record, "record")
+        )
+
+    check("generate-input", "the agentic generate function no longer reads the instances through input.args",
+          generate_reads_args)
+    check("instance-url", "an instance address with a path no longer gives the expected session URLs", instance_urls)
+    check("session-config", "the session server config functions changed", config_functions)
+    check("session-app", "SessionServer no longer keeps .app and ._core", server_core)
+    check("session-app", "SessionCore no longer keeps .registry", core_registry)
+    check("session-state", "the fields of a session or of a session record changed", session_fields)
+    check("session-replay", "the calls that commit a turn to a session changed", replay_methods)
+    return problems
