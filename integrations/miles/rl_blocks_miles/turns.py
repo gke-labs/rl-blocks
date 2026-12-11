@@ -18,7 +18,7 @@
 
 * ``index``: the position of the model call in the session.
 * ``record``: the session record as a dict: ``timestamp``, ``request_timestamp``, ``method``, ``path``,
-  ``status_code``, ``request`` (with ``input_ids``) and ``response``.
+  ``status_code``, ``request`` (with the prompt token ids) and ``response``.
 * ``messages``: the messages this call added to the session, the model's reply last.
 * ``message_end``: how many messages the session holds after this call.
 * ``previous_tokens``: prompt plus completion token ids of the call before, empty for the first call.
@@ -31,7 +31,9 @@ The turn it builds:
   before made that call and no other result of the turn names it. Tool messages before any reply are kept
   only in ``miles.turn``, because the store takes results only after an agent step.
 * ``steps``: the system and user messages the call added, then the reply as one agent step with the token
-  ids, the log-probs, the policy version and the model name.
+  ids, the log-probs, the policy version and the model name. A message of another role that the agent added,
+  for example an assistant message that the model did not generate, is kept only in ``miles.turn``: a turn
+  holds one agent step, the model's reply.
 * ``extra["miles.turn"]`` of the agent step: a JSON text with what else a session needs to be rebuilt
   exactly: the added messages as Miles stored them, the request and the response record without the fields
   that the step already holds, and the log-probs that are not finite numbers. It is a text, not a JSON
@@ -50,6 +52,7 @@ import orjson
 from google.protobuf import struct_pb2
 
 from rl_blocks.trajectory_store.v1alpha1 import trajectory_store_pb2 as pb
+from rl_blocks_miles import miles_seam
 from rl_blocks_miles.config import clip_name
 
 EXTRA_TURN = "miles.turn"
@@ -70,18 +73,6 @@ def lcp(a: list[int], b: list[int]) -> int:
         else:
             hi = mid
     return lo
-
-
-def version_of(response: dict) -> str:
-    """The weight version the engine put in its reply, or ""."""
-    try:
-        meta = response["choices"][0]["meta_info"]
-        version = meta.get("weight_version")
-        if version is None and meta.get("weight_versions"):
-            version = meta["weight_versions"][-1].get("version")
-    except (KeyError, IndexError, TypeError, AttributeError):
-        return ""
-    return "" if version is None else str(version)
 
 
 def session_extra(settings: dict) -> dict:
@@ -180,10 +171,8 @@ def to_turn(view: dict) -> pb.Turn:
     """One session checkpoint as a turn. Raises when the checkpoint cannot be stored exactly."""
     i = view["index"]
     record = view["record"]
-    request, response = record["request"], record["response"]
-    prompt_ids = request["input_ids"]
-    choice = response["choices"][0]
-    out = choice["meta_info"]["output_token_logprobs"]
+    prompt_ids, out = miles_seam.record_tokens(record)
+    version, _ = miles_seam.record_reply(record)
     completion_ids = [int(t[1]) for t in out]
     logprobs, odd = [], []
     for k, t in enumerate(out):
@@ -222,22 +211,12 @@ def to_turn(view: dict) -> pb.Turn:
         "third": third if any(x is not None for x in third) else None,
         "len": [len(t) for t in out] if any(len(t) != 3 for t in out) else None,
     }
-    compact_request = {k: v for k, v in request.items() if k != "input_ids"}
-    if "messages" in compact_request:
-        compact_request["messages"] = _compact_messages(
-            compact_request["messages"], view["previous_request_messages"]
+    compact = miles_seam.record_without_tokens(record, placeholder)
+    if "messages" in compact["request"]:
+        compact["request"]["messages"] = _compact_messages(
+            compact["request"]["messages"], view["previous_request_messages"]
         )
-    compact_choice = {**choice, "meta_info": {**choice["meta_info"], "output_token_logprobs": placeholder}}
-    kept = {
-        "record": {
-            **{k: v for k, v in record.items() if k not in ("request", "response")},
-            "request": compact_request,
-            "response": {**response, "choices": [compact_choice, *response["choices"][1:]]},
-        },
-        "messages": messages,
-        "message_end": view["message_end"],
-        "odd_logprobs": odd,
-    }
+    kept = {"record": compact, "messages": messages, "message_end": view["message_end"], "odd_logprobs": odd}
 
     latency_ms = 0.0
     if record.get("request_timestamp") is not None:
@@ -247,8 +226,8 @@ def to_turn(view: dict) -> pb.Turn:
         message=_content(reply.get("content")),
         reasoning_content=_text(reply.get("reasoning_content")),
         tool_calls=[_tool_call(c) for c in reply.get("tool_calls") or []],
-        model_name=clip_name(response.get("model")),
-        policy_version=clip_name(version_of(response)),
+        model_name=clip_name(record["response"].get("model")),
+        policy_version=clip_name(version),
         llm_call_count=1,
         prompt_prefix_len=prefix_len,
         prompt_suffix_token_ids=prompt_ids[prefix_len:],
@@ -306,16 +285,15 @@ def replay_plan(stored: Iterable[pb.Turn]) -> tuple[list[dict], set[str]]:
         if "messages" in request:
             request["messages"] = _expand_messages(request["messages"], previous_request)
             previous_request = request["messages"]
-        request["input_ids"] = prompt_ids
-        choice = record["response"]["choices"][0]
-        placeholder = choice["meta_info"]["output_token_logprobs"]
+        placeholder = miles_seam.record_placeholder(record)
         third = placeholder.get("third") or [None] * len(completion)
         lens = placeholder.get("len")
         rebuilt = []
         for k, (logprob, token) in enumerate(zip(logprobs, completion, strict=True)):
             item = [logprob, token, third[k]]
             rebuilt.append(item[: lens[k]] if lens is not None else item)
-        choice["meta_info"]["output_token_logprobs"] = rebuilt
+        miles_seam.record_with_tokens(record, prompt_ids, rebuilt)
+        _, finish_reason = miles_seam.record_reply(record)
 
         added = list(kept["messages"])
         plan.append(
@@ -324,7 +302,7 @@ def replay_plan(stored: Iterable[pb.Turn]) -> tuple[list[dict], set[str]]:
                 "reply": added[-1],
                 "prompt_token_ids": prompt_ids,
                 "completion_token_ids": completion,
-                "finish_reason": choice.get("finish_reason") or "",
+                "finish_reason": finish_reason,
                 "record": record,
             }
         )

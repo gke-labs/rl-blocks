@@ -42,7 +42,7 @@ import threading
 import uuid
 
 from rl_blocks_miles import config, miles_seam
-from rl_blocks_miles.episodes import EngineVersion, EpisodeStore, restore_sample
+from rl_blocks_miles.episodes import EpisodeStore, restore_sample
 from rl_blocks_miles.supervisor import SessionPool, SessionProcess, free_port
 
 logger = logging.getLogger(__name__)
@@ -88,7 +88,7 @@ class _Runtime:
             raise RuntimeError("the adapter's session processes did not start")
         self.episodes = EpisodeStore(
             settings.client(), run_id=settings.run_id, job_attempt=settings.job_attempt, metrics=self.metrics,
-            engine_version=EngineVersion(miles_seam.router_url(args)).read, agent=miles_seam.agent_description(args),
+            engine_version=miles_seam.EngineVersion(miles_seam.router_url(args)).read, agent=miles_seam.agent_description(args),
         )
         self.episodes.start()
 
@@ -97,8 +97,8 @@ class _Runtime:
         if process is None:
             return None
         return miles_seam.make_instance(
-            f"{self._inside}:{process.port}", f"{self._outside}:{process.port}", trajectory_id,
-            self._instance_ids[process.name],
+            miles_seam.host_port(self._inside, process.port), miles_seam.host_port(self._outside, process.port),
+            trajectory_id, self._instance_ids[process.name],
         )
 
 
@@ -190,12 +190,6 @@ async def generate(input):
     return output
 
 
-def _add_arguments(parser) -> None:
-    miles_seam.add_miles_arguments(parser)
-    config.add_arguments(parser)
-
-
-generate.add_arguments = _add_arguments
 # The function delegates to Miles' agentic generate function, which reads a sample's own agent function and
-# length limit. Miles asks a wrapper to say so.
-generate.reads_sample_agent_fields = True
+# length limit. Miles asks a wrapper to say so, and to register that function's flags with its own.
+miles_seam.declare_generate_wrapper(generate, config.add_arguments)

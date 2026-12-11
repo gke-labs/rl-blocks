@@ -47,10 +47,22 @@ def test_only_the_seam_module_imports_miles():
     assert offenders == []
 
 
+def test_only_the_seam_module_names_what_miles_and_the_engines_do_not_promise():
+    """The fields of an engine reply, the router's routes and Miles' wrapper attributes are in the seam only."""
+    names = ("meta_info", "input_ids", "output_token_logprobs", "weight_versions", "/workers", "/model_info",
+             "/get_weight_version", "reads_sample_agent_fields", "session_server_instances", "_core")
+    offenders = [
+        f"{path.name}: {name}"
+        for path in sorted(PACKAGE.glob("*.py")) if path.name != "miles_seam.py"
+        for name in names if name in path.read_text()
+    ]
+    assert offenders == []
+
+
 def test_nothing_assigns_to_miles():
     """The seam reads Miles and calls it. It never assigns to an attribute or an item of a Miles object."""
     seam = ast.parse((PACKAGE / "miles_seam.py").read_text())
-    ours = {"self", "problems", "values", "create", "commit", "o"}
+    ours = {"self", "problems", "values", "create", "commit", "record", "function"}
     written = []
     for node in ast.walk(seam):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AugAssign) else []

@@ -26,10 +26,15 @@ The dependencies on Miles internals, by the key that the contract test reports:
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import inspect
+import json
 import os
 import re
 import socket
+import threading
+import time
+import urllib.request
 from typing import Any, Callable, NamedTuple
 
 DEPENDENCIES = {
@@ -67,6 +72,22 @@ DEPENDENCIES = {
         "SessionCore.chat_completions does. A max_trim_tokens above the length of a session switches the "
         "prefix check of update_pretokenized_state off."
     ),
+    "engine-reply": (
+        "A session record keeps the prompt token ids in request['input_ids'], and the engine's reply in "
+        "response['choices'][0] with 'finish_reason' and 'meta_info'. meta_info holds 'output_token_logprobs', "
+        "one [log-prob, token id, ...] entry per generated token, and the weight version in 'weight_version' "
+        "or in the last entry of 'weight_versions'."
+    ),
+    "router-endpoints": (
+        "The router answers GET /workers with {'workers': [{'url': ...}]}, where a url may end in '@<rank>'. "
+        "An engine answers GET /model_info with {'weight_version': ...}. An older engine answers "
+        "GET /get_weight_version the same way, which is tried second."
+    ),
+    "wrapper-mark": (
+        "Miles reads the attributes add_arguments and reads_sample_agent_fields of a generate function: the "
+        "first registers its flags, the second lets datasets name an agent function and a length limit of "
+        "their own."
+    ),
 }
 __doc__ += "".join(f"\n* ``{key}``: {text}" for key, text in DEPENDENCIES.items())
 
@@ -89,9 +110,18 @@ def miles_generate() -> Callable:
     return generate
 
 
-def add_miles_arguments(parser) -> None:
-    """The flags of Miles' agentic generate function, which a wrapper declares too."""
-    miles_generate().add_arguments(parser)
+def declare_generate_wrapper(function: Callable, add_arguments: Callable) -> None:
+    """Marks the adapter's own generate function as a wrapper of Miles' agentic one (wrapper-mark).
+
+    ``add_arguments`` registers the wrapper's flags. Miles' agentic flags are registered with them.
+    """
+
+    def both(parser) -> None:
+        miles_generate().add_arguments(parser)
+        add_arguments(parser)
+
+    function.add_arguments = both
+    function.reads_sample_agent_fields = True
 
 
 def generate_output(samples):
@@ -139,6 +169,11 @@ def bind_and_advertise_hosts(args) -> tuple[str, str, str]:
     inside = _node_ip() if bind in ("0.0.0.0", "::") else bind
     outside = getattr(args, "session_server_external_host", None) or os.environ.get("MILES_NODE_EXTERNAL_IP") or inside
     return bind, inside, outside
+
+
+def host_port(host: str, port: int) -> str:
+    """``host:port`` as it goes into a URL: an IPv6 address in brackets."""
+    return f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
 
 
 def _node_ip() -> str:
@@ -339,6 +374,110 @@ def turn_view(session, i: int) -> dict:
     }
 
 
+# ---------------------------------------------------------------- engine-reply
+
+
+def record_tokens(record: dict) -> tuple[list[int], list]:
+    """The prompt token ids of a session record, and one [log-prob, token id, ...] entry per generated token."""
+    return record["request"]["input_ids"], record["response"]["choices"][0]["meta_info"]["output_token_logprobs"]
+
+
+def record_reply(record: dict) -> tuple[str, str]:
+    """The weight version the engine put in its reply, or "", and why the engine stopped, or ""."""
+    try:
+        choice = record["response"]["choices"][0]
+        meta = choice["meta_info"]
+        version = meta.get("weight_version")
+        if version is None and meta.get("weight_versions"):
+            version = meta["weight_versions"][-1].get("version")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return "", ""
+    return ("" if version is None else str(version)), (choice.get("finish_reason") or "")
+
+
+def record_without_tokens(record: dict, placeholder: Any) -> dict:
+    """A copy of a session record without the token arrays: ``placeholder`` stands where the log-probs were."""
+    request, response = record["request"], record["response"]
+    choice = response["choices"][0]
+    return {
+        **{k: v for k, v in record.items() if k not in ("request", "response")},
+        "request": {k: v for k, v in request.items() if k != "input_ids"},
+        "response": {
+            **response,
+            "choices": [
+                {**choice, "meta_info": {**choice["meta_info"], "output_token_logprobs": placeholder}},
+                *response["choices"][1:],
+            ],
+        },
+    }
+
+
+def record_placeholder(record: dict) -> Any:
+    """What ``record_without_tokens`` left in place of the log-probs."""
+    return record["response"]["choices"][0]["meta_info"]["output_token_logprobs"]
+
+
+def record_with_tokens(record: dict, prompt_ids: list[int], generated: list) -> None:
+    """The inverse of ``record_without_tokens``, in place."""
+    record["request"]["input_ids"] = prompt_ids
+    record["response"]["choices"][0]["meta_info"]["output_token_logprobs"] = generated
+
+
+# ---------------------------------------------------------------- router-endpoints
+
+# The calls go straight to the router and the engines, whatever proxy the environment names.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class EngineVersion:
+    """Reads the weight version that the inference engines serve, through the router.
+
+    ``read`` returns it as a string, or None when it cannot be read or the engines do not agree.
+    """
+
+    def __init__(self, router: str, *, timeout: float = 3.0, ttl: float = 1.0):
+        self._router = router.rstrip("/")
+        self._timeout = timeout
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._at = 0.0
+        self._value: str | None = None
+
+    def _get(self, url: str) -> Any:
+        with _direct.open(url, timeout=self._timeout) as response:
+            return json.loads(response.read())
+
+    def _worker_urls(self) -> list[str]:
+        urls = []
+        for worker in self._get(f"{self._router}/workers")["workers"]:
+            base, sep, rank = worker["url"].rpartition("@")
+            url = base if sep and rank.isdigit() else worker["url"]  # one engine may be listed once per rank
+            if url not in urls:
+                urls.append(url)
+        return urls
+
+    def _one(self, url: str) -> Any:
+        for endpoint in ("/model_info", "/get_weight_version"):
+            try:
+                return self._get(url.rstrip("/") + endpoint)["weight_version"]
+            except Exception:
+                continue
+        return None
+
+    def read(self) -> str | None:
+        with self._lock:
+            if time.monotonic() - self._at < self._ttl:
+                return self._value
+            try:
+                versions = {self._one(url) for url in self._worker_urls()}
+            except Exception:
+                versions = set()
+            value = versions.pop() if len(versions) == 1 else None
+            self._value = None if value is None else str(value)
+            self._at = time.monotonic()
+            return self._value
+
+
 # ---------------------------------------------------------------- session-replay
 
 
@@ -500,6 +639,43 @@ def contract_problems() -> list[str]:
             and has_parameters(LinearTrajectory.append_record, "record")
         )
 
+    def source_text(module: str) -> str:
+        """The source of a Miles module, read from its file: importing it may pull in an engine."""
+        with open(importlib.util.find_spec(module).origin) as f:
+            return f.read()
+
+    def engine_reply() -> bool:
+        from miles.utils.types import WeightVersionsPerCall
+
+        core = source_text("miles.rollout.session.core")
+        versions = source_of(WeightVersionsPerCall.from_meta_info)
+        return (
+            'meta_info["output_token_logprobs"]' in core
+            and 'request_body["input_ids"]' in core
+            and "t[1] for t in output_token_logprobs" in core
+            and '"weight_version"' in versions
+            and '"weight_versions"' in versions
+        )
+
+    def router_endpoints() -> bool:
+        engine = source_text("miles.backends.sglang_utils.sglang_api_client")
+        rollout = source_text("miles.rollout.inference_rollout.inference_rollout_train")
+        return (
+            '("/model_info", "/get_weight_version")' in engine
+            and '["weight_version"]' in engine
+            and '/workers")' in rollout
+            and 'response["workers"]' in rollout
+        )
+
+    def wrapper_mark() -> bool:
+        return (
+            'getattr(generate, "reads_sample_agent_fields", False)' in source_text("miles.utils.arguments")
+            and 'getattr(fn, "add_arguments", None)' in source_text("miles.utils.args.custom_function")
+        )
+
+    check("engine-reply", "the fields of an engine reply in a session record changed", engine_reply)
+    check("router-endpoints", "the router or engine routes that give the weight version changed", router_endpoints)
+    check("wrapper-mark", "Miles no longer reads the attributes of a wrapping generate function", wrapper_mark)
     check("generate-input", "the agentic generate function no longer reads the instances through input.args",
           generate_reads_args)
     check("instance-url", "an instance address with a path no longer gives the expected session URLs", instance_urls)
