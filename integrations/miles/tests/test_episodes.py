@@ -1,0 +1,184 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The episode owner against a real store: identity, finish, reuse after a restart, and the engine version."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+
+from fakes import FakeSample, FakeSession, Status, commit_turn
+from rl_blocks import trajectory_store as ts
+from rl_blocks_miles import miles_seam, turns
+from rl_blocks_miles.config import Metrics
+from rl_blocks_miles.episodes import EngineVersion, EpisodeStore
+
+
+def _attempt(store, name: str, version: str | None = "7") -> EpisodeStore:
+    episodes = EpisodeStore(store, run_id=store.run, job_attempt=name, metrics=Metrics(keep_events=True),
+                            engine_version=lambda: version)
+    episodes.start()
+    return episodes
+
+
+def _run_episode(store, episodes: EpisodeStore, sample: FakeSample, *, turn_versions=("7", "7"),
+                 status: str = "completed") -> str:
+    """One episode as the generate function and a session process record it."""
+    identity = episodes.identity(sample)
+    trajectory_id = f"{identity['sample_key']}-a{identity['attempt']}-{episodes.job_attempt}"
+    assert episodes.register(trajectory_id, identity)
+    writer = store.open(store.run, trajectory_id)
+    session = FakeSession()
+    for version in turn_versions:
+        commit_turn(session, version=version)
+        writer.append(turns.to_turn(miles_seam.turn_view(session, len(session.records) - 1)))
+    episodes.finish(trajectory_id, sample, status)
+    return trajectory_id
+
+
+def test_an_episode_is_registered_and_finished_with_its_identity(store):
+    episodes = _attempt(store, "a1")
+    sample = FakeSample(group_index=4, index=17, reward=0.5, metadata={"instance_id": "task-9", "exit_status": "Submitted"})
+    trajectory_id = _run_episode(store, episodes, sample)
+
+    summary = store.summary(trajectory_id, details=True)
+    d = summary.description
+    assert (d.sample_key, d.task_id, d.group_id, d.attempt) == ("g4_s17", "task-9", "g4", 1)
+    assert d.labels["miles.job_attempt"] == "a1"
+    assert (summary.status, summary.total_reward, summary.outcome) == (ts.COMPLETED, 0.5, "Submitted")
+    assert "miles.sample" in d.extra.fields
+
+
+def test_a_finished_episode_is_reused_by_a_later_attempt_only(store):
+    first = _attempt(store, "a1")
+    sample = FakeSample(group_index=0, index=0, tokens=[1, 2, 3], response="done", reward=1.0,
+                        metadata={"instance_id": "task-1"})
+    _run_episode(store, first, sample)
+    # Within one attempt Miles asks again because it rejected the first result.
+    assert first.reuse(sample) is None
+
+    second = _attempt(store, "a2")
+    stored = second.reuse(FakeSample(group_index=0, index=0, metadata={"instance_id": "task-1"}))
+    assert FakeSample.from_dict(stored) == sample
+    assert second.metrics.named("reuse")
+    assert second.reuse(FakeSample(group_index=0, index=1)) is None  # another sample
+    # The same indexes with another task or another prompt are another sample.
+    assert second.reuse(FakeSample(metadata={"instance_id": "task-2"})) is None
+    assert second.reuse(FakeSample(prompt=[{"role": "user", "content": "other"}], metadata={"instance_id": "task-1"})) is None
+    assert second.identity(FakeSample())["attempt"] == 2
+
+
+def test_nothing_is_reused_under_other_weights(store):
+    first = _attempt(store, "a1")
+    _run_episode(store, first, FakeSample(index=0))
+    _run_episode(store, first, FakeSample(index=1), turn_versions=("7", "8"))
+    _run_episode(store, first, FakeSample(index=2), status="aborted")
+
+    assert _attempt(store, "a2", version="8").reuse(FakeSample(index=0)) is None
+    assert _attempt(store, "a3", version=None).reuse(FakeSample(index=0)) is None
+    same = _attempt(store, "a4", version="7")
+    assert same.reuse(FakeSample(index=1)) is None  # its turns span two versions
+    assert same.reuse(FakeSample(index=2)) is None  # it did not finish
+    assert same.reuse(FakeSample(index=0)) is not None
+
+    # Once the engines left the version the attempt started with, nothing is reused any more.
+    current = {"version": "7"}
+    moving = EpisodeStore(store, run_id=store.run, job_attempt="a5", metrics=Metrics(keep_events=True),
+                          engine_version=lambda: current["version"])
+    moving.start()
+    current["version"] = "8"
+    assert moving.reuse(FakeSample(index=0)) is None
+    current["version"] = "7"
+    assert moving.reuse(FakeSample(index=0)) is None
+    assert moving.metrics.named("reuse_closed")
+
+
+def test_a_new_attempt_cancels_what_earlier_attempts_left_unfinished(store):
+    first = _attempt(store, "a1")
+    identity = first.identity(FakeSample(index=0))
+    first.register("left-running", identity)
+    store.open(store.run, "left-running")
+    done = _run_episode(store, first, FakeSample(index=1))
+
+    second = _attempt(store, "a2")
+    mine = second.identity(FakeSample(index=2))
+    second.register("mine", mine)
+    assert second.cancel_orphans() == 0
+    assert store.summary("left-running").status == ts.CANCELLED
+    assert store.summary(done).status == ts.COMPLETED
+    assert store.summary("mine").status == ts.PENDING
+    # The first finish wins: a late result from the dead attempt does not replace it.
+    first.finish("left-running", FakeSample(index=0), "completed")
+    assert store.summary("left-running").status == ts.CANCELLED
+
+
+def test_a_sample_that_json_cannot_carry_is_finished_without_it(store):
+    episodes = _attempt(store, "a1")
+    sample = FakeSample(metadata={"array": object()})
+    trajectory_id = _run_episode(store, episodes, sample)
+    assert store.summary(trajectory_id).status == ts.COMPLETED
+    assert episodes.metrics.named("sample_not_stored")
+    assert _attempt(store, "a2").reuse(FakeSample()) is None
+    # A sample whose arrays live in the output store names objects that are deleted after training.
+    in_store = _run_episode(store, episodes, FakeSample(index=1, rollout_store_plan={"objects": 1}))
+    assert "miles.sample" not in store.summary(in_store, details=True).description.extra.fields
+
+
+def test_store_failures_do_not_raise(store):
+    episodes = _attempt(store, "a1")
+    store.down = True
+    sample = FakeSample(status=Status.ABORTED)
+    assert episodes.register("t", episodes.identity(sample)) is False
+    episodes.finish("t", sample, "aborted")
+    assert episodes.reuse(sample) is None
+    assert episodes.cancel_orphans() == 0
+    assert episodes.metrics.named("register_error") and episodes.metrics.named("finish_error")
+
+
+class _Engines(http.server.BaseHTTPRequestHandler):
+    versions = [7, 7]
+
+    def do_GET(self):
+        port = self.server.server_address[1]
+        if self.path == "/workers":
+            body = {"workers": [{"url": f"http://127.0.0.1:{port}/e0@0"}, {"url": f"http://127.0.0.1:{port}/e0@1"},
+                                {"url": f"http://127.0.0.1:{port}/e1"}]}
+        elif self.path.endswith("/model_info"):
+            body = {"weight_version": self.versions[int(self.path[2])]}
+        else:
+            self.send_error(404)
+            return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_the_engine_version_is_read_through_the_router():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Engines)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        assert EngineVersion(url, ttl=0).read() == "7"
+        _Engines.versions = [7, 8]
+        assert EngineVersion(url, ttl=0).read() is None  # the engines do not agree
+        assert EngineVersion("http://127.0.0.1:1", ttl=0, timeout=0.5).read() is None
+    finally:
+        server.shutdown()
