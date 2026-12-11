@@ -25,6 +25,13 @@
 #
 # MILES_IMAGE_OVERRIDE names another Miles image to test. Set MILES_TEST_OUT to
 # a directory to keep the ATIF documents of the episodes that the tests record.
+#
+# The tests of hook mode need a Miles that carries the session persistence
+# hook, which upstream Miles does not. They are skipped on a Miles without it.
+# To run them, set MILES_OVERLAY to a directory with the source files of such a
+# Miles, laid out as in its repository (miles/rollout/session/persistence.py
+# and the files that call it). The files are copied over the Miles of the test
+# container, and the hook tests must then run.
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -39,6 +46,9 @@ if [ -n "${MILES_TEST_OUT:-}" ]; then
   mkdir -p "$MILES_TEST_OUT"
   out=(-v "$(cd "$MILES_TEST_OUT" && pwd):/out" -e MILES_TEST_OUT=/out)
 fi
+if [ -n "${MILES_OVERLAY:-}" ]; then
+  out+=(-v "$(cd "$MILES_OVERLAY" && pwd):/overlay:ro" -e MILES_HOOK_REQUIRED=1)
+fi
 echo "-- on Miles, in $MILES_IMAGE"
 # Miles and its dependencies come from the image. Nothing is installed: the
 # client and the adapter are imported from the repository.
@@ -47,6 +57,11 @@ docker run --rm --network "$NETWORK" -v "$PWD:/src:ro" ${out[@]+"${out[@]}"} \
   -e MILES_TEST_TOKENIZER="$MILES_TEST_TOKENIZER" -e MILES_TEST_TOKENIZER_REVISION="$MILES_TEST_TOKENIZER_REVISION" \
   --entrypoint bash "$MILES_IMAGE" -ceu '
   export PYTHONPATH=/src/python:/src/integrations/miles${PYTHONPATH:+:$PYTHONPATH}
+  if [ -d /overlay ]; then
+    target=$(python -c "import importlib.util as u, pathlib; print(pathlib.Path(u.find_spec(\"miles.rollout\").origin).parents[2])" | tail -1)
+    cp -r /overlay/. "$target/"
+    echo "overlay: $(find /overlay -type f | wc -l) files copied over $target"
+  fi
   cd /src/integrations/miles
   python -c "import miles, subprocess; print(\"miles\", subprocess.run([\"git\", \"-C\", miles.__path__[0], \"rev-parse\", \"HEAD\"], capture_output=True, text=True).stdout.strip() or \"version unknown\")"
   python -m pytest -q -rs -p no:cacheprovider tests

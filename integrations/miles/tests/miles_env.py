@@ -50,6 +50,10 @@ class MilesEnv:
     tool_turns: int = 2  # model calls that end in a tool call, before the final answer
     before_reply: Callable[[int], None] | None = None  # called with the number of tool results in the prompt
     stops: list = field(default_factory=list)
+    # Hook mode: Miles' session server runs as a process of its own.
+    session_command: list = field(default_factory=list)
+    session_port: int = 0
+    pool: Any = None
 
     def generate(self, path: str, sample):
         """Runs one sample through a generate function, the way Miles' rollout does."""
@@ -77,7 +81,10 @@ def kill(pid: int) -> None:
     os.kill(pid, signal.SIGKILL)
 
 
-def build(store_target: str, metrics_dir: str) -> MilesEnv:
+def build(store_target: str, metrics_dir: str, hook: bool = False) -> MilesEnv:
+    """The environment of a run with the adapter's generate function, or with ``hook`` of a run with the hook."""
+    import sys
+
     import httpx
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
@@ -144,11 +151,16 @@ def build(store_target: str, metrics_dir: str) -> MilesEnv:
         # A vanilla agentic run, with the user's own agent function.
         "--custom-agent-function-path", "miles_test_agent.run", "--custom-agent-function-mode", "inline",
         "--use-session-server", "--tito-model", "qwen3", "--session-server-ip", "127.0.0.1",
-        # The adapter: the switch, and where the store is. The run id comes from the environment in these tests.
-        "--custom-generate-function-path", ADAPTER,
-        "--trajectory-store-address", store_target, "--trajectory-store-metrics-dir", metrics_dir,
-        "--trajectory-store-session-workers", "1",
     ]
+    if hook:
+        # Hook mode: Miles' own generate function, and the backend. Its settings come from the environment.
+        argv += ["--custom-generate-function-path", MILES_OWN,
+                 "--session-persistence-path", "rl_blocks_miles.hook.make_persistence"]
+    else:
+        # The adapter: the switch, and where the store is. The run id comes from the environment in these tests.
+        argv += ["--custom-generate-function-path", ADAPTER,
+                 "--trajectory-store-address", store_target, "--trajectory-store-metrics-dir", metrics_dir,
+                 "--trajectory-store-session-workers", "1"]
     with patch("sys.argv", argv):
         args = parse_args()
     args.inference_runtime_mut_state.set_(InferenceRuntimeMutState(engine_count=1, gpu_count=1))
@@ -161,9 +173,15 @@ def build(store_target: str, metrics_dir: str) -> MilesEnv:
     config = compute_session_server_config(
         args, host="127.0.0.1", port=miles_port, instance_id=instance_id, backend_url=env.router_url
     )
-    miles_server = UvicornThreadServer(SessionServer(config).app, host="127.0.0.1", port=miles_port)
-    miles_server.start()
-    env.stops.append(miles_server.stop)
+    if hook:
+        from miles.utils.workers.argv_utils import config_to_argv
+
+        env.session_port = miles_port
+        env.session_command = [sys.executable, "-m", "miles.rollout.session.server", *config_to_argv(config)]
+    else:
+        miles_server = UvicornThreadServer(SessionServer(config).app, host="127.0.0.1", port=miles_port)
+        miles_server.start()
+        env.stops.append(miles_server.stop)
 
     env.args = _compute_rollout_function_config(args, args.rollout_function_path)
     env.state = GenerateState(env.args)
