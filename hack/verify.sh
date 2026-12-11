@@ -19,10 +19,19 @@
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# Generated Python is exempt: the generator writes no header.
-unlicensed=$(find . \( -name .git -o -name .build -o -name .venv \) -prune -o -type f \
-  \( -name '*.go' -o -name '*.proto' -o -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name '*.yaml' \
-  -o -name Dockerfile -o -name Makefile \) ! -name '*_pb2*.py' -print | sort | xargs grep -L 'Licensed under the Apache License' || true)
+# sources prints the source files that carry the license header: the tracked
+# ones in a git checkout, and every one in a tree without git. Generated
+# Python is exempt: the generator writes no header.
+sources() {
+  if [ -e .git ] && command -v git >/dev/null; then
+    git ls-files -z -- '*.go' '*.proto' '*.sh' '*.py' '*.yml' '*.yaml' '*Dockerfile' '*Makefile' ':(exclude)*_pb2*.py'
+  else
+    find . \( -name .git -o -name .build -o -name .venv \) -prune -o -type f \
+      \( -name '*.go' -o -name '*.proto' -o -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name '*.yaml' \
+      -o -name Dockerfile -o -name Makefile \) ! -name '*_pb2*.py' -print0
+  fi
+}
+unlicensed=$(sources | xargs -0 grep -L 'Licensed under the Apache License' || true)
 if [ -n "$unlicensed" ]; then
   echo "these files lack the Apache 2.0 license header:" >&2
   echo "$unlicensed" >&2
@@ -39,6 +48,7 @@ go_run -- go vet ./...
 go_run -- go mod tidy -diff
 
 # A suite works on any implementation, so it imports none of its block's.
+# Its test files count.
 for suite in blocks/*/conformance; do
   deps=$(go_run -- go list -deps -test "./$suite/...")
   if echo "$deps" | grep -E "/${suite%/conformance}/(server|backends)(/| |\$)" >&2; then
