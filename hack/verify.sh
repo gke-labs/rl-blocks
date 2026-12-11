@@ -19,7 +19,7 @@
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-unformatted=$(go_run -- gofmt -l api cmd blocks)
+unformatted=$(go_run -- gofmt -l api cmd blocks internal)
 if [ -n "$unformatted" ]; then
   echo "gofmt would change these files:" >&2
   echo "$unformatted" >&2

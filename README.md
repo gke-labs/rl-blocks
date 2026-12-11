@@ -19,6 +19,7 @@ Each block is one small interface with a specification, a conformance suite and 
 | `api/` | Go code generated from `proto/`, and Go client code such as the ATIF mapping |
 | `cmd/` | Go commands: the servers and the conformance commands |
 | `python/` | Python clients |
+| `internal/` | Go helpers shared by the blocks' tests |
 | `deploy/` | Kubernetes manifests |
 | `images/` | Dockerfiles |
 | `docs/` | The block pattern and the user guides |
