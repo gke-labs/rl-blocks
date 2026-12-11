@@ -86,11 +86,12 @@ func (x *tx) Record() *server.Record { return x.record }
 
 func (x *tx) Details() ([]byte, error) { return bytes.Clone(x.details), nil }
 
-func (x *tx) Turn(index int32) ([]byte, error) {
-	if index < 0 || int(index) >= len(x.turns) {
-		return nil, nil
+func (x *tx) Turns(from, to int32) ([][]byte, error) {
+	var out [][]byte
+	for i := max(from, 0); i < to && int(i) < len(x.turns); i++ {
+		out = append(out, bytes.Clone(x.turns[i]))
 	}
-	return bytes.Clone(x.turns[index]), nil
+	return out, nil
 }
 
 func (x *tx) Put(rec *server.Record) {

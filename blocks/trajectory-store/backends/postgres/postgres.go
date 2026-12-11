@@ -214,19 +214,31 @@ func (t *tx) Details() ([]byte, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return details, err
+	// The error goes back to the caller through the callback, so it is
+	// mapped here: a lost connection must reach the caller as one to retry.
+	return details, mapError(err)
 }
 
-// Turn reads inside the transaction that holds the trajectory's row lock.
+// Turns reads inside the transaction that holds the trajectory's row lock.
 // Nothing the callback changed has been sent yet, so it sees what is stored.
-func (t *tx) Turn(index int32) ([]byte, error) {
-	var payload []byte
-	err := t.dbtx.QueryRow(t.ctx, `SELECT payload FROM turns WHERE run_id = $1 AND trajectory_id = $2 AND turn_index = $3`,
-		t.key.RunID, t.key.TrajectoryID, index).Scan(&payload)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+// One query returns the whole range.
+func (t *tx) Turns(from, to int32) ([][]byte, error) {
+	rows, err := t.dbtx.Query(t.ctx, `SELECT payload FROM turns
+		WHERE run_id = $1 AND trajectory_id = $2 AND turn_index >= $3 AND turn_index < $4 ORDER BY turn_index`,
+		t.key.RunID, t.key.TrajectoryID, from, to)
+	if err != nil {
+		return nil, mapError(err)
 	}
-	return payload, err
+	defer rows.Close()
+	var turns [][]byte
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return nil, mapError(err)
+		}
+		turns = append(turns, payload)
+	}
+	return turns, mapError(rows.Err())
 }
 
 type statement struct {

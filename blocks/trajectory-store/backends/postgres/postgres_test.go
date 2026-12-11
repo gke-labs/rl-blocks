@@ -25,6 +25,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/gke-labs/rl-blocks/blocks/trajectory-store/server"
 )
 
 // PostgreSQL errors are mapped by kind, so that a caller can tell what to
@@ -60,6 +62,40 @@ func TestMapError(t *testing.T) {
 		if got := mapError(err); got != err {
 			t.Errorf("%v was mapped to %v", err, got)
 		}
+	}
+}
+
+// A read inside an update that the storage fails reaches the core as an
+// error to retry. The core passes the error of its callback on as it is, so
+// the read must map it. A transaction that has ended stands in for a lost
+// connection.
+func TestReadsInsideUpdateMapErrors(t *testing.T) {
+	url := os.Getenv("TEST_POSTGRES_URL")
+	if url == "" {
+		if os.Getenv("REQUIRE_POSTGRES") != "" {
+			t.Fatal("TEST_POSTGRES_URL is not set and REQUIRE_POSTGRES is")
+		}
+		t.Skip("TEST_POSTGRES_URL is not set")
+	}
+	ctx := context.Background()
+	backend, err := Open(ctx, url, "rl_blocks_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	dbtx, err := backend.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbtx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ended := &tx{ctx: ctx, dbtx: dbtx, key: server.Key{RunID: "run", TrajectoryID: "a"}}
+	if _, err := ended.Details(); status.Code(err) != codes.Unavailable {
+		t.Errorf("Details on a failed transaction: got %v, want an error that the core reports as UNAVAILABLE", err)
+	}
+	if _, err := ended.Turns(0, 1); status.Code(err) != codes.Unavailable {
+		t.Errorf("Turns on a failed transaction: got %v, want an error that the core reports as UNAVAILABLE", err)
 	}
 }
 
